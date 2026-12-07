@@ -1,0 +1,383 @@
+import {
+  DEFAULT_SETTINGS,
+  STORAGE_KEYS,
+  deriveHealthUrl,
+  getProjectState,
+  getSettings,
+  isCapturableUrl,
+  normalizeProjectName,
+  normalizeSettings,
+  recordSubmittedProject,
+} from '../shared/config.js';
+import { serializePageDom } from '../shared/dom-serializer.js';
+
+const CONTEXT_MENU_IDS = {
+  CAPTURE: 'kass-capture-dom',
+  SEPARATOR: 'kass-separator',
+  SETTINGS: 'kass-open-settings',
+};
+
+const BADGE_CLEAR_ALARM = 'kass-clear-badge';
+
+async function ensureDefaultSettings() {
+  const existing = await chrome.storage.local.get(STORAGE_KEYS.SETTINGS);
+  if (!existing[STORAGE_KEYS.SETTINGS]) {
+    await chrome.storage.local.set({
+      [STORAGE_KEYS.SETTINGS]: { ...DEFAULT_SETTINGS },
+    });
+  }
+}
+
+async function rebuildContextMenus() {
+  await chrome.contextMenus.removeAll();
+  chrome.contextMenus.create({
+    id: CONTEXT_MENU_IDS.CAPTURE,
+    title: 'Capture',
+    contexts: ['page', 'selection'],
+  });
+  chrome.contextMenus.create({
+    id: CONTEXT_MENU_IDS.SEPARATOR,
+    type: 'separator',
+    contexts: ['page', 'selection'],
+  });
+  chrome.contextMenus.create({
+    id: CONTEXT_MENU_IDS.SETTINGS,
+    title: 'Endpoint Settings…',
+    contexts: ['page', 'selection', 'action'],
+  });
+}
+
+async function updateContextMenuForTab(tab) {
+  if (!tab) return;
+  const capturable = isCapturableUrl(tab.url);
+  let title = 'Capture';
+  if (capturable) {
+    try {
+      const host = new URL(tab.url).hostname;
+      title = host ? `Capture (${host})` : 'Capture';
+    } catch {
+      title = 'Capture';
+    }
+  } else {
+    title = 'Capture (unavailable on this page)';
+  }
+
+  try {
+    await chrome.contextMenus.update(CONTEXT_MENU_IDS.CAPTURE, {
+      title,
+      enabled: capturable,
+    });
+  } catch {
+    // Menu may not exist yet before onInstalled finishes
+  }
+}
+
+async function flashBadge(text, color) {
+  try {
+    await chrome.action.setBadgeText({ text });
+    await chrome.action.setBadgeBackgroundColor({ color });
+    if (chrome.alarms) {
+      await chrome.alarms.clear(BADGE_CLEAR_ALARM);
+      chrome.alarms.create(BADGE_CLEAR_ALARM, { delayInMinutes: 0.5 });
+    }
+  } catch {
+    // Non-critical UI feedback should never fail capture
+  }
+}
+
+function showPageToast(message, isError) {
+  const HOST_ID = 'kass-capture-toast-host';
+  const existing = document.getElementById(HOST_ID);
+  if (existing) existing.remove();
+
+  const host = document.createElement('div');
+  host.id = HOST_ID;
+  const shadow = host.attachShadow({ mode: 'closed' });
+
+  const style = document.createElement('style');
+  style.textContent = `
+    .toast {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 2147483647;
+      max-width: 380px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      font: 500 13px/1.4 system-ui, -apple-system, sans-serif;
+      color: #ffffff;
+      background: ${isError ? '#b91c1c' : '#111827'};
+      border: 1px solid ${isError ? '#f87171' : '#374151'};
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.25);
+      word-break: break-word;
+    }
+  `;
+
+  const box = document.createElement('div');
+  box.className = 'toast';
+  box.setAttribute('role', 'status');
+  box.textContent = message;
+
+  shadow.append(style, box);
+  document.documentElement.appendChild(host);
+
+  window.setTimeout(() => {
+    host.remove();
+  }, 4500);
+}
+
+async function showToastInTab(tabId, message, isError) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: showPageToast,
+      args: [message, isError],
+    });
+  } catch {
+    // Ignore if page cannot be scripted
+  }
+}
+
+async function executeDomCapture(tabId, options = {}) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab || !isCapturableUrl(tab.url)) {
+    throw new Error('This page cannot be captured. Open an http:// or https:// page.');
+  }
+
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: serializePageDom,
+  });
+
+  const serialized = results?.[0]?.result;
+  if (!serialized || typeof serialized.html !== 'string') {
+    throw new Error('Failed to serialize DOM from the active tab.');
+  }
+
+  const project =
+    options.project !== undefined
+      ? normalizeProjectName(options.project)
+      : (await getProjectState()).lastProject;
+
+  const settings = await getSettings();
+  const payload = {
+    ...serialized,
+    project: project || undefined,
+    tag: settings.tag || undefined,
+  };
+
+  const headers = {
+    'Content-Type': 'application/json',
+  };
+  if (settings.apiKey) {
+    headers[settings.apiKeyHeader || 'X-API-Key'] = settings.apiKey;
+  }
+
+  const controller = new AbortController();
+  const timeoutHandle = setTimeout(() => controller.abort(), settings.timeoutMs);
+
+  let response;
+  try {
+    response = await fetch(settings.endpointUrl, {
+      method: settings.httpMethod,
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(`Endpoint request timed out after ${settings.timeoutMs} ms.`);
+    }
+    throw new Error(
+      `Could not reach ${settings.endpointUrl}. Ensure the capture server is running.`
+    );
+  } finally {
+    clearTimeout(timeoutHandle);
+  }
+
+  let bodyJson = null;
+  try {
+    bodyJson = await response.json();
+  } catch {
+    // Non-JSON response fallback
+  }
+
+  if (!response.ok) {
+    const serverMessage = bodyJson?.error || `${response.status} ${response.statusText}`;
+    throw new Error(`Endpoint returned ${serverMessage}`);
+  }
+
+  if (project) {
+    await recordSubmittedProject(project);
+  }
+
+  const record = {
+    ok: true,
+    url: serialized.url,
+    title: serialized.title,
+    project,
+    capturedAt: serialized.capturedAt,
+    filePath: bodyJson?.filePath || '',
+    filename: bodyJson?.filename || '',
+    bytesWritten: bodyJson?.bytesWritten ?? serialized.stats.serializedChars,
+    elementCount: serialized.stats.elementCount,
+    endpointUrl: settings.endpointUrl,
+  };
+
+  await chrome.storage.local.set({ [STORAGE_KEYS.LAST_CAPTURE]: record });
+  await flashBadge('OK', '#16a34a');
+  return record;
+}
+
+async function testEndpointConnection(rawSettings) {
+  const settings = normalizeSettings(rawSettings);
+  const healthUrl = deriveHealthUrl(settings.endpointUrl);
+
+  const headers = {};
+  if (settings.apiKey) {
+    headers[settings.apiKeyHeader || 'X-API-Key'] = settings.apiKey;
+  }
+
+  const controller = new AbortController();
+  const timeoutHandle = setTimeout(() => controller.abort(), settings.timeoutMs);
+
+  try {
+    const response = await fetch(healthUrl, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      // Optional JSON
+    }
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        healthUrl,
+        error: data?.error || `HTTP ${response.status} ${response.statusText}`,
+      };
+    }
+
+    return {
+      ok: true,
+      healthUrl,
+      data,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      healthUrl,
+      error:
+        err?.name === 'AbortError'
+          ? `Timed out after ${settings.timeoutMs} ms`
+          : `Unreachable (${err?.message || 'network error'})`,
+    };
+  } finally {
+    clearTimeout(timeoutHandle);
+  }
+}
+
+// Synchronous top-level listener registration
+
+chrome.runtime.onInstalled.addListener(async () => {
+  await ensureDefaultSettings();
+  await rebuildContextMenus();
+  const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  await updateContextMenuForTab(activeTab);
+});
+
+chrome.tabs.onActivated.addListener(async (activeInfo) => {
+  try {
+    const tab = await chrome.tabs.get(activeInfo.tabId);
+    await updateContextMenuForTab(tab);
+  } catch {
+    // Tab may have closed
+  }
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (changeInfo.status === 'complete' && tab.active) {
+    await updateContextMenuForTab(tab);
+  }
+});
+
+if (chrome.alarms) {
+  chrome.alarms.onAlarm.addListener(async (alarm) => {
+    if (alarm.name === BADGE_CLEAR_ALARM) {
+      await chrome.action.setBadgeText({ text: '' });
+    }
+  });
+}
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === CONTEXT_MENU_IDS.SETTINGS) {
+    await chrome.runtime.openOptionsPage();
+    return;
+  }
+
+  if (info.menuItemId === CONTEXT_MENU_IDS.CAPTURE && tab?.id) {
+    try {
+      const record = await executeDomCapture(tab.id);
+      const summary = record.filePath
+        ? `Captured DOM -> ${record.filePath}`
+        : 'Captured DOM successfully';
+      await showToastInTab(tab.id, summary, false);
+    } catch (err) {
+      const message = err?.message || 'Capture failed';
+      await flashBadge('ERR', '#dc2626');
+      await chrome.storage.local.set({
+        [STORAGE_KEYS.LAST_CAPTURE]: {
+          ok: false,
+          error: message,
+          capturedAt: new Date().toISOString(),
+        },
+      });
+      await showToastInTab(tab.id, `Capture failed: ${message}`, true);
+    }
+  }
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === 'CAPTURE_TAB') {
+    (async () => {
+      try {
+        const result = await executeDomCapture(message.tabId, {
+          project: message.project,
+        });
+        sendResponse({ ok: true, result });
+      } catch (err) {
+        const error = err?.message || 'Capture failed';
+        await flashBadge('ERR', '#dc2626');
+        await chrome.storage.local.set({
+          [STORAGE_KEYS.LAST_CAPTURE]: {
+            ok: false,
+            error,
+            capturedAt: new Date().toISOString(),
+          },
+        });
+        sendResponse({ ok: false, error });
+      }
+    })();
+    return true;
+  }
+
+  if (message?.type === 'TEST_ENDPOINT') {
+    (async () => {
+      try {
+        const result = await testEndpointConnection(message.settings);
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err?.message || 'Unexpected error while testing endpoint',
+        });
+      }
+    })();
+    return true;
+  }
+});

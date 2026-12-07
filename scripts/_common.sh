@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Shared configuration loader and helpers for managing the server Docker container.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SERVER_DIR="${REPO_ROOT}/server"
+DEFAULT_ENV_FILE="${SERVER_DIR}/.env"
+CONTAINER_DATA_PATH="/data"
+
+# Capture caller-provided env overrides before reading .env
+_OVERRIDE_HOST="${HOST-}"
+_OVERRIDE_PORT="${PORT-}"
+_OVERRIDE_PROJECT_REPOSITORY_PATH="${PROJECT_REPOSITORY_PATH-}"
+_OVERRIDE_CAPTURE_API_KEY="${CAPTURE_API_KEY-}"
+_OVERRIDE_IMAGE_NAME="${DOCKER_IMAGE_NAME-}"
+_OVERRIDE_CONTAINER_NAME="${DOCKER_CONTAINER_NAME-}"
+
+# Trim leading/trailing whitespace
+_trim() {
+  local val="$1"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  printf '%s' "$val"
+}
+
+# Safely parse KEY=VALUE pairs from a .env file without executing shell code
+load_env_file() {
+  local env_file="$1"
+  if [[ ! -f "$env_file" ]]; then
+    return 0
+  fi
+
+  local line key val first_char last_char
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    # Strip trailing CR for CRLF files
+    line="${line%$'\r'}"
+    line="$(_trim "$line")"
+
+    # Skip empty lines and comments
+    [[ -z "$line" || "$line" == \#* ]] && continue
+
+    # Strip optional leading "export "
+    if [[ "$line" == export[[:space:]]* ]]; then
+      line="$(_trim "${line#export}")"
+    fi
+
+    # Must contain '='
+    [[ "$line" != *=* ]] && continue
+
+    key="$(_trim "${line%%=*}")"
+    val="$(_trim "${line#*=}")"
+
+    # Validate key name
+    if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      continue
+    fi
+
+    # Strip matching surrounding quotes
+    if [[ ${#val} -ge 2 ]]; then
+      first_char="${val:0:1}"
+      last_char="${val: -1}"
+      if [[ ( "$first_char" == '"' && "$last_char" == '"' ) || ( "$first_char" == "'" && "$last_char" == "'" ) ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+
+    printf -v "$key" '%s' "$val"
+  done < "$env_file"
+}
+
+init_config() {
+  local env_file="${ENV_FILE:-$DEFAULT_ENV_FILE}"
+  ENV_FILE="$env_file"
+
+  load_env_file "$ENV_FILE"
+
+  # Re-apply explicit environment overrides if they were set by the caller
+  [[ -n "$_OVERRIDE_HOST" ]] && HOST="$_OVERRIDE_HOST"
+  [[ -n "$_OVERRIDE_PORT" ]] && PORT="$_OVERRIDE_PORT"
+  [[ -n "$_OVERRIDE_PROJECT_REPOSITORY_PATH" ]] && PROJECT_REPOSITORY_PATH="$_OVERRIDE_PROJECT_REPOSITORY_PATH"
+  [[ -n "$_OVERRIDE_CAPTURE_API_KEY" ]] && CAPTURE_API_KEY="$_OVERRIDE_CAPTURE_API_KEY"
+  [[ -n "$_OVERRIDE_IMAGE_NAME" ]] && DOCKER_IMAGE_NAME="$_OVERRIDE_IMAGE_NAME"
+  [[ -n "$_OVERRIDE_CONTAINER_NAME" ]] && DOCKER_CONTAINER_NAME="$_OVERRIDE_CONTAINER_NAME"
+
+  HOST="${HOST:-127.0.0.1}"
+  PORT="${PORT:-8787}"
+  PROJECT_REPOSITORY_PATH="${PROJECT_REPOSITORY_PATH:-/tmp/kass-dom-captures}"
+  CAPTURE_API_KEY="${CAPTURE_API_KEY:-}"
+  IMAGE_NAME="${DOCKER_IMAGE_NAME:-kass-dom-capture-server:latest}"
+  CONTAINER_NAME="${DOCKER_CONTAINER_NAME:-kass-dom-capture-server}"
+}
+
+resolve_host_path() {
+  local p="$1"
+  # Expand leading ~/
+  if [[ "$p" == "~/"* ]]; then
+    p="${HOME}/${p#\~/}"
+  elif [[ "$p" == "~" ]]; then
+    p="${HOME}"
+  fi
+
+  # Convert relative path to absolute relative to SERVER_DIR
+  if [[ "$p" != /* ]]; then
+    p="${SERVER_DIR}/${p}"
+  fi
+
+  mkdir -p "$p"
+  (cd "$p" && pwd)
+}
+
+require_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "Error: 'docker' command not found. Please install Docker first." >&2
+    exit 1
+  fi
+}
+
+container_exists() {
+  docker ps -a --format '{{.Names}}' | grep -Fxq "$1"
+}
+
+container_running() {
+  docker ps --format '{{.Names}}' | grep -Fxq "$1"
+}

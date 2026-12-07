@@ -1,0 +1,13 @@
+{
+  "name": "kass-dom-capture-server",
+  "version": "0.1.0",
+  "description": "POC local webservice endpoint that captures serialized DOM payloads and writes them to temporary files.",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

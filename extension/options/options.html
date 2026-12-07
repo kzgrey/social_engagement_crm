@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kass Page Menu — Endpoint Settings</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main class="container">
+    <header class="page-header">
+      <h1>Webservice Endpoint Settings</h1>
+      <p class="subtitle">
+        Configure where serialized DOM captures are sent. Defaults to the local POC server on this device.
+      </p>
+    </header>
+
+    <form id="settings-form" novalidate>
+      <fieldset class="group">
+        <legend>Destination</legend>
+
+        <div class="field">
+          <label for="endpoint-url">
+            Endpoint URL <span class="required-mark" aria-hidden="true">*</span>
+          </label>
+          <span id="endpoint-url-hint" class="hint">
+            Full http:// or https:// URL, e.g. http://127.0.0.1:8787/capture
+          </span>
+          <input
+            type="url"
+            id="endpoint-url"
+            name="endpointUrl"
+            required
+            autocomplete="url"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="endpoint-url-hint"
+            data-error="endpoint-url-error"
+            placeholder="http://127.0.0.1:8787/capture"
+          >
+          <div id="endpoint-url-error" class="error-msg">
+            <span role="img" aria-label="Error">⚠</span> Enter a valid http:// or https:// endpoint URL.
+          </div>
+        </div>
+
+        <fieldset class="radio-group">
+          <legend>HTTP Method</legend>
+          <div class="radio-row">
+            <input type="radio" id="method-post" name="httpMethod" value="POST" checked>
+            <label for="method-post">POST (recommended)</label>
+          </div>
+          <div class="radio-row">
+            <input type="radio" id="method-put" name="httpMethod" value="PUT">
+            <label for="method-put">PUT</label>
+          </div>
+        </fieldset>
+
+        <div class="field">
+          <label for="timeout-ms">
+            Request timeout (ms) <span class="required-mark" aria-hidden="true">*</span>
+          </label>
+          <span id="timeout-ms-hint" class="hint">
+            Between 500 and 120000 milliseconds (default: 10000).
+          </span>
+          <input
+            type="text"
+            id="timeout-ms"
+            name="timeoutMs"
+            required
+            inputmode="numeric"
+            pattern="\d{3,6}"
+            aria-describedby="timeout-ms-hint"
+            data-error="timeout-ms-error"
+            placeholder="10000"
+          >
+          <div id="timeout-ms-error" class="error-msg">
+            <span role="img" aria-label="Error">⚠</span> Enter a timeout in milliseconds between 500 and 120000.
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>Optional Request Metadata &amp; Auth</legend>
+
+        <div class="field">
+          <label for="api-key-header">Auth Header Name</label>
+          <span id="api-key-header-hint" class="hint">
+            Header sent when an API key is provided (default: X-API-Key).
+          </span>
+          <input
+            type="text"
+            id="api-key-header"
+            name="apiKeyHeader"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="api-key-header-hint"
+            placeholder="X-API-Key"
+          >
+        </div>
+
+        <div class="field">
+          <label for="api-key">API Key (optional)</label>
+          <span id="api-key-hint" class="hint">
+            Only needed if the capture server sets CAPTURE_API_KEY.
+          </span>
+          <div class="password-row">
+            <input
+              type="password"
+              id="api-key"
+              name="apiKey"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="api-key-hint"
+            >
+            <button
+              id="toggle-api-key"
+              type="button"
+              class="secondary-btn"
+              aria-pressed="false"
+              aria-label="Show API key"
+            >
+              Show
+            </button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="capture-tag">Capture Tag (optional)</label>
+          <span id="capture-tag-hint" class="hint">
+            Optional label included in the payload and temporary filename.
+          </span>
+          <input
+            type="text"
+            id="capture-tag"
+            name="tag"
+            maxlength="48"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="capture-tag-hint"
+            placeholder="e.g. poc"
+          >
+        </div>
+      </fieldset>
+
+      <div class="actions">
+        <button id="save-btn" type="submit" class="primary-btn">Save Settings</button>
+        <button id="test-btn" type="button" class="secondary-btn">Test Connection</button>
+        <button id="reset-btn" type="button" class="secondary-btn">Reset Defaults</button>
+      </div>
+
+      <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+    </form>
+  </main>
+
+  <script type="module" src="options.js"></script>
+</body>
+</html>

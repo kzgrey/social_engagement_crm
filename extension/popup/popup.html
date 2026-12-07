@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kass Page Menu</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="../icons/icon-48.png" alt="" width="20" height="20">
+      <h1>Page Menu</h1>
+    </div>
+    <button id="open-settings-btn" type="button" class="icon-btn" title="Endpoint settings">
+      Settings
+    </button>
+  </header>
+
+  <section class="page-context" aria-label="Current page context">
+    <div id="page-title" class="page-title">Inspecting active tab…</div>
+    <div id="page-url" class="page-url"></div>
+    <ul id="context-badges" class="badges" aria-label="Detected page features"></ul>
+  </section>
+
+  <main>
+    <div id="capture-fields" class="capture-fields" hidden>
+      <div class="field">
+        <label for="project-input">Project</label>
+        <input
+          type="text"
+          id="project-input"
+          name="project"
+          list="project-history"
+          maxlength="80"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          placeholder="Select or type a project name"
+        >
+        <datalist id="project-history"></datalist>
+      </div>
+    </div>
+    <div id="menu-list" class="menu-list" role="menu" aria-label="Page actions"></div>
+    <div id="empty-state" class="empty-state" hidden>
+      No capture actions are available for this browser page. Switch to an <code>http://</code> or
+      <code>https://</code> tab, or open Settings to configure your endpoint.
+    </div>
+  </main>
+
+  <section id="status-region" class="status-region" role="status" aria-live="polite" hidden></section>
+
+  <footer class="footer">
+    <div class="endpoint-row">
+      <span class="endpoint-label">Endpoint:</span>
+      <code id="endpoint-display" class="endpoint-value">…</code>
+    </div>
+  </footer>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,311 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { createCaptureServer } from '../../server/src/app.js';
+import {
+  DEFAULT_SETTINGS,
+  STORAGE_KEYS,
+  addProjectToHistory,
+  deriveHealthUrl,
+  isCapturableUrl,
+  normalizeProjectName,
+  normalizeSettings,
+  validateEndpointUrl,
+} from '../shared/config.js';
+import { getRelevantMenuOptions } from '../shared/menu-registry.js';
+import { serializePageDom } from '../shared/dom-serializer.js';
+import { probePageContext } from '../shared/page-probe.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXTENSION_DIR = path.resolve(__dirname, '..');
+
+test('manifest.json is valid MV3 and references existing files', async () => {
+  const raw = await fs.readFile(path.join(EXTENSION_DIR, 'manifest.json'), 'utf8');
+  const manifest = JSON.parse(raw);
+
+  assert.equal(manifest.manifest_version, 3);
+  assert.ok(manifest.permissions.includes('tabs'));
+  assert.ok(manifest.permissions.includes('scripting'));
+  assert.ok(manifest.permissions.includes('storage'));
+  assert.ok(manifest.permissions.includes('contextMenus'));
+  assert.ok(manifest.permissions.includes('alarms'));
+
+  const filesToCheck = [
+    manifest.action.default_popup,
+    manifest.background.service_worker,
+    manifest.options_ui.page,
+    ...Object.values(manifest.icons),
+    ...Object.values(manifest.action.default_icon),
+  ];
+
+  for (const relPath of filesToCheck) {
+    const stat = await fs.stat(path.join(EXTENSION_DIR, relPath));
+    assert.ok(stat.isFile(), `Expected ${relPath} to exist`);
+  }
+});
+
+test('config validation and normalization handle endpoint settings safely', () => {
+  assert.equal(validateEndpointUrl('http://127.0.0.1:8787/capture').valid, true);
+  assert.equal(validateEndpointUrl('ftp://127.0.0.1/capture').valid, false);
+  assert.equal(validateEndpointUrl('not-a-url').valid, false);
+
+  const normalized = normalizeSettings({
+    endpointUrl: 'http://localhost:9000/ingest',
+    httpMethod: 'PUT',
+    timeoutMs: '5000',
+    apiKey: '  abc123  ',
+    tag: ' local-dev ',
+  });
+
+  assert.equal(normalized.endpointUrl, 'http://localhost:9000/ingest');
+  assert.equal(normalized.httpMethod, 'PUT');
+  assert.equal(normalized.timeoutMs, 5000);
+  assert.equal(normalized.apiKey, 'abc123');
+  assert.equal(normalized.tag, 'local-dev');
+
+  const fallback = normalizeSettings({ endpointUrl: 'invalid', timeoutMs: -1 });
+  assert.equal(fallback.endpointUrl, DEFAULT_SETTINGS.endpointUrl);
+  assert.equal(fallback.timeoutMs, DEFAULT_SETTINGS.timeoutMs);
+
+  assert.equal(deriveHealthUrl('http://127.0.0.1:8787/capture?x=1'), 'http://127.0.0.1:8787/health');
+  assert.equal(isCapturableUrl('https://example.com/page'), true);
+  assert.equal(isCapturableUrl('chrome://extensions'), false);
+
+  assert.equal(normalizeProjectName('  Alpha  '), 'Alpha');
+  assert.equal(normalizeProjectName('   '), '');
+  let history = addProjectToHistory([], 'Alpha');
+  history = addProjectToHistory(history, 'Beta');
+  history = addProjectToHistory(history, '  Alpha ');
+  assert.deepEqual(history, ['Alpha', 'Beta']);
+});
+
+test('menu-registry surfaces Capture for capturable pages and hides it otherwise', () => {
+  const capturableOptions = getRelevantMenuOptions(
+    {
+      isCapturable: true,
+      hostname: 'example.com',
+      elementCount: 42,
+      hasArticle: true,
+      formCount: 1,
+      tableCount: 2,
+      hasSelection: true,
+    },
+    DEFAULT_SETTINGS
+  );
+
+  assert.equal(capturableOptions.length, 1);
+  assert.equal(capturableOptions[0].id, 'capture');
+  assert.equal(capturableOptions[0].label, 'Capture');
+  assert.match(capturableOptions[0].description, /42 nodes.*example\.com/);
+  assert.deepEqual(capturableOptions[0].badges, ['DOM', 'Article', '1 Form', '2 Tables', 'Selection']);
+
+  const nonCapturableOptions = getRelevantMenuOptions(
+    { isCapturable: false, hostname: '' },
+    DEFAULT_SETTINGS
+  );
+  assert.equal(nonCapturableOptions.length, 0);
+});
+
+test('serializePageDom and probePageContext extract expected DOM structure', () => {
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+
+  try {
+    globalThis.window = {
+      location: { href: 'https://example.com/test', hostname: 'example.com', pathname: '/test' },
+      innerWidth: 1280,
+      innerHeight: 800,
+      getSelection: () => 'selected text',
+    };
+    globalThis.document = {
+      title: 'Test Page',
+      characterSet: 'UTF-8',
+      contentType: 'text/html',
+      referrer: '',
+      doctype: { name: 'html', publicId: '', systemId: '' },
+      documentElement: { outerHTML: '<html><body><main>Hello</main></body></html>' },
+      body: { innerText: 'Hello' },
+      forms: [{ id: 'f1' }],
+      querySelector: (sel) => (sel.includes('article') ? {} : null),
+      querySelectorAll: (sel) => {
+        if (sel === '*') return new Array(5);
+        if (sel === 'table') return new Array(1);
+        return [];
+      },
+    };
+
+    const serialized = serializePageDom();
+    assert.equal(serialized.doctype, '<!DOCTYPE html>');
+    assert.equal(serialized.html, '<html><body><main>Hello</main></body></html>');
+    assert.equal(serialized.url, 'https://example.com/test');
+    assert.equal(serialized.stats.elementCount, 5);
+
+    const probed = probePageContext();
+    assert.equal(probed.isCapturable, true);
+    assert.equal(probed.hasArticle, true);
+    assert.equal(probed.formCount, 1);
+    assert.equal(probed.tableCount, 1);
+    assert.equal(probed.hasSelection, true);
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
+});
+
+test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDPOINT and CAPTURE_TAB', async () => {
+  const manifest = JSON.parse(
+    await fs.readFile(path.join(EXTENSION_DIR, 'manifest.json'), 'utf8')
+  );
+  const perms = new Set(manifest.permissions || []);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kass-sw-test-'));
+  const { server } = createCaptureServer({
+    tmpDir,
+    logger: { log: () => {}, error: () => {} },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const storageData = {};
+  const listeners = {
+    onInstalled: [],
+    onMessage: [],
+    onAlarm: [],
+  };
+
+  const origChrome = globalThis.chrome;
+  try {
+    const mockChrome = {
+      runtime: {
+        onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
+        onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+        openOptionsPage: async () => {},
+      },
+      action: manifest.action
+        ? {
+            setBadgeText: async () => {},
+            setBadgeBackgroundColor: async () => {},
+          }
+        : undefined,
+    };
+
+    if (perms.has('storage')) {
+      mockChrome.storage = {
+        local: {
+          get: async (keys) => {
+            if (typeof keys === 'string') return { [keys]: storageData[keys] };
+            if (Array.isArray(keys)) {
+              return Object.fromEntries(keys.map((k) => [k, storageData[k]]));
+            }
+            return { ...storageData };
+          },
+          set: async (obj) => {
+            Object.assign(storageData, obj);
+          },
+        },
+      };
+    }
+
+    if (perms.has('alarms')) {
+      mockChrome.alarms = {
+        clear: async () => true,
+        create: () => {},
+        onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) },
+      };
+    }
+
+    if (perms.has('contextMenus')) {
+      mockChrome.contextMenus = {
+        removeAll: async () => {},
+        create: () => {},
+        update: async () => {},
+        onClicked: { addListener: () => {} },
+      };
+    }
+
+    if (perms.has('tabs')) {
+      mockChrome.tabs = {
+        query: async () => [{ id: 1, url: 'https://example.com/', active: true }],
+        get: async (tabId) => ({ id: tabId, url: 'https://example.com/', active: true }),
+        onActivated: { addListener: () => {} },
+        onUpdated: { addListener: () => {} },
+      };
+    }
+
+    if (perms.has('scripting')) {
+      mockChrome.scripting = {
+        executeScript: async () => [
+          {
+            result: {
+              url: 'https://example.com/',
+              title: 'Example Domain',
+              capturedAt: '2026-12-01T19:00:00.000Z',
+              doctype: '<!DOCTYPE html>',
+              html: '<html><head><title>Example Domain</title></head><body><h1>Example</h1></body></html>',
+              characterSet: 'UTF-8',
+              contentType: 'text/html',
+              referrer: '',
+              viewport: { width: 1280, height: 800 },
+              stats: { elementCount: 4, textLength: 7, serializedChars: 80 },
+            },
+          },
+        ],
+      };
+    }
+
+    globalThis.chrome = mockChrome;
+
+    await import(`../background/service-worker.js?test=${Date.now()}`);
+    assert.equal(listeners.onMessage.length, 1);
+
+    await listeners.onInstalled[0]();
+    assert.ok(storageData[STORAGE_KEYS.SETTINGS]);
+
+    storageData[STORAGE_KEYS.SETTINGS] = {
+      ...DEFAULT_SETTINGS,
+      endpointUrl: `${baseUrl}/capture`,
+    };
+
+    const dispatch = (msg) =>
+      new Promise((resolve) => {
+        const keepOpen = listeners.onMessage[0](msg, {}, resolve);
+        assert.equal(keepOpen, true);
+      });
+
+    const healthRes = await dispatch({
+      type: 'TEST_ENDPOINT',
+      settings: { endpointUrl: `${baseUrl}/capture`, timeoutMs: 3000 },
+    });
+    assert.equal(healthRes.ok, true);
+    assert.equal(healthRes.healthUrl, `${baseUrl}/health`);
+    assert.equal(healthRes.data.tmpDir, tmpDir);
+
+    const captureRes = await dispatch({
+      type: 'CAPTURE_TAB',
+      tabId: 1,
+      project: 'Alpha Research',
+    });
+    assert.equal(captureRes.ok, true);
+    assert.equal(captureRes.result.project, 'Alpha Research');
+    assert.ok(
+      captureRes.result.filePath.startsWith(
+        path.join(tmpDir, 'Alpha Research', 'RawData', 'example.com')
+      )
+    );
+    assert.equal(captureRes.result.filename, '0001.html');
+    assert.deepEqual(storageData[STORAGE_KEYS.PROJECT_HISTORY], ['Alpha Research']);
+    assert.equal(storageData[STORAGE_KEYS.LAST_PROJECT], 'Alpha Research');
+
+    const savedHtml = await fs.readFile(captureRes.result.filePath, 'utf8');
+    assert.match(savedHtml, /^<!DOCTYPE html>\n<html>/);
+  } finally {
+    globalThis.chrome = origChrome;
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
