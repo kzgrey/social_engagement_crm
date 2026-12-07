@@ -4,15 +4,17 @@ Scripts for building and managing a Docker container running `server/` with a ho
 
 ## Scripts
 
-- `./scripts/build.sh` — Build the `kass-dom-capture-server:latest` image from `server/Dockerfile`.
-- `./scripts/start.sh` — Create and start the container (builds the image automatically if missing).
-- `./scripts/stop.sh` — Stop the running container (pass `--rm` to also remove it).
-- `./scripts/restart.sh` — Restart the container (pass `--recreate` or `--build` to apply `.env` or image updates).
-- `./scripts/status.sh` — Display container state, port bindings, host-to-container mount, and `/health` output.
-- `./scripts/logs.sh` — Stream container logs (pass `--no-follow` to print and exit).
-- `./scripts/remove.sh` — Stop and remove the container (pass `--rmi` to also remove the image; host data is preserved).
+Both Bash (`.sh`) and PowerShell (`.ps1`) versions are provided:
 
-Pass `--help` to any script for all supported flags.
+- `./scripts/build.sh` / `.\scripts\build.ps1` — Build the `kass-dom-capture-server:latest` image from `server/Dockerfile`.
+- `./scripts/start.sh` / `.\scripts\start.ps1` — Create and start the container (builds the image automatically if missing).
+- `./scripts/stop.sh` / `.\scripts\stop.ps1` — Stop the running container (pass `--rm` / `-Remove` to also remove it).
+- `./scripts/restart.sh` / `.\scripts\restart.ps1` — Restart the container (pass `--recreate` / `-Recreate` or `--build` / `-Build` to apply `.env` or image updates).
+- `./scripts/status.sh` / `.\scripts\status.ps1` — Display container state, port bindings, host-to-container mount, and `/health` output.
+- `./scripts/logs.sh` / `.\scripts\logs.ps1` — Stream container logs (pass `--no-follow` / `-NoFollow` to print and exit).
+- `./scripts/remove.sh` / `.\scripts\remove.ps1` — Stop and remove the container (pass `--rmi` / `-RemoveImage` to also remove the image; host data is preserved).
+
+Pass `--help` (Bash) or `-Help` (PowerShell) to any script for all supported options.
 
 ## Configuration
 
