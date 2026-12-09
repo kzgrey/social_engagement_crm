@@ -33,6 +33,7 @@ test('manifest.json is valid MV3 and references existing files', async () => {
   assert.ok(manifest.permissions.includes('storage'));
   assert.ok(manifest.permissions.includes('contextMenus'));
   assert.ok(manifest.permissions.includes('alarms'));
+  assert.ok(manifest.permissions.includes('webNavigation'));
 
   const filesToCheck = [
     manifest.action.default_popup,
@@ -239,21 +240,53 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
 
     if (perms.has('scripting')) {
       mockChrome.scripting = {
-        executeScript: async () => [
-          {
-            result: {
-              url: 'https://example.com/',
-              title: 'Example Domain',
-              capturedAt: '2026-12-01T19:00:00.000Z',
-              doctype: '<!DOCTYPE html>',
-              html: '<html><head><title>Example Domain</title></head><body><h1>Example</h1></body></html>',
-              characterSet: 'UTF-8',
-              contentType: 'text/html',
-              referrer: '',
-              viewport: { width: 1280, height: 800 },
-              stats: { elementCount: 4, textLength: 7, serializedChars: 80 },
+        executeScript: async (injection) => {
+          assert.equal(injection?.target?.allFrames, true);
+          return [
+            {
+              frameId: 0,
+              result: {
+                url: 'https://example.com/',
+                title: 'Example Domain',
+                capturedAt: '2026-12-01T19:00:00.000Z',
+                doctype: '<!DOCTYPE html>',
+                html: '<html><head><title>Example Domain</title></head><body><h1>Example</h1><iframe src="https://frames.example.com/widget"></iframe></body></html>',
+                characterSet: 'UTF-8',
+                contentType: 'text/html',
+                referrer: '',
+                isTopFrame: true,
+                iframes: [{ index: 0, id: '', name: '', title: '', src: 'https://frames.example.com/widget' }],
+                viewport: { width: 1280, height: 800 },
+                stats: { elementCount: 5, textLength: 7, serializedChars: 145 },
+              },
             },
-          },
+            {
+              frameId: 42,
+              result: {
+                url: 'https://frames.example.com/widget',
+                title: 'Widget Frame',
+                capturedAt: '2026-12-01T19:00:00.000Z',
+                doctype: '<!DOCTYPE html>',
+                html: '<html><body><p>Lazy-loaded frame body</p></body></html>',
+                characterSet: 'UTF-8',
+                contentType: 'text/html',
+                referrer: 'https://example.com/',
+                isTopFrame: false,
+                iframes: [],
+                viewport: { width: 400, height: 300 },
+                stats: { elementCount: 3, textLength: 22, serializedChars: 53 },
+              },
+            },
+          ];
+        },
+      };
+    }
+
+    if (perms.has('webNavigation')) {
+      mockChrome.webNavigation = {
+        getAllFrames: async () => [
+          { frameId: 0, parentFrameId: -1, url: 'https://example.com/' },
+          { frameId: 42, parentFrameId: 0, url: 'https://frames.example.com/widget' },
         ],
       };
     }
@@ -298,11 +331,23 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
       )
     );
     assert.equal(captureRes.result.filename, '0001.html');
+    assert.equal(captureRes.result.frameCount, 1);
+    assert.deepEqual(captureRes.result.sidecarFiles, ['0001_frame-42.html', '0001.frames.json']);
     assert.deepEqual(storageData[STORAGE_KEYS.PROJECT_HISTORY], ['Alpha Research']);
     assert.equal(storageData[STORAGE_KEYS.LAST_PROJECT], 'Alpha Research');
 
     const savedHtml = await fs.readFile(captureRes.result.filePath, 'utf8');
     assert.match(savedHtml, /^<!DOCTYPE html>\n<html>/);
+    assert.match(savedHtml, /srcdoc="[\s\S]*Lazy-loaded frame body[\s\S]*"/);
+
+    const batchDir = path.dirname(captureRes.result.filePath);
+    const frameHtml = await fs.readFile(path.join(batchDir, '0001_frame-42.html'), 'utf8');
+    assert.match(frameHtml, /Lazy-loaded frame body/);
+    const framesManifest = JSON.parse(
+      await fs.readFile(path.join(batchDir, '0001.frames.json'), 'utf8')
+    );
+    assert.equal(framesManifest.frames.length, 1);
+    assert.equal(framesManifest.frames[0].frameId, 42);
   } finally {
     globalThis.chrome = origChrome;
     await new Promise((resolve) => server.close(resolve));

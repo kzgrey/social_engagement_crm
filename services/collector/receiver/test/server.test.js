@@ -253,3 +253,86 @@ test('server CLI exits promptly on SIGINT even with open keep-alive connections'
   assert.equal(stderr, '');
   assert.equal(stdout.match(/Received SIGINT/g)?.length, 1);
 });
+
+test('POST /capture inlines matched and nested iframes and writes sidecar files without breaking numbering', async () => {
+  const fixedDate = new Date(2026, 11, 9, 13, 45, 0);
+  await withServer({ now: () => fixedDate }, async ({ baseUrl, tmpDir }) => {
+    const response = await fetch(`${baseUrl}/capture`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: 'https://www.linkedin.com/messaging/thread/1',
+        title: 'Messages | LinkedIn',
+        doctype: '<!DOCTYPE html>',
+        html: '<html><body><iframe src="/embed/thread?a=1&amp;b=2"></iframe></body></html>',
+        project: 'Frame Test',
+        frames: [
+          {
+            frameId: 10,
+            parentFrameId: 0,
+            url: 'https://www.linkedin.com/embed/thread?a=1&b=2',
+            title: 'Thread Frame',
+            doctype: '<!DOCTYPE html>',
+            html: '<html><body><div>Outer Frame</div><iframe src="https://cdn.example.com/nested"></iframe></body></html>',
+          },
+          {
+            frameId: 11,
+            parentFrameId: 10,
+            url: 'https://cdn.example.com/nested',
+            title: 'Nested Frame',
+            doctype: '<!DOCTYPE html>',
+            html: '<html><body><span>Nested Content</span></body></html>',
+          },
+          {
+            frameId: 12,
+            parentFrameId: 0,
+            url: 'https://dynamic.example.com/injected',
+            title: 'Dynamic Frame',
+            doctype: '<!DOCTYPE html>',
+            html: '<html><body><span>Dynamic Unmatched</span></body></html>',
+          },
+        ],
+      }),
+    });
+
+    assert.equal(response.status, 201);
+    const result = await response.json();
+    assert.equal(result.filename, '0001.html');
+    assert.equal(result.frameCount, 3);
+    assert.deepEqual(result.sidecarFiles, [
+      '0001_frame-10.html',
+      '0001_frame-11.html',
+      '0001_frame-12.html',
+      '0001.frames.json',
+    ]);
+
+    const mainHtml = await fs.readFile(result.filePath, 'utf8');
+    assert.match(mainHtml, /data-kass-captured-frame-id="10"/);
+    assert.match(mainHtml, /Outer Frame/);
+    assert.match(mainHtml, /Nested Content/);
+    assert.match(mainHtml, /<template data-kass-frame-id="12"[\s\S]*Dynamic Unmatched[\s\S]*<\/template>/);
+
+    const batchDir = path.dirname(result.filePath);
+    const frame11Html = await fs.readFile(path.join(batchDir, '0001_frame-11.html'), 'utf8');
+    assert.match(frame11Html, /Nested Content/);
+
+    const manifest = JSON.parse(await fs.readFile(path.join(batchDir, '0001.frames.json'), 'utf8'));
+    assert.equal(manifest.mainFile, '0001.html');
+    assert.equal(manifest.frames.length, 3);
+    assert.equal(manifest.frames[1].parentFrameId, 10);
+
+    // Ensure sequential numbering still advances cleanly to 0002.html
+    const second = await fetch(`${baseUrl}/capture`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: 'https://www.linkedin.com/feed/',
+        html: '<html><body>Feed</body></html>',
+        project: 'Frame Test',
+      }),
+    });
+    assert.equal(second.status, 201);
+    const secondResult = await second.json();
+    assert.equal(secondResult.filename, '0002.html');
+  });
+});

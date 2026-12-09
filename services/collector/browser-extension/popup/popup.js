@@ -88,9 +88,15 @@ async function handleMenuAction(option, button) {
       }
       const bytesText =
         typeof result.bytesWritten === 'number'
-          ? ` (${result.bytesWritten.toLocaleString()} bytes)`
+          ? `${result.bytesWritten.toLocaleString()} bytes`
           : '';
-      renderStatus('success', `Captured DOM${bytesText}`, result.filePath || result.endpointUrl);
+      const frameText =
+        typeof result.frameCount === 'number' && result.frameCount > 0
+          ? `${result.frameCount} iframe${result.frameCount === 1 ? '' : 's'}`
+          : '';
+      const details = [bytesText, frameText].filter(Boolean).join(', ');
+      const suffix = details ? ` (${details})` : '';
+      renderStatus('success', `Captured DOM${suffix}`, result.filePath || result.endpointUrl);
     } else {
       renderStatus('error', 'Capture failed', response?.error || 'Unknown error');
     }

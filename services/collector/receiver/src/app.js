@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 
-const DEFAULT_MAX_BODY_BYTES = 25 * 1024 * 1024; // 25 MiB
+const DEFAULT_MAX_BODY_BYTES = 50 * 1024 * 1024; // 50 MiB
 
 const KNOWN_SOURCE_NAMES = new Map([
   ['linkedin.com', 'LinkedIn'],
@@ -212,6 +212,22 @@ function parseCapturePayload(rawBody, contentTypeHeader) {
       throw err;
     }
 
+    const rawFrames = Array.isArray(parsed.frames) ? parsed.frames : [];
+    const frames = rawFrames
+      .filter((f) => f && typeof f === 'object' && typeof f.html === 'string')
+      .map((f, index) => ({
+        frameId: typeof f.frameId === 'number' && Number.isFinite(f.frameId) ? f.frameId : index + 1,
+        parentFrameId:
+          typeof f.parentFrameId === 'number' && Number.isFinite(f.parentFrameId)
+            ? f.parentFrameId
+            : 0,
+        url: typeof f.url === 'string' ? f.url : '',
+        title: typeof f.title === 'string' ? f.title : '',
+        doctype: typeof f.doctype === 'string' ? f.doctype : '',
+        html: f.html,
+        stats: f.stats && typeof f.stats === 'object' ? f.stats : null,
+      }));
+
     return {
       html,
       doctype: typeof parsed.doctype === 'string' ? parsed.doctype : '',
@@ -222,6 +238,7 @@ function parseCapturePayload(rawBody, contentTypeHeader) {
       source: typeof parsed.source === 'string' ? parsed.source.trim() : '',
       tag: typeof parsed.tag === 'string' ? parsed.tag : '',
       stats: parsed.stats && typeof parsed.stats === 'object' ? parsed.stats : null,
+      frames,
     };
   }
 
@@ -241,19 +258,218 @@ function parseCapturePayload(rawBody, contentTypeHeader) {
     source: '',
     tag: '',
     stats: null,
+    frames: [],
   };
 }
 
+function escapeHtmlAttr(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function decodeHtmlAttr(value) {
+  return String(value)
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>');
+}
+
+function resolveMaybeRelativeUrl(rawSrc, baseUrl) {
+  if (!rawSrc) return '';
+  const decoded = decodeHtmlAttr(rawSrc).trim();
+  if (!decoded) return '';
+  if (!baseUrl) return decoded;
+  try {
+    return new URL(decoded, baseUrl).href;
+  } catch {
+    return decoded;
+  }
+}
+
+function ensureDoctype(html, doctype) {
+  const trimmedHtml = html.trimStart();
+  const hasDoctype = /^<!doctype\s/i.test(trimmedHtml);
+  if (!hasDoctype && doctype) {
+    return `${doctype}\n${html}`;
+  }
+  return html;
+}
+
 /**
- * Build the HTML content to persist to the capture file.
+ * Recursively inline captured child frame documents into parent <iframe> tags via srcdoc
+ * (plus <template> fallback for dynamically injected or unmatched frames).
+ */
+function inlineFramesIntoHtml(topHtml, topUrl, frames) {
+  if (!Array.isArray(frames) || frames.length === 0) {
+    return topHtml;
+  }
+
+  const framesByParentId = new Map();
+  for (const frame of frames) {
+    const parentId = typeof frame.parentFrameId === 'number' ? frame.parentFrameId : 0;
+    const list = framesByParentId.get(parentId) || [];
+    list.push(frame);
+    framesByParentId.set(parentId, list);
+  }
+
+  function renderFrameTree(html, baseUrl, currentFrameId, visited) {
+    if (visited.has(currentFrameId)) {
+      return html;
+    }
+    const nextVisited = new Set(visited);
+    nextVisited.add(currentFrameId);
+
+    const children = framesByParentId.get(currentFrameId) || [];
+    if (children.length === 0) {
+      return html;
+    }
+
+    const renderedChildren = children.map((child) => ({
+      child,
+      fullHtml: ensureDoctype(
+        renderFrameTree(child.html, child.url, child.frameId, nextVisited),
+        child.doctype
+      ),
+    }));
+
+    const consumed = new Set();
+    const updatedHtml = html.replace(/<iframe\b([^>]*)>/gi, (fullTag, attrs) => {
+      const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+      const rawSrc = srcMatch ? (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? '') : '';
+      const resolvedSrc = resolveMaybeRelativeUrl(rawSrc, baseUrl);
+      const decodedSrc = decodeHtmlAttr(rawSrc).trim();
+
+      let matchedIndex = renderedChildren.findIndex(
+        ({ child }, idx) =>
+          !consumed.has(idx) &&
+          child.url &&
+          (child.url === resolvedSrc || child.url === decodedSrc)
+      );
+
+      if (matchedIndex === -1 && (!decodedSrc || decodedSrc === 'about:blank')) {
+        matchedIndex = renderedChildren.findIndex(
+          ({ child }, idx) =>
+            !consumed.has(idx) && (!child.url || child.url === 'about:blank')
+        );
+      }
+
+      if (matchedIndex === -1) {
+        return fullTag;
+      }
+
+      consumed.add(matchedIndex);
+      const { child, fullHtml } = renderedChildren[matchedIndex];
+      const cleanedAttrs = attrs
+        .replace(/\s+srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+        .replace(/\s+data-kass-(?:captured-frame-id|frame-url)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+
+      const injectedAttrs =
+        ` srcdoc="${escapeHtmlAttr(fullHtml)}"` +
+        ` data-kass-captured-frame-id="${child.frameId}"` +
+        ` data-kass-frame-url="${escapeHtmlAttr(child.url)}"`;
+
+      return `<iframe${cleanedAttrs}${injectedAttrs}>`;
+    });
+
+    const unconsumedTemplates = renderedChildren
+      .filter((_, idx) => !consumed.has(idx))
+      .map(
+        ({ child, fullHtml }) =>
+          `<template data-kass-frame-id="${child.frameId}"` +
+          ` data-kass-parent-frame-id="${child.parentFrameId}"` +
+          ` data-kass-frame-url="${escapeHtmlAttr(child.url)}"` +
+          ` data-kass-frame-title="${escapeHtmlAttr(child.title)}">${fullHtml}</template>`
+      );
+
+    if (unconsumedTemplates.length === 0) {
+      return updatedHtml;
+    }
+
+    const block = `\n${unconsumedTemplates.join('\n')}\n`;
+    if (/<\/body>/i.test(updatedHtml)) {
+      return updatedHtml.replace(/<\/body>/i, `${block}</body>`);
+    }
+    return `${updatedHtml}${block}`;
+  }
+
+  return renderFrameTree(topHtml, topUrl, 0, new Set());
+}
+
+/**
+ * Build the self-contained HTML content to persist to the main capture file.
  */
 function buildDocumentOutput(capture) {
-  const trimmedHtml = capture.html.trimStart();
-  const hasDoctype = /^<!doctype\s/i.test(trimmedHtml);
-  if (!hasDoctype && capture.doctype) {
-    return `${capture.doctype}\n${capture.html}`;
+  const inlinedHtml = inlineFramesIntoHtml(capture.html, capture.url, capture.frames);
+  return ensureDoctype(inlinedHtml, capture.doctype);
+}
+
+/**
+ * Persist sidecar HTML files for each captured iframe plus a .frames.json manifest.
+ */
+async function writeFrameSidecars(batchDir, mainFilename, capture, captureId) {
+  if (!Array.isArray(capture.frames) || capture.frames.length === 0) {
+    return [];
   }
-  return capture.html;
+
+  const baseName = mainFilename.replace(/\.html$/i, '');
+  const sidecarFiles = [];
+  const manifestFrames = [];
+  const usedNames = new Set();
+
+  for (let i = 0; i < capture.frames.length; i += 1) {
+    const frame = capture.frames[i];
+    const safeId = sanitizePathSegment(String(frame.frameId), String(i + 1));
+    let frameFilename = `${baseName}_frame-${safeId}.html`;
+    if (usedNames.has(frameFilename)) {
+      frameFilename = `${baseName}_frame-${safeId}_${i + 1}.html`;
+    }
+    usedNames.add(frameFilename);
+
+    const frameContent = ensureDoctype(frame.html, frame.doctype);
+    const framePath = path.join(batchDir, frameFilename);
+    await fs.writeFile(framePath, frameContent, 'utf8');
+    const frameBytes = Buffer.byteLength(frameContent, 'utf8');
+
+    sidecarFiles.push(frameFilename);
+    manifestFrames.push({
+      frameId: frame.frameId,
+      parentFrameId: frame.parentFrameId,
+      url: frame.url,
+      title: frame.title,
+      filename: frameFilename,
+      bytesWritten: frameBytes,
+      stats: frame.stats,
+    });
+  }
+
+  const manifestFilename = `${baseName}.frames.json`;
+  const manifestPath = path.join(batchDir, manifestFilename);
+  await fs.writeFile(
+    manifestPath,
+    JSON.stringify(
+      {
+        id: captureId,
+        mainFile: mainFilename,
+        url: capture.url,
+        title: capture.title,
+        capturedAt: capture.capturedAt,
+        project: sanitizePathSegment(capture.project, 'Default'),
+        source: deriveSourceName(capture.source, capture.url),
+        frames: manifestFrames,
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+  sidecarFiles.push(manifestFilename);
+
+  return sidecarFiles;
 }
 
 /**
@@ -330,9 +546,10 @@ export function createCaptureServer(options = {}) {
         );
         const bytesWritten = Buffer.byteLength(documentContent, 'utf8');
         const id = crypto.randomUUID().slice(0, 8);
+        const sidecarFiles = await writeFrameSidecars(batchDir, filename, capture, id);
 
         logger.log(
-          `[capture] Saved ${bytesWritten} bytes [project: ${projectSegment}] [source: ${sourceSegment}] -> ${filePath}`
+          `[capture] Saved ${bytesWritten} bytes [project: ${projectSegment}] [source: ${sourceSegment}]${capture.frames.length > 0 ? ` (${capture.frames.length} frames)` : ''} -> ${filePath}`
         );
 
         sendJson(req, res, 201, {
@@ -343,6 +560,8 @@ export function createCaptureServer(options = {}) {
           sequenceNumber,
           batchDir: batchSegment,
           bytesWritten,
+          frameCount: capture.frames.length,
+          sidecarFiles,
           capturedAt: capture.capturedAt,
           url: capture.url,
           title: capture.title,

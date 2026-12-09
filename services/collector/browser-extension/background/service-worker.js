@@ -144,15 +144,66 @@ async function executeDomCapture(tabId, options = {}) {
     throw new Error('This page cannot be captured. Open an http:// or https:// page.');
   }
 
-  const results = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: serializePageDom,
-  });
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: serializePageDom,
+    });
+  } catch {
+    results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: serializePageDom,
+    });
+  }
 
-  const serialized = results?.[0]?.result;
+  const validResults = Array.isArray(results)
+    ? results.filter((entry) => entry?.result && typeof entry.result.html === 'string')
+    : [];
+
+  const mainEntry =
+    validResults.find((entry) => entry.frameId === 0) ||
+    validResults.find((entry) => entry.result.isTopFrame !== false) ||
+    validResults[0];
+
+  const serialized = mainEntry?.result;
   if (!serialized || typeof serialized.html !== 'string') {
     throw new Error('Failed to serialize DOM from the active tab.');
   }
+
+  let frameMetaById = new Map();
+  if (chrome.webNavigation?.getAllFrames) {
+    try {
+      const navFrames = await chrome.webNavigation.getAllFrames({ tabId });
+      frameMetaById = new Map(
+        (navFrames || []).map((frame) => [frame.frameId, frame])
+      );
+    } catch {
+      // webNavigation metadata is optional; continue with executeScript results
+    }
+  }
+
+  const frames = validResults
+    .filter((entry) => entry !== mainEntry)
+    .map((entry, idx) => {
+      const frameId = typeof entry.frameId === 'number' ? entry.frameId : idx + 1;
+      const navMeta = frameMetaById.get(frameId);
+      const frameData = entry.result;
+      return {
+        frameId,
+        parentFrameId:
+          typeof navMeta?.parentFrameId === 'number' ? navMeta.parentFrameId : 0,
+        url: frameData.url || navMeta?.url || '',
+        title: frameData.title || '',
+        doctype: frameData.doctype || '',
+        html: frameData.html,
+        characterSet: frameData.characterSet || 'UTF-8',
+        contentType: frameData.contentType || 'text/html',
+        referrer: frameData.referrer || '',
+        iframes: Array.isArray(frameData.iframes) ? frameData.iframes : [],
+        stats: frameData.stats || null,
+      };
+    });
 
   const project =
     options.project !== undefined
@@ -162,6 +213,7 @@ async function executeDomCapture(tabId, options = {}) {
   const settings = await getSettings();
   const payload = {
     ...serialized,
+    frames: frames.length > 0 ? frames : undefined,
     project: project || undefined,
     tag: settings.tag || undefined,
   };
@@ -221,6 +273,8 @@ async function executeDomCapture(tabId, options = {}) {
     filename: bodyJson?.filename || '',
     bytesWritten: bodyJson?.bytesWritten ?? serialized.stats.serializedChars,
     elementCount: serialized.stats.elementCount,
+    frameCount: bodyJson?.frameCount ?? frames.length,
+    sidecarFiles: Array.isArray(bodyJson?.sidecarFiles) ? bodyJson.sidecarFiles : [],
     endpointUrl: settings.endpointUrl,
   };
 

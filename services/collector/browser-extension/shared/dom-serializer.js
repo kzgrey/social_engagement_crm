@@ -1,5 +1,5 @@
 /**
- * Self-contained DOM serializer executed in the target page via chrome.scripting.executeScript.
+ * Self-contained DOM serializer executed in each loaded frame via chrome.scripting.executeScript.
  * Must not reference external module-level variables.
  */
 export function serializePageDom() {
@@ -16,6 +16,22 @@ export function serializePageDom() {
   const rootElement = document.documentElement;
   const html = rootElement ? rootElement.outerHTML : '';
 
+  let isTopFrame = true;
+  try {
+    isTopFrame = window === window.top;
+  } catch {
+    isTopFrame = false;
+  }
+
+  const iframeEls = Array.from(document.querySelectorAll('iframe') || []);
+  const iframes = iframeEls.map((el, index) => ({
+    index,
+    id: el?.id || '',
+    name: el?.name || '',
+    title: el?.title || '',
+    src: typeof el?.getAttribute === 'function' ? el.getAttribute('src') || '' : el?.src || '',
+  }));
+
   return {
     url: window.location.href,
     title: document.title || '',
@@ -25,6 +41,8 @@ export function serializePageDom() {
     characterSet: document.characterSet || 'UTF-8',
     contentType: document.contentType || 'text/html',
     referrer: document.referrer || '',
+    isTopFrame,
+    iframes,
     viewport: {
       width: window.innerWidth,
       height: window.innerHeight,
