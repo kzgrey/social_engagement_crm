@@ -13,6 +13,7 @@ Both Bash (`.sh`) and PowerShell (`.ps1`) versions are provided:
 - `./scripts/status.sh` / `.\scripts\status.ps1` — Display container state, port bindings, host-to-container mount, and `/health` output.
 - `./scripts/logs.sh` / `.\scripts\logs.ps1` — Stream container logs (pass `--no-follow` / `-NoFollow` to print and exit).
 - `./scripts/remove.sh` / `.\scripts\remove.ps1` — Stop and remove the container (pass `--rmi` / `-RemoveImage` to also remove the image; host data is preserved).
+- `python3 scripts/generate_schema_diagram.py` / `./scripts/generate-schema-diagram.sh` — Parse `infra/db/*.sql` and render a Graphviz ER diagram PNG to `documentation/schema-diagram.png` (requires Graphviz `dot`; pass `--help` for `--input`, `--output`, and `--dot-out`).
 
 Pass `--help` (Bash) or `-Help` (PowerShell) to any script for all supported options.
 
