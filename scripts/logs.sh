@@ -17,7 +17,7 @@ Options:
   --no-follow         Print logs and exit instead of streaming
   --tail <lines>      Number of trailing log lines to show (default: 100)
   --name <name>       Container name (default: kass-dom-capture-server)
-  --env-file <path>   Path to .env file (default: server/.env)
+  --env-file <path>   Path to .env file (default: services/collector/receiver/.env)
   -h, --help          Show this help message
 EOF
 }

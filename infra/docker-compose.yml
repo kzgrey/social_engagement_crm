@@ -1,0 +1,79 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kass}
+      POSTGRES_DB: ${POSTGRES_DB:-kass_crm}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kass} -d ${POSTGRES_DB:-kass_crm}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  collector-receiver:
+    build:
+      context: ../services/collector/receiver
+      dockerfile: Dockerfile
+    environment:
+      HOST: 0.0.0.0
+      PORT: ${PORT:-8787}
+      PROJECT_REPOSITORY_PATH: /data
+      CAPTURE_API_KEY: ${CAPTURE_API_KEY:-}
+    ports:
+      - "127.0.0.1:${PORT:-8787}:${PORT:-8787}"
+    volumes:
+      - ${PROJECT_REPOSITORY_PATH:-/tmp/kass-dom-captures}:/data
+
+  ingestor:
+    build:
+      context: ..
+      dockerfile: services/ingestor/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8791
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-kass}:${POSTGRES_PASSWORD:-kass}@postgres:5432/${POSTGRES_DB:-kass_crm}
+      RAW_CAPTURE_DIR: /data
+    ports:
+      - "127.0.0.1:8791:8791"
+    volumes:
+      - ${PROJECT_REPOSITORY_PATH:-/tmp/kass-dom-captures}:/data:ro
+
+  enricher:
+    build:
+      context: ..
+      dockerfile: services/enricher/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8792
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-kass}:${POSTGRES_PASSWORD:-kass}@postgres:5432/${POSTGRES_DB:-kass_crm}
+    ports:
+      - "127.0.0.1:8792:8792"
+
+  publisher:
+    build:
+      context: ..
+      dockerfile: services/publisher/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8793
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-kass}:${POSTGRES_PASSWORD:-kass}@postgres:5432/${POSTGRES_DB:-kass_crm}
+    ports:
+      - "127.0.0.1:8793:8793"
+
+volumes:
+  postgres_data:

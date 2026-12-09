@@ -1,51 +1,65 @@
-# Kass Chrome Extension & DOM Capture Webservice
+# Kass Project — Social Engagement CRM
 
-A two-project repository containing a Manifest V3 Chrome extension and a local POC webservice endpoint running on the same device.
+Synchronization Pipeline microservices for collecting social and media interactions, normalizing them into a canonical schema, enriching them with AI/rule-derived metadata, and publishing actionable records to staff-facing systems such as Monday.com. See [documentation/ARCHITECTURE.md](documentation/ARCHITECTURE.md) for the full architecture.
 
-## Projects
+## Repository Layout
 
-### 1. Chrome Extension ([extension/](extension/))
-- **Contextual Page Menu ([popup/popup.html](extension/popup/popup.html))**: Inspects the active tab and exposes menu options relevant to the page being viewed. The initial menu option is **Capture**, which serializes the active page's live DOM (`doctype`, `document.documentElement.outerHTML`, URL, title, viewport, and node stats) and sends it to the configured endpoint.
-- **Right-Click Context Menu ([background/service-worker.js](extension/background/service-worker.js))**: Also provides a page/selection **Capture** item that updates dynamically for the active tab and shows an on-page confirmation toast.
-- **Endpoint Settings ([options/options.html](extension/options/options.html))**: Configure the endpoint URL (default `http://127.0.0.1:8787/capture`), HTTP method (`POST` or `PUT`), timeout, optional API key header/value, and optional filename tag, plus a **Test Connection** button.
-
-### 2. Local DOM Capture Webservice ([server/](server/))
-- Zero-dependency Node.js HTTP server listening on `127.0.0.1:8787` by default.
-- `GET /health`: Health check returning service status and the temporary output directory.
-- `POST /capture` (and `PUT /capture`): Accepts serialized DOM JSON (or raw `text/html`) and writes it to a timestamped `.html` file in the OS temporary directory (`<os.tmpdir()>/kass-dom-captures` by default, overrideable via `CAPTURE_DIR`).
+- `packages/contracts/` — Shared Python boundary contracts (`RawCapture`, `CanonicalChange`, `EnrichmentChange`, `PublishingResult`).
+- `packages/canonical-model/` — Shared Python canonical entities and reference models (`ExternalReference`, `SyncCheckpoint`, `PublishingReference`).
+- `services/collector/`
+  - `browser-extension/` — Manifest V3 Chrome extension for capturing active DOM payloads.
+  - `receiver/` — Local/containerized Node.js HTTP capture receiver (`GET /health`, `POST /capture`).
+  - `automation/` — Python (`Playwright`) browser automation and platform capture drivers.
+- `services/ingestor/` — Python service for `RawCapture` normalization, `ExternalReference` deduplication, and canonical persistence.
+- `services/enricher/` — Python service for intent classification, person resolution, event correlation, and reply drafting.
+- `services/publisher/` — Python service for Monday.com publishing, `PublishingReference` reconciliation, and `Intent` config sync.
+- `infra/` — `docker-compose.yml` and PostgreSQL starter schema (`infra/db/001_initial_schema.sql`).
+- `scripts/` — Bash (`.sh`) and PowerShell (`.ps1`) scripts for managing the `collector/receiver` Docker container.
 
 ## Quick Start
 
-### 1. Start the local capture server
+### 1. Collector Capture Receiver (Node.js / Docker)
 
 ```bash
-cd server
+cd services/collector/receiver
 npm start
 ```
 
-Optional environment variables:
-- `HOST` (default: `127.0.0.1`)
-- `PORT` (default: `8787`)
-- `CAPTURE_DIR` (default: `<os.tmpdir()>/kass-dom-captures`)
-- `CAPTURE_API_KEY` (optional shared secret checked against `X-API-Key` or `Authorization: Bearer`)
+Or via Docker (`scripts/README.md`):
 
-### 2. Load the Chrome extension
+```bash
+./scripts/start.sh
+```
+
+### 2. Load the Chrome Extension
 
 1. Open `chrome://extensions` in Chrome.
 2. Enable **Developer mode** (top right).
-3. Click **Load unpacked** and select the `extension/` directory in this repo.
-4. Click the extension toolbar icon on any `http://` or `https://` page and choose **Capture** (or click **Settings** to customize the endpoint URL).
+3. Click **Load unpacked** and select `services/collector/browser-extension/` in this repo.
+4. Click the extension toolbar icon on any `http://` or `https://` page and choose **Capture** (or **Settings** to customize the endpoint URL).
 
 ## Verification
 
-Run the server integration tests:
+Run the Python package and service tests:
 
 ```bash
-npm --prefix server test
+PYTHONPATH="packages/contracts/src:packages/canonical-model/src:services/collector/automation/src:services/ingestor/src:services/enricher/src:services/publisher/src" \
+  python3 -m unittest discover -s packages/contracts/tests && \
+PYTHONPATH="packages/contracts/src:packages/canonical-model/src:services/collector/automation/src:services/ingestor/src:services/enricher/src:services/publisher/src" \
+  python3 -m unittest discover -s packages/canonical-model/tests && \
+PYTHONPATH="packages/contracts/src:packages/canonical-model/src:services/collector/automation/src:services/ingestor/src:services/enricher/src:services/publisher/src" \
+  python3 -m unittest discover -s services/collector/automation/tests && \
+PYTHONPATH="packages/contracts/src:packages/canonical-model/src:services/collector/automation/src:services/ingestor/src:services/enricher/src:services/publisher/src" \
+  python3 -m unittest discover -s services/ingestor/tests && \
+PYTHONPATH="packages/contracts/src:packages/canonical-model/src:services/collector/automation/src:services/ingestor/src:services/enricher/src:services/publisher/src" \
+  python3 -m unittest discover -s services/enricher/tests && \
+PYTHONPATH="packages/contracts/src:packages/canonical-model/src:services/collector/automation/src:services/ingestor/src:services/enricher/src:services/publisher/src" \
+  python3 -m unittest discover -s services/publisher/tests
 ```
 
-Run the extension module & manifest checks:
+Run the capture receiver & Chrome extension tests:
 
 ```bash
-node --test extension/test/extension.test.js
+npm --prefix services/collector/receiver test
+node --test services/collector/browser-extension/test/extension.test.js
 ```

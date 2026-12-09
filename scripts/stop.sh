@@ -17,7 +17,7 @@ Options:
   --rm                Remove the container after stopping it
   --timeout <sec>     Seconds to wait before killing (default: 10)
   --name <name>       Container name (default: kass-dom-capture-server)
-  --env-file <path>   Path to .env file (default: server/.env)
+  --env-file <path>   Path to .env file (default: services/collector/receiver/.env)
   -h, --help          Show this help message
 EOF
 }

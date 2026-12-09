@@ -2,7 +2,7 @@
 
 $ScriptDir = $PSScriptRoot
 $RepoRoot = (Resolve-Path (Join-Path $ScriptDir '..')).Path
-$ServerDir = Join-Path $RepoRoot 'server'
+$ServerDir = [System.IO.Path]::Combine($RepoRoot, 'services', 'collector', 'receiver')
 $DefaultEnvFile = Join-Path $ServerDir '.env'
 $ContainerDataPath = '/data'
 

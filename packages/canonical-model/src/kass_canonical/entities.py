@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Optional
+import uuid
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _new_id() -> str:
+    return str(uuid.uuid4())
+
+
+@dataclass
+class Platform:
+    name: str
+    type: str
+    id: str = field(default_factory=_new_id)
+
+
+@dataclass
+class PlatformConnection:
+    platform_id: str
+    account_identity_id: str
+    credential_ref: str
+    id: str = field(default_factory=_new_id)
+
+
+@dataclass
+class Person:
+    name: str
+    id: str = field(default_factory=_new_id)
+
+
+@dataclass
+class PlatformIdentity:
+    platform_id: str
+    person_id: Optional[str] = None
+    username: Optional[str] = None
+    display_name: Optional[str] = None
+    profile_url: Optional[str] = None
+    id: str = field(default_factory=_new_id)
+
+
+@dataclass
+class Conversation:
+    platform_id: str
+    subject: Optional[str] = None
+    created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
+    revision: int = 1
+    id: str = field(default_factory=_new_id)
+
+
+@dataclass(frozen=True)
+class ConversationParticipant:
+    conversation_id: str
+    platform_identity_id: str
+
+
+@dataclass
+class Message:
+    type: str
+    content: str
+    conversation_id: Optional[str] = None
+    author_identity_id: Optional[str] = None
+    parent_message_id: Optional[str] = None
+    created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
+    revision: int = 1
+    id: str = field(default_factory=_new_id)
+
+
+@dataclass
+class Mention:
+    message_id: str
+    mentioned_identity_id: Optional[str] = None
+    created_at: datetime = field(default_factory=_utc_now)
+    id: str = field(default_factory=_new_id)
+
+
+@dataclass
+class Notification:
+    recipient_identity_id: str
+    type: str
+    related_object_type: Optional[str] = None
+    related_object_id: Optional[str] = None
+    created_at: datetime = field(default_factory=_utc_now)
+    read_at: Optional[datetime] = None
+    id: str = field(default_factory=_new_id)
+
+
+@dataclass
+class Event:
+    name: str
+    organization: Optional[str] = None
+    location: Optional[str] = None
+    start_time: Optional[datetime] = None
+    end_time: Optional[datetime] = None
+    id: str = field(default_factory=_new_id)
+
+
+@dataclass
+class Intent:
+    name: str
+    description: str = ""
+    enabled: bool = True
+    id: str = field(default_factory=_new_id)
+
+
+@dataclass
+class ConversationIntent:
+    conversation_id: str
+    intent_id: str
+    assignment_source: str
+    assigned_at: datetime = field(default_factory=_utc_now)
+    confidence: Optional[float] = None
+    evidence: Optional[str] = None
+
+
+@dataclass
+class ConversationEvent:
+    conversation_id: str
+    event_id: str
+    assignment_source: Optional[str] = None
+    confidence: Optional[float] = None
+    evidence: Optional[str] = None

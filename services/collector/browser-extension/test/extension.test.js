@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createCaptureServer } from '../../server/src/app.js';
+import { createCaptureServer } from '../../receiver/src/app.js';
 import {
   DEFAULT_SETTINGS,
   STORAGE_KEYS,

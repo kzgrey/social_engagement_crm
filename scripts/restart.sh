@@ -17,7 +17,7 @@ Options:
   --recreate          Recreate the container to apply .env or image changes
   --build             Rebuild the image and recreate the container
   --name <name>       Container name (default: kass-dom-capture-server)
-  --env-file <path>   Path to .env file (default: server/.env)
+  --env-file <path>   Path to .env file (default: services/collector/receiver/.env)
   -h, --help          Show this help message
 EOF
 }

@@ -18,7 +18,7 @@ Options:
   --rmi               Also remove the Docker image
   --name <name>       Container name (default: kass-dom-capture-server)
   --image <image:tag> Docker image name (default: kass-dom-capture-server:latest)
-  --env-file <path>   Path to .env file (default: server/.env)
+  --env-file <path>   Path to .env file (default: services/collector/receiver/.env)
   -h, --help          Show this help message
 EOF
 }

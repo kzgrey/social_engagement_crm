@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kass-canonical-model"
+version = "0.1.0"
+description = "Platform-independent canonical schema and identity/checkpoint reference models."
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.7",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kass_canonical"]

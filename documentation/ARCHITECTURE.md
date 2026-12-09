@@ -53,9 +53,25 @@ flowchart TD
     I -.-> E
 ```
 
-The diagram shows logical component boundaries, not a required service topology. The canonical and enrichment stores may reside in the same database, and the components may initially run within one application. Separate services, queues, and distributed infrastructure are not prerequisites for the proof of concept.
+The diagram shows logical component boundaries. In the repository, each stage is organized as an independently deployable service under `services/`, sharing versioned schemas and canonical entity definitions from `packages/`.
 
 Although the four stages describe a logical progression, they should not be implemented as a single all-or-nothing synchronous operation. Once source data is durably captured and ingested, enrichment and publishing can be retried independently. Publishing may be triggered by canonical changes or enrichment changes, subject to the destination's readiness rules; it need not wait for every possible enrichment to complete.
+
+### 3.1 Repository layout and technology stack
+
+| Component / Area | Repository Path | Technology Stack |
+|---|---|---|
+| **Shared boundary contracts** | `packages/contracts/` (`kass-contracts`) | Python 3.12+ (`uv` workspace, Pydantic-compatible contracts) |
+| **Canonical object model** | `packages/canonical-model/` (`kass-canonical-model`) | Python 3.12+ (`Entity`, `ExternalReference`, `SyncCheckpoint`, `PublishingReference`) |
+| **Collector — Extension** | `services/collector/browser-extension/` | Chrome Manifest V3 JavaScript |
+| **Collector — Capture Receiver** | `services/collector/receiver/` | Node.js (`>=20`, ESM) HTTP server + Docker |
+| **Collector — Automation & Platforms** | `services/collector/automation/` (`kass-collector-automation`) | Python 3.12+, Playwright, `httpx` |
+| **Ingestor** | `services/ingestor/` (`kass-ingestor`) | Python 3.12+, FastAPI, SQLAlchemy 2.x, Alembic, PostgreSQL |
+| **Enricher** | `services/enricher/` (`kass-enricher`) | Python 3.12+, FastAPI, SQLAlchemy 2.x, `httpx`, AI/rule pipelines |
+| **Publisher** | `services/publisher/` (`kass-publisher`) | Python 3.12+, FastAPI, SQLAlchemy 2.x, `httpx` (Monday.com GraphQL & `Intent` sync) |
+| **Infrastructure & Operations** | `infra/`, `scripts/` | Docker, Docker Compose, PostgreSQL 16 (per-stage schemas), Bash & PowerShell scripts |
+
+Note that `Configuration` (reading `Intent` definitions from Monday.com) is implemented within `services/publisher/` (`destinations/monday/`) rather than as a fifth microservice.
 
 ## 4. Component responsibilities and contracts
 
@@ -311,7 +327,7 @@ Implementation principles:
 7. **Version awareness:** Prevent older captures or stale enrichment results from blindly overwriting newer state. Where a source lacks reliable version metadata, define a platform-specific reconciliation policy.
 8. **Privacy and access:** Protect captured client communications and restrict access. Keep credentials outside payloads, logs, and source control. Establish retention and authorized collection rules before production use.
 
-Transport, persistence technology, event delivery mechanism, deployment topology, retention period, and exact retry policies remain implementation decisions. The component names and responsibilities do not depend on those choices.
+The repository standardizes on **Python 3.12+** (`uv` workspace, FastAPI, SQLAlchemy/Alembic, Pydantic contracts, Playwright) for the backend pipeline services (`collector/automation`, `ingestor`, `enricher`, `publisher`), **PostgreSQL** (with separate schemas for `collector`, `canonical`, `enrichment`, and `publishing`), and **Chrome Manifest V3 / Node.js** for the initial Collector browser extension and capture receiver POC. Event delivery transport/queueing, capture retention periods, exact retry policies, and production deployment topology remain implementation decisions. The component names and responsibilities do not depend on those choices.
 
 ## 10. Work-item methodology
 
@@ -358,15 +374,15 @@ A suggested first vertical slice:
 
 ## 11. Resume here: current decisions and open work
 
-The architectural vocabulary and conceptual separation are established. This document does not assert that any component has already been implemented.
+The architectural vocabulary, microservices directory structure, shared contract packages, and initial stage service scaffolds are established. In the current repository, the Collector Chrome extension and Node.js capture receiver POC are implemented, along with Python boundary contracts and core in-memory pipeline scaffolds/tests for `ingestor`, `enricher`, and `publisher`; full PostgreSQL persistence, Playwright browser automation, LLM enrichment adapters, and live Monday.com integration remain to be wired.
 
-**Agreed direction:** Four-stage Synchronization Pipeline (Collector, Ingestor, Enricher, Publisher); platform-independent canonical schema; preservation of native IDs; separate Person and PlatformIdentity; idempotent ingestion; platform-specific SyncCheckpoint; multiple intentions per Conversation; separate source and enriched data; Monday.com as the staff-facing destination and intended intention configuration authority.
+**Agreed direction:** Four-stage Synchronization Pipeline (Collector, Ingestor, Enricher, Publisher) structured as microservices under `services/` with shared Python `packages/`; Python 3.12+ (`uv`, FastAPI, SQLAlchemy/PostgreSQL, Playwright) for backend pipeline services alongside the Manifest V3 Chrome extension and Node.js capture receiver; platform-independent canonical schema; preservation of native IDs; separate Person and PlatformIdentity; idempotent ingestion; platform-specific SyncCheckpoint; multiple intentions per Conversation; separate source and enriched data; Monday.com as the staff-facing destination and intended intention configuration authority.
 
 **Immediate next steps:**
 
 1. Inspect the client's existing Monday.com boards and intention-related configuration before selecting final mappings or creating new boards.
 2. Inspect real LinkedIn captures to establish available native IDs, object types, relationships, pagination or traversal behavior, and the actual checkpoint strategy.
-3. Implement or validate a minimal Collector-to-Ingestor contract and prove deduplication before expanding AI enrichment or publishing functionality.
+3. Wire `services/collector/receiver` to emit durable `RawCapture` envelopes into `services/ingestor` backed by PostgreSQL (`infra/db/001_initial_schema.sql`) and prove end-to-end deduplication before expanding AI enrichment or publishing functionality.
 
 **Open design questions and dependencies:**
 
@@ -375,6 +391,6 @@ The architectural vocabulary and conceptual separation are established. This doc
 - Whether to support message-level intentions, intent-specific workflow, or cross-platform conversation grouping.
 - Event and organization representation and correlation rules.
 - Destination board mapping, staff field ownership, and whether broader inbound Monday.com synchronization is needed.
-- Physical schema, raw capture retention, processing transport, and deployment details.
+- Event transport/queueing mechanism (e.g., Postgres transactional outbox vs. dedicated broker), raw capture retention, and production deployment details.
 
 When returning to this project, begin with the four-stage vocabulary in Section 2, the entity model in Section 5, and the open work in this section. Keep the architecture small enough for the initial proof of concept while preserving the synchronization boundaries needed for additional platforms.

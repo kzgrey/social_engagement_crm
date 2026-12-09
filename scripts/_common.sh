@@ -3,7 +3,7 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-SERVER_DIR="${REPO_ROOT}/server"
+SERVER_DIR="${REPO_ROOT}/services/collector/receiver"
 DEFAULT_ENV_FILE="${SERVER_DIR}/.env"
 CONTAINER_DATA_PATH="/data"
 

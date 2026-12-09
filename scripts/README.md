@@ -1,12 +1,12 @@
 # Docker Management Scripts
 
-Scripts for building and managing a Docker container running `server/` with a host bind mount for `PROJECT_REPOSITORY_PATH` (mapped to `/data` inside the container).
+Scripts for building and managing a Docker container running `services/collector/receiver/` with a host bind mount for `PROJECT_REPOSITORY_PATH` (mapped to `/data` inside the container).
 
 ## Scripts
 
 Both Bash (`.sh`) and PowerShell (`.ps1`) versions are provided:
 
-- `./scripts/build.sh` / `.\scripts\build.ps1` — Build the `kass-dom-capture-server:latest` image from `server/Dockerfile`.
+- `./scripts/build.sh` / `.\scripts\build.ps1` — Build the `kass-dom-capture-server:latest` image from `services/collector/receiver/Dockerfile`.
 - `./scripts/start.sh` / `.\scripts\start.ps1` — Create and start the container (builds the image automatically if missing).
 - `./scripts/stop.sh` / `.\scripts\stop.ps1` — Stop the running container (pass `--rm` / `-Remove` to also remove it).
 - `./scripts/restart.sh` / `.\scripts\restart.ps1` — Restart the container (pass `--recreate` / `-Recreate` or `--build` / `-Build` to apply `.env` or image updates).
@@ -18,7 +18,7 @@ Pass `--help` (Bash) or `-Help` (PowerShell) to any script for all supported opt
 
 ## Configuration
 
-By default, all scripts read configuration from `server/.env` (falling back to defaults if absent), with support for environment variable or CLI flag overrides:
+By default, all scripts read configuration from `services/collector/receiver/.env` (falling back to defaults if absent), with support for environment variable or CLI flag overrides:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |

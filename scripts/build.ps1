@@ -20,7 +20,7 @@ Build the Docker image for the DOM capture server.
 Options:
   -Tag <image:tag>    Override the Docker image name/tag (default: kass-dom-capture-server:latest)
   -NoCache            Build the image without using Docker layer cache
-  -EnvFile <path>     Path to .env file (default: server\.env)
+  -EnvFile <path>     Path to .env file (default: services\collector\receiver\.env)
   -Help               Show this help message
 "@
   exit 0
