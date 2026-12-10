@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+import ctypes
 from dataclasses import dataclass
 import re
 import sys
@@ -148,6 +149,14 @@ class WindowsChromeMessagingUIA:
             self._auto = auto
         self.window_title_hint = window_title_hint.lower()
         self.max_walk_nodes = max_walk_nodes
+        if _auto is None and sys.platform == "win32":
+            try:
+                ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # type: ignore[attr-defined]
+            except Exception:
+                try:
+                    ctypes.windll.user32.SetProcessDPIAware()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
 
     def _find_chrome_window(self):
         root = self._auto.GetRootControl()
@@ -232,7 +241,31 @@ class WindowsChromeMessagingUIA:
                 return ctrl
         return None
 
-    def _rows_from_list_control(self, list_ctrl: Any) -> list[ConversationRow]:
+    def _is_row_visible(self, ctrl: Any, rect: ScreenRect, viewport: Optional[ScreenRect]) -> bool:
+        if viewport is not None and viewport.width > 0 and viewport.height > 0:
+            # Prefer real geometric overlap with the browser viewport; Chrome UIA
+            # sometimes reports IsOffscreen=True inside nested scroll containers/iframes.
+            return (
+                rect.right > viewport.left
+                and rect.left < viewport.right
+                and rect.bottom > viewport.top
+                and rect.top < viewport.bottom
+            )
+        return not _safe_is_offscreen(ctrl)
+
+    def _effective_row_rect(self, ctrl: Any) -> Optional[ScreenRect]:
+        rect = _safe_rect(ctrl)
+        if rect is not None and rect.width >= 80 and rect.height >= 30:
+            return rect
+        for desc in _iter_controls(ctrl, max_depth=3, max_nodes=25):
+            d_rect = _safe_rect(desc)
+            if d_rect is not None and d_rect.width >= 80 and d_rect.height >= 30:
+                return d_rect
+        return None
+
+    def _rows_from_list_control(
+        self, list_ctrl: Any, *, viewport: Optional[ScreenRect] = None
+    ) -> list[ConversationRow]:
         rows: list[ConversationRow] = []
         seen_rects: set[tuple[int, int, int, int]] = set()
         try:
@@ -241,10 +274,10 @@ class WindowsChromeMessagingUIA:
             children = ()
 
         for child in children:
-            rect = _safe_rect(child)
-            if rect is None or rect.width < 80 or rect.height < 30:
+            rect = self._effective_row_rect(child)
+            if rect is None:
                 continue
-            if _safe_is_offscreen(child):
+            if not self._is_row_visible(child, rect, viewport):
                 continue
 
             rect_key = (rect.left, rect.top, rect.right, rect.bottom)
@@ -268,7 +301,9 @@ class WindowsChromeMessagingUIA:
             )
         return rows
 
-    def _rows_via_marker_fallback(self, search_root: Any) -> list[ConversationRow]:
+    def _rows_via_marker_fallback(
+        self, search_root: Any, *, viewport: Optional[ScreenRect] = None
+    ) -> list[ConversationRow]:
         rows: list[ConversationRow] = []
         seen_rects: set[tuple[int, int, int, int]] = set()
 
@@ -302,7 +337,7 @@ class WindowsChromeMessagingUIA:
 
             if row_rect is None or row_rect.width < 80 or row_rect.height < 30:
                 continue
-            if _safe_is_offscreen(row_ctrl):
+            if not self._is_row_visible(row_ctrl, row_rect, viewport):
                 continue
 
             rect_key = (row_rect.left, row_rect.top, row_rect.right, row_rect.bottom)
@@ -336,14 +371,29 @@ class WindowsChromeMessagingUIA:
         lines.append(f"DocumentControls found (depth<=8): {len(docs)} -> {docs[:5]}")
         search_root = self._find_document_root(win) or win
         lists = []
+        conv_list = None
         for c in _iter_controls(search_root, max_nodes=min(self.max_walk_nodes, 3000)):
             if getattr(c, "ControlTypeName", None) == "ListControl":
+                cname = _safe_name(c)
                 try:
                     n_children = len(c.GetChildren() or ())
                 except Exception:
                     n_children = -1
-                lists.append(f"{_safe_name(c) or '<unnamed>'} (children={n_children})")
+                lists.append(f"{cname or '<unnamed>'} (children={n_children})")
+                if conv_list is None and "conversation list" in cname.lower():
+                    conv_list = c
         lines.append(f"ListControls sampled: {lists[:8]}")
+        if conv_list is not None:
+            try:
+                children = list(conv_list.GetChildren() or ())[:5]
+            except Exception:
+                children = []
+            for idx, ch in enumerate(children):
+                lines.append(
+                    f"  Conversation List child[{idx}]: type={getattr(ch, 'ControlTypeName', '?')} "
+                    f"rect={_safe_rect(ch)} offscreen={_safe_is_offscreen(ch)} "
+                    f"name={_safe_name(ch)[:50]!r} text={_collect_control_text(ch, max_nodes=40)[:90]!r}"
+                )
         return lines
 
     def inspect_messaging(self) -> MessagingSnapshot:
@@ -352,14 +402,15 @@ class WindowsChromeMessagingUIA:
 
         doc_root = self._find_document_root(win)
         search_root = doc_root or win
+        viewport = _safe_rect(doc_root) if doc_root is not None else _safe_rect(win)
 
         rows: list[ConversationRow] = []
         conv_list = self._find_conversation_list(search_root)
         if conv_list is not None:
-            rows = self._rows_from_list_control(conv_list)
+            rows = self._rows_from_list_control(conv_list, viewport=viewport)
 
         if not rows:
-            rows = self._rows_via_marker_fallback(search_root)
+            rows = self._rows_via_marker_fallback(search_root, viewport=viewport)
 
         rows.sort(key=lambda r: (r.rect.top, r.rect.left))
         rows = [
