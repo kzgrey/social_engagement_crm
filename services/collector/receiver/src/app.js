@@ -229,6 +229,19 @@ function parseCapturePayload(rawBody, contentTypeHeader) {
         stats: f.stats && typeof f.stats === 'object' ? f.stats : null,
       }));
 
+    const captureScope =
+      typeof parsed.captureScope === 'string' && parsed.captureScope.trim()
+        ? parsed.captureScope.trim()
+        : 'full-page';
+    const resourceType =
+      typeof parsed.resourceType === 'string' && parsed.resourceType.trim()
+        ? parsed.resourceType.trim()
+        : '';
+    const conversation =
+      parsed.conversation && typeof parsed.conversation === 'object' && !Array.isArray(parsed.conversation)
+        ? parsed.conversation
+        : null;
+
     return {
       html,
       doctype: typeof parsed.doctype === 'string' ? parsed.doctype : '',
@@ -238,6 +251,9 @@ function parseCapturePayload(rawBody, contentTypeHeader) {
       project: typeof parsed.project === 'string' ? parsed.project.trim() : '',
       source: typeof parsed.source === 'string' ? parsed.source.trim() : '',
       tag: typeof parsed.tag === 'string' ? parsed.tag : '',
+      captureScope,
+      resourceType,
+      conversation,
       stats: parsed.stats && typeof parsed.stats === 'object' ? parsed.stats : null,
       frames,
     };
@@ -258,6 +274,9 @@ function parseCapturePayload(rawBody, contentTypeHeader) {
     project: '',
     source: '',
     tag: '',
+    captureScope: 'full-page',
+    resourceType: '',
+    conversation: null,
     stats: null,
     frames: [],
   };
@@ -474,6 +493,40 @@ async function writeFrameSidecars(batchDir, mainFilename, capture, captureId) {
 }
 
 /**
+ * Persist a .capture.json metadata sidecar when captureScope or conversation metadata is provided.
+ */
+async function writeCaptureMetadataSidecar(batchDir, mainFilename, capture, captureId) {
+  if (capture.captureScope === 'full-page' && !capture.conversation) {
+    return null;
+  }
+  const baseName = mainFilename.replace(/\.html$/i, '');
+  const metaFilename = `${baseName}.capture.json`;
+  const metaPath = path.join(batchDir, metaFilename);
+  await fs.writeFile(
+    metaPath,
+    JSON.stringify(
+      {
+        id: captureId,
+        mainFile: mainFilename,
+        captureScope: capture.captureScope,
+        resourceType: capture.resourceType || null,
+        url: capture.url,
+        title: capture.title,
+        capturedAt: capture.capturedAt,
+        project: sanitizePathSegment(capture.project, 'Default'),
+        source: deriveSourceName(capture.source, capture.url),
+        conversation: capture.conversation,
+        stats: capture.stats,
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+  return metaFilename;
+}
+
+/**
  * Create the HTTP server for the DOM capture webservice POC.
  */
 export function createCaptureServer(options = {}) {
@@ -553,9 +606,13 @@ export function createCaptureServer(options = {}) {
         const bytesWritten = Buffer.byteLength(documentContent, 'utf8');
         const id = crypto.randomUUID().slice(0, 8);
         const sidecarFiles = await writeFrameSidecars(batchDir, filename, capture, id);
+        const captureMetaFile = await writeCaptureMetadataSidecar(batchDir, filename, capture, id);
+        if (captureMetaFile) {
+          sidecarFiles.push(captureMetaFile);
+        }
 
         logger.log(
-          `[capture] Saved ${bytesWritten} bytes [project: ${projectSegment}] [source: ${sourceSegment}]${capture.frames.length > 0 ? ` (${capture.frames.length} frames)` : ''} -> ${filePath}`
+          `[capture] Saved ${bytesWritten} bytes [project: ${projectSegment}] [source: ${sourceSegment}]${capture.captureScope !== 'full-page' ? ` [scope: ${capture.captureScope}]` : ''}${capture.frames.length > 0 ? ` (${capture.frames.length} frames)` : ''} -> ${filePath}`
         );
 
         sendJson(req, res, 201, {
@@ -566,6 +623,7 @@ export function createCaptureServer(options = {}) {
           sequenceNumber,
           batchDir: batchSegment,
           bytesWritten,
+          captureScope: capture.captureScope,
           frameCount: capture.frames.length,
           sidecarFiles,
           capturedAt: capture.capturedAt,

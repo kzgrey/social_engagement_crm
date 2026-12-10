@@ -21,6 +21,7 @@ const endpointDisplayEl = document.getElementById('endpoint-display');
 const openSettingsBtn = document.getElementById('open-settings-btn');
 
 let activeTabId = null;
+let activePageContext = null;
 
 function renderStatus(kind, title, detail) {
   statusRegionEl.hidden = false;
@@ -60,7 +61,12 @@ function renderProjectHistory(history) {
 }
 
 async function handleMenuAction(option, button) {
-  if (option.action !== 'capture-dom' || activeTabId === null) return;
+  if (
+    (option.action !== 'capture-dom' && option.action !== 'capture-linkedin-conversation') ||
+    activeTabId === null
+  ) {
+    return;
+  }
 
   const originalLabel = button.querySelector('.menu-item-label')?.textContent || option.label;
   button.disabled = true;
@@ -71,12 +77,22 @@ async function handleMenuAction(option, button) {
 
   try {
     const settings = await getSettings();
+    const messagePayload =
+      option.action === 'capture-linkedin-conversation'
+        ? {
+            type: 'CAPTURE_LINKEDIN_CONVERSATION',
+            tabId: activeTabId,
+            frameId: activePageContext?.linkedInConversationFrameId,
+            project,
+          }
+        : {
+            type: 'CAPTURE_TAB',
+            tabId: activeTabId,
+            project,
+          };
+
     const response = await sendRuntimeMessage(
-      {
-        type: 'CAPTURE_TAB',
-        tabId: activeTabId,
-        project,
-      },
+      messagePayload,
       Math.max(settings.timeoutMs + 5000, 15000)
     );
 
@@ -94,9 +110,17 @@ async function handleMenuAction(option, button) {
         typeof result.frameCount === 'number' && result.frameCount > 0
           ? `${result.frameCount} iframe${result.frameCount === 1 ? '' : 's'}`
           : '';
-      const details = [bytesText, frameText].filter(Boolean).join(', ');
+      const messageCountText =
+        typeof result.messageCount === 'number' && result.messageCount > 0
+          ? `${result.messageCount} message${result.messageCount === 1 ? '' : 's'}`
+          : '';
+      const details = [bytesText, messageCountText, frameText].filter(Boolean).join(', ');
       const suffix = details ? ` (${details})` : '';
-      renderStatus('success', `Captured DOM${suffix}`, result.filePath || result.endpointUrl);
+      const prefix =
+        option.action === 'capture-linkedin-conversation'
+          ? 'Captured Conversation'
+          : 'Captured DOM';
+      renderStatus('success', `${prefix}${suffix}`, result.filePath || result.endpointUrl);
     } else {
       renderStatus('error', 'Capture failed', response?.error || 'Unknown error');
     }
@@ -133,10 +157,10 @@ function renderMenu(options) {
     label.textContent = option.label;
     header.appendChild(label);
 
-    if (option.isPrimary) {
+    if (option.isPrimary || option.tagLabel) {
       const tag = document.createElement('span');
       tag.className = 'menu-item-tag';
-      tag.textContent = 'DOM';
+      tag.textContent = option.tagLabel || 'DOM';
       header.appendChild(tag);
     }
 
@@ -188,12 +212,43 @@ async function inspectActiveTab(tab) {
   }
 
   try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: probePageContext,
-    });
-    if (results?.[0]?.result) {
-      return results[0].result;
+    let results;
+    try {
+      results = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: probePageContext,
+      });
+    } catch {
+      results = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: probePageContext,
+      });
+    }
+
+    const validEntries = Array.isArray(results)
+      ? results.filter((entry) => entry?.result)
+      : [];
+    const topEntry =
+      validEntries.find((entry) => entry.frameId === 0) || validEntries[0];
+
+    if (topEntry?.result) {
+      const convEntry =
+        validEntries.find(
+          (entry) =>
+            entry.result.hasLinkedInConversation && entry.result.linkedInMessageCount > 0
+        ) || validEntries.find((entry) => entry.result.hasLinkedInConversation);
+
+      return {
+        ...topEntry.result,
+        isLinkedIn: Boolean(
+          topEntry.result.isLinkedIn || convEntry?.result?.isLinkedIn
+        ),
+        hasLinkedInConversation: Boolean(convEntry),
+        linkedInConversationFrameId: convEntry ? convEntry.frameId : null,
+        linkedInThreadId: convEntry?.result?.linkedInThreadId || '',
+        linkedInConversationTitle: convEntry?.result?.linkedInConversationTitle || '',
+        linkedInMessageCount: convEntry?.result?.linkedInMessageCount || 0,
+      };
     }
   } catch {
     // Restricted pages (e.g. Chrome Web Store) block scripting; fall back gracefully
@@ -247,12 +302,18 @@ async function init() {
   activeTabId = activeTab?.id ?? null;
 
   const pageContext = await inspectActiveTab(activeTab);
+  activePageContext = pageContext;
   pageTitleEl.textContent = pageContext.title || pageContext.hostname || 'Untitled page';
   pageUrlEl.textContent = pageContext.url || 'No URL available';
 
   const options = getRelevantMenuOptions(pageContext, settings);
-  const captureOption = options.find((opt) => opt.id === 'capture');
-  renderBadges(captureOption ? captureOption.badges : []);
+  const badgeSet = new Set();
+  for (const opt of options) {
+    for (const badge of opt.badges || []) {
+      badgeSet.add(badge);
+    }
+  }
+  renderBadges(Array.from(badgeSet));
   renderMenu(options);
 }
 

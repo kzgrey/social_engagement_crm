@@ -10,9 +10,11 @@ import {
   recordSubmittedProject,
 } from '../shared/config.js';
 import { serializePageDom } from '../shared/dom-serializer.js';
+import { serializeActiveLinkedInConversation } from '../shared/linkedin-conversation-serializer.js';
 
 const CONTEXT_MENU_IDS = {
   CAPTURE: 'kass-capture-dom',
+  CAPTURE_LINKEDIN_CONVERSATION: 'kass-capture-linkedin-conversation',
   SEPARATOR: 'kass-separator',
   SETTINGS: 'kass-open-settings',
 };
@@ -36,6 +38,12 @@ async function rebuildContextMenus() {
     contexts: ['page', 'selection'],
   });
   chrome.contextMenus.create({
+    id: CONTEXT_MENU_IDS.CAPTURE_LINKEDIN_CONVERSATION,
+    title: 'Capture LinkedIn Conversation',
+    contexts: ['page', 'selection'],
+    documentUrlPatterns: ['https://*.linkedin.com/*', 'http://*.linkedin.com/*'],
+  });
+  chrome.contextMenus.create({
     id: CONTEXT_MENU_IDS.SEPARATOR,
     type: 'separator',
     contexts: ['page', 'selection'],
@@ -51,10 +59,12 @@ async function updateContextMenuForTab(tab) {
   if (!tab) return;
   const capturable = isCapturableUrl(tab.url);
   let title = 'Capture';
+  let isLinkedIn = false;
   if (capturable) {
     try {
-      const host = new URL(tab.url).hostname;
+      const host = new URL(tab.url).hostname.toLowerCase();
       title = host ? `Capture (${host})` : 'Capture';
+      isLinkedIn = host === 'linkedin.com' || host.endsWith('.linkedin.com');
     } catch {
       title = 'Capture';
     }
@@ -66,6 +76,10 @@ async function updateContextMenuForTab(tab) {
     await chrome.contextMenus.update(CONTEXT_MENU_IDS.CAPTURE, {
       title,
       enabled: capturable,
+    });
+    await chrome.contextMenus.update(CONTEXT_MENU_IDS.CAPTURE_LINKEDIN_CONVERSATION, {
+      visible: isLinkedIn,
+      enabled: capturable && isLinkedIn,
     });
   } catch {
     // Menu may not exist yet before onInstalled finishes
@@ -218,6 +232,90 @@ async function executeDomCapture(tabId, options = {}) {
     tag: settings.tag || undefined,
   };
 
+  return submitCapturePayload(payload, project, settings, {
+    url: serialized.url,
+    title: serialized.title,
+    capturedAt: serialized.capturedAt,
+    serializedChars: serialized.stats?.serializedChars,
+    elementCount: serialized.stats?.elementCount,
+    frameCount: frames.length,
+    messageCount: 0,
+  });
+}
+
+async function executeLinkedInConversationCapture(tabId, options = {}) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab || !isCapturableUrl(tab.url)) {
+    throw new Error('This page cannot be captured. Open an http:// or https:// page.');
+  }
+
+  const target =
+    typeof options.frameId === 'number'
+      ? { tabId, frameIds: [options.frameId] }
+      : { tabId, allFrames: true };
+
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({
+      target,
+      func: serializeActiveLinkedInConversation,
+    });
+  } catch {
+    results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: serializeActiveLinkedInConversation,
+    });
+  }
+
+  const valid = Array.isArray(results)
+    ? results
+        .map((entry) => entry?.result)
+        .filter((res) => res && res.found && typeof res.html === 'string')
+    : [];
+
+  const captured =
+    valid.find((res) => (res.conversation?.messages?.length || 0) > 0) || valid[0];
+
+  if (!captured) {
+    throw new Error('No active LinkedIn conversation was found in the current view.');
+  }
+
+  const project =
+    options.project !== undefined
+      ? normalizeProjectName(options.project)
+      : (await getProjectState()).lastProject;
+
+  const settings = await getSettings();
+  const payload = {
+    url: captured.url,
+    title: captured.title,
+    capturedAt: captured.capturedAt,
+    doctype: captured.doctype,
+    html: captured.html,
+    characterSet: captured.characterSet,
+    contentType: captured.contentType,
+    referrer: captured.referrer,
+    captureScope: 'linkedin-conversation',
+    resourceType: 'conversation',
+    source: 'LinkedIn',
+    conversation: captured.conversation,
+    stats: captured.stats,
+    project: project || undefined,
+    tag: settings.tag || undefined,
+  };
+
+  return submitCapturePayload(payload, project, settings, {
+    url: captured.url,
+    title: captured.title,
+    capturedAt: captured.capturedAt,
+    serializedChars: captured.stats?.serializedChars,
+    elementCount: captured.stats?.elementCount,
+    frameCount: 0,
+    messageCount: captured.conversation?.messages?.length || 0,
+  });
+}
+
+async function submitCapturePayload(payload, project, settings, meta) {
   const headers = {
     'Content-Type': 'application/json',
   };
@@ -265,15 +363,17 @@ async function executeDomCapture(tabId, options = {}) {
 
   const record = {
     ok: true,
-    url: serialized.url,
-    title: serialized.title,
+    url: meta.url,
+    title: meta.title,
     project,
-    capturedAt: serialized.capturedAt,
+    capturedAt: meta.capturedAt,
     filePath: bodyJson?.filePath || '',
     filename: bodyJson?.filename || '',
-    bytesWritten: bodyJson?.bytesWritten ?? serialized.stats.serializedChars,
-    elementCount: serialized.stats.elementCount,
-    frameCount: bodyJson?.frameCount ?? frames.length,
+    bytesWritten: bodyJson?.bytesWritten ?? meta.serializedChars,
+    elementCount: meta.elementCount,
+    frameCount: bodyJson?.frameCount ?? meta.frameCount,
+    messageCount: meta.messageCount || 0,
+    captureScope: bodyJson?.captureScope || payload.captureScope || 'full-page',
     sidecarFiles: Array.isArray(bodyJson?.sidecarFiles) ? bodyJson.sidecarFiles : [],
     endpointUrl: settings.endpointUrl,
   };
@@ -374,12 +474,21 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
 
-  if (info.menuItemId === CONTEXT_MENU_IDS.CAPTURE && tab?.id) {
+  if (
+    (info.menuItemId === CONTEXT_MENU_IDS.CAPTURE ||
+      info.menuItemId === CONTEXT_MENU_IDS.CAPTURE_LINKEDIN_CONVERSATION) &&
+    tab?.id
+  ) {
     try {
-      const record = await executeDomCapture(tab.id);
+      const isConversation =
+        info.menuItemId === CONTEXT_MENU_IDS.CAPTURE_LINKEDIN_CONVERSATION;
+      const record = isConversation
+        ? await executeLinkedInConversationCapture(tab.id)
+        : await executeDomCapture(tab.id);
+      const label = isConversation ? 'Captured Conversation' : 'Captured DOM';
       const summary = record.filePath
-        ? `Captured DOM -> ${record.filePath}`
-        : 'Captured DOM successfully';
+        ? `${label} -> ${record.filePath}`
+        : `${label} successfully`;
       await showToastInTab(tab.id, summary, false);
     } catch (err) {
       const message = err?.message || 'Capture failed';
@@ -396,27 +505,42 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
+async function handleCaptureMessage(executor, sendResponse) {
+  try {
+    const result = await executor();
+    sendResponse({ ok: true, result });
+  } catch (err) {
+    const error = err?.message || 'Capture failed';
+    await flashBadge('ERR', '#dc2626');
+    await chrome.storage.local.set({
+      [STORAGE_KEYS.LAST_CAPTURE]: {
+        ok: false,
+        error,
+        capturedAt: new Date().toISOString(),
+      },
+    });
+    sendResponse({ ok: false, error });
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'CAPTURE_TAB') {
-    (async () => {
-      try {
-        const result = await executeDomCapture(message.tabId, {
+    handleCaptureMessage(
+      () => executeDomCapture(message.tabId, { project: message.project }),
+      sendResponse
+    );
+    return true;
+  }
+
+  if (message?.type === 'CAPTURE_LINKEDIN_CONVERSATION') {
+    handleCaptureMessage(
+      () =>
+        executeLinkedInConversationCapture(message.tabId, {
           project: message.project,
-        });
-        sendResponse({ ok: true, result });
-      } catch (err) {
-        const error = err?.message || 'Capture failed';
-        await flashBadge('ERR', '#dc2626');
-        await chrome.storage.local.set({
-          [STORAGE_KEYS.LAST_CAPTURE]: {
-            ok: false,
-            error,
-            capturedAt: new Date().toISOString(),
-          },
-        });
-        sendResponse({ ok: false, error });
-      }
-    })();
+          frameId: message.frameId,
+        }),
+      sendResponse
+    );
     return true;
   }
 

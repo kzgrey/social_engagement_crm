@@ -18,6 +18,7 @@ import {
 } from '../shared/config.js';
 import { getRelevantMenuOptions } from '../shared/menu-registry.js';
 import { serializePageDom } from '../shared/dom-serializer.js';
+import { serializeActiveLinkedInConversation } from '../shared/linkedin-conversation-serializer.js';
 import { probePageContext } from '../shared/page-probe.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -109,6 +110,24 @@ test('menu-registry surfaces Capture for capturable pages and hides it otherwise
     DEFAULT_SETTINGS
   );
   assert.equal(nonCapturableOptions.length, 0);
+
+  const linkedInConvOptions = getRelevantMenuOptions(
+    {
+      isCapturable: true,
+      hostname: 'www.linkedin.com',
+      elementCount: 120,
+      isLinkedIn: true,
+      hasLinkedInConversation: true,
+      linkedInConversationTitle: 'Jane Doe',
+      linkedInMessageCount: 4,
+    },
+    DEFAULT_SETTINGS
+  );
+  assert.equal(linkedInConvOptions.length, 2);
+  assert.equal(linkedInConvOptions[1].id, 'capture-linkedin-conversation');
+  assert.equal(linkedInConvOptions[1].label, 'Capture LinkedIn Conversation');
+  assert.match(linkedInConvOptions[1].description, /Jane Doe.*4 visible messages/);
+  assert.deepEqual(linkedInConvOptions[1].badges, ['LinkedIn', 'Conversation', '4 Messages']);
 });
 
 test('serializePageDom and probePageContext extract expected DOM structure', () => {
@@ -348,6 +367,139 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
     );
     assert.equal(framesManifest.frames.length, 1);
     assert.equal(framesManifest.frames[0].frameId, 42);
+
+    // Verify CAPTURE_LINKEDIN_CONVERSATION persists scoped single-thread capture
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    try {
+      const makeThreadDom = () => {
+        const mentionAnchor = {
+          href: 'https://www.linkedin.com/company/acme-corp',
+          innerText: 'Acme Corp',
+          getAttribute: (name) => (name === 'href' ? '/company/acme-corp' : ''),
+          closest: () => null,
+        };
+        const msg1 = {
+          innerText: 'Jane Doe\nHi Zack, inviting you to keynote at Acme Corp!',
+          getAttribute: (name) =>
+            name === 'data-event-urn' ? 'urn:li:msg_event:thread-77:msg-1' : '',
+          contains: () => false,
+          querySelector: (sel) => {
+            if (sel.includes('msg-s-message-group__name')) return { innerText: 'Jane Doe' };
+            if (sel.includes('msg-s-message-group__meta')) {
+              return {
+                href: 'https://www.linkedin.com/in/janedoe',
+                innerText: 'Jane Doe',
+                getAttribute: (n) => (n === 'href' ? '/in/janedoe' : ''),
+              };
+            }
+            if (sel.includes('msg-s-event-listitem__body')) {
+              return {
+                innerText: 'Hi Zack, inviting you to keynote at Acme Corp!',
+                querySelectorAll: () => [mentionAnchor],
+              };
+            }
+            if (sel.includes('time')) {
+              return {
+                innerText: '10:15 AM',
+                getAttribute: (n) => (n === 'datetime' ? '2026-12-09T18:15:00Z' : ''),
+              };
+            }
+            return null;
+          },
+        };
+        const titleEl = { innerText: 'Jane Doe' };
+        const headerAnchor = {
+          href: 'https://www.linkedin.com/in/janedoe',
+          innerText: 'Jane Doe',
+          getAttribute: (n) => (n === 'href' ? '/in/janedoe' : ''),
+          closest: (sel) => (sel.includes('msg-thread__topcard') ? {} : null),
+        };
+        const activeThreadEl = {
+          outerHTML: '<div class="msg-thread" data-urn="urn:li:msg_conversation:thread-77"><h2>Jane Doe</h2><div class="msg-s-event-listitem">Hi Zack, inviting you to keynote at Acme Corp!</div></div>',
+          innerText: 'Jane Doe\nHi Zack, inviting you to keynote at Acme Corp!',
+          closest: () => null,
+          getBoundingClientRect: () => ({ width: 600, height: 800 }),
+          getAttribute: (name) =>
+            name === 'data-urn' ? 'urn:li:msg_conversation:thread-77' : '',
+          querySelector: (sel) => {
+            if (sel.includes('msg-s-message-list')) return {};
+            if (sel.includes('msg-entity-lockup__entity-title')) return titleEl;
+            return null;
+          },
+          querySelectorAll: (sel) => {
+            if (sel === 'a[href]') return [headerAnchor];
+            if (sel.includes('msg-s-message-list__event')) return [msg1];
+            if (sel === '*') return new Array(8);
+            return [];
+          },
+        };
+        return { activeThreadEl };
+      };
+
+      const { activeThreadEl } = makeThreadDom();
+      globalThis.window = {
+        location: {
+          href: 'https://www.linkedin.com/messaging/thread/thread-77/',
+          origin: 'https://www.linkedin.com',
+          hostname: 'www.linkedin.com',
+          pathname: '/messaging/thread/thread-77/',
+        },
+        innerWidth: 1280,
+        innerHeight: 800,
+      };
+      globalThis.document = {
+        title: '(1) Messaging | LinkedIn',
+        characterSet: 'UTF-8',
+        contentType: 'text/html',
+        referrer: '',
+        documentElement: {
+          children: [],
+          querySelectorAll: (sel) => (sel.includes('.msg-thread') ? [activeThreadEl] : []),
+        },
+        querySelectorAll: (sel) => (sel.includes('.msg-thread') ? [activeThreadEl] : []),
+      };
+
+      const prevExec = mockChrome.scripting.executeScript;
+      mockChrome.scripting.executeScript = async (injection) => {
+        if (injection.func === serializeActiveLinkedInConversation) {
+          return [{ frameId: 42, result: serializeActiveLinkedInConversation() }];
+        }
+        return prevExec(injection);
+      };
+
+      const convRes = await dispatch({
+        type: 'CAPTURE_LINKEDIN_CONVERSATION',
+        tabId: 1,
+        frameId: 42,
+        project: 'Alpha Research',
+      });
+      assert.equal(convRes.ok, true);
+      assert.ok(
+        convRes.result.filePath.startsWith(
+          path.join(tmpDir, 'Alpha Research', 'RawData', 'LinkedIn')
+        )
+      );
+      assert.equal(convRes.result.filename, '0001.html');
+      assert.equal(convRes.result.captureScope, 'linkedin-conversation');
+      assert.equal(convRes.result.messageCount, 1);
+      assert.deepEqual(convRes.result.sidecarFiles, ['0001.capture.json']);
+
+      const convHtml = await fs.readFile(convRes.result.filePath, 'utf8');
+      assert.match(convHtml, /data-kass-capture-scope="linkedin-conversation"/);
+      assert.doesNotMatch(convHtml, /Other Thread/);
+
+      const convMeta = JSON.parse(
+        await fs.readFile(path.join(path.dirname(convRes.result.filePath), '0001.capture.json'), 'utf8')
+      );
+      assert.equal(convMeta.captureScope, 'linkedin-conversation');
+      assert.equal(convMeta.conversation.externalId, 'urn:li:msg_conversation:thread-77');
+      assert.equal(convMeta.conversation.messages.length, 1);
+      assert.equal(convMeta.conversation.messages[0].mentions.length, 1);
+    } finally {
+      globalThis.window = origWindow;
+      globalThis.document = origDocument;
+    }
   } finally {
     globalThis.chrome = origChrome;
     await new Promise((resolve) => server.close(resolve));

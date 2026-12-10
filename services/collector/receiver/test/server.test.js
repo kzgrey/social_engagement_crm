@@ -336,3 +336,47 @@ test('POST /capture inlines matched and nested iframes and writes sidecar files 
     assert.equal(secondResult.filename, '0002.html');
   });
 });
+
+test('POST /capture persists scoped LinkedIn conversation and .capture.json sidecar', async () => {
+  const fixedDate = new Date(2026, 11, 9, 18, 20, 0);
+  await withServer({ now: () => fixedDate }, async ({ baseUrl }) => {
+    const response = await fetch(`${baseUrl}/capture`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: 'https://www.linkedin.com/messaging/thread/thread-99/',
+        title: 'Jane Doe',
+        doctype: '<!DOCTYPE html>',
+        html: '<html data-kass-capture-scope="linkedin-conversation" data-thread-id="thread-99"><body><div class="msg-thread">Hi!</div></body></html>',
+        captureScope: 'linkedin-conversation',
+        resourceType: 'conversation',
+        source: 'LinkedIn',
+        project: 'Scoped Conv',
+        conversation: {
+          externalId: 'thread-99',
+          namespace: 'linkedin:thread',
+          subject: 'Jane Doe',
+          messages: [
+            {
+              externalId: 'msg-1',
+              namespace: 'linkedin:urn',
+              type: 'direct_message',
+              content: 'Hi!',
+            },
+          ],
+        },
+      }),
+    });
+
+    assert.equal(response.status, 201);
+    const result = await response.json();
+    assert.equal(result.filename, '0001.html');
+    assert.equal(result.captureScope, 'linkedin-conversation');
+    assert.deepEqual(result.sidecarFiles, ['0001.capture.json']);
+
+    const metaPath = path.join(path.dirname(result.filePath), '0001.capture.json');
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+    assert.equal(meta.captureScope, 'linkedin-conversation');
+    assert.equal(meta.conversation.externalId, 'thread-99');
+  });
+});

@@ -2,10 +2,18 @@
  * Registry of page-contextual menu options.
  * Each option declares when it is relevant to the currently viewed page
  * and how it describes itself for that page context.
- *
- * Initial option: "capture" (serialize DOM and send to configured webservice endpoint).
- * Additional page-relevant options can be appended to MENU_OPTIONS.
  */
+function formatEndpointHost(settings) {
+  let endpointHost = settings?.endpointUrl || 'configured endpoint';
+  try {
+    const parsed = new URL(settings.endpointUrl);
+    endpointHost = parsed.host + parsed.pathname;
+  } catch {
+    // Keep raw string fallback
+  }
+  return endpointHost;
+}
+
 export const MENU_OPTIONS = [
   {
     id: 'capture',
@@ -22,13 +30,7 @@ export const MENU_OPTIONS = [
         typeof pageContext.elementCount === 'number'
           ? `${pageContext.elementCount.toLocaleString()} nodes`
           : 'full DOM';
-      let endpointHost = settings?.endpointUrl || 'configured endpoint';
-      try {
-        endpointHost = new URL(settings.endpointUrl).host + new URL(settings.endpointUrl).pathname;
-      } catch {
-        // Keep raw string fallback
-      }
-      return `Serialize ${nodes} from ${host} and send to ${endpointHost}`;
+      return `Serialize ${nodes} from ${host} and send to ${formatEndpointHost(settings)}`;
     },
     getBadges(pageContext) {
       const badges = ['DOM'];
@@ -43,6 +45,44 @@ export const MENU_OPTIONS = [
       return badges;
     },
   },
+  {
+    id: 'capture-linkedin-conversation',
+    label: 'Capture LinkedIn Conversation',
+    action: 'capture-linkedin-conversation',
+    contextMenuTitle: 'Capture LinkedIn Conversation',
+    isPrimary: false,
+    tagLabel: 'Thread',
+    isRelevant(pageContext) {
+      return Boolean(
+        pageContext &&
+          pageContext.isCapturable &&
+          pageContext.isLinkedIn &&
+          pageContext.hasLinkedInConversation
+      );
+    },
+    getDescription(pageContext, settings) {
+      const target = pageContext.linkedInConversationTitle
+        ? `"${pageContext.linkedInConversationTitle}"`
+        : 'active conversation';
+      const countText =
+        typeof pageContext.linkedInMessageCount === 'number' && pageContext.linkedInMessageCount > 0
+          ? ` (${pageContext.linkedInMessageCount} visible message${pageContext.linkedInMessageCount === 1 ? '' : 's'})`
+          : '';
+      return `Capture only ${target}${countText} and send to ${formatEndpointHost(settings)}`;
+    },
+    getBadges(pageContext) {
+      const badges = ['LinkedIn', 'Conversation'];
+      if (
+        typeof pageContext.linkedInMessageCount === 'number' &&
+        pageContext.linkedInMessageCount > 0
+      ) {
+        badges.push(
+          `${pageContext.linkedInMessageCount} ${pageContext.linkedInMessageCount === 1 ? 'Message' : 'Messages'}`
+        );
+      }
+      return badges;
+    },
+  },
 ];
 
 export function getRelevantMenuOptions(pageContext, settings) {
@@ -51,6 +91,7 @@ export function getRelevantMenuOptions(pageContext, settings) {
     label: option.label,
     action: option.action,
     isPrimary: Boolean(option.isPrimary),
+    tagLabel: option.tagLabel || (option.isPrimary ? 'DOM' : ''),
     description: option.getDescription(pageContext, settings),
     badges: option.getBadges(pageContext),
   }));

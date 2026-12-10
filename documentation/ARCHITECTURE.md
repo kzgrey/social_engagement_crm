@@ -83,8 +83,8 @@ For the initial LinkedIn desktop workflow:
 
 1. Chrome runs with an authenticated client session.
 2. Browser automation navigates through the relevant conversations, messages, notifications, or other accessible content.
-3. A Chrome extension captures the relevant platform-native data across the top document and loaded embedded `<iframe>` documents (`allFrames: true`) and transmits it to the receiving system (default client timeout `120000` ms, max `600000` ms).
-4. The receiving system durably accepts the capture (up to `500 MiB` default `DEFAULT_MAX_BODY_BYTES`, writing an inlined `.html` file alongside `_frame-<id>.html` and `.frames.json` sidecar files when iframes are present) and acknowledges receipt.
+3. A Chrome extension captures the relevant platform-native data—either the full page across the top document and loaded embedded `<iframe>` documents (`allFrames: true`), or a scoped single active conversation via **Capture LinkedIn Conversation** (`captureScope: "linkedin-conversation"`)—and transmits it to the receiving system (default client timeout `120000` ms, max `600000` ms).
+4. The receiving system durably accepts the capture (up to `500 MiB` default `DEFAULT_MAX_BODY_BYTES`, writing an inlined `.html` file alongside `_frame-<id>.html`, `.frames.json`, and `.capture.json` sidecars when applicable) and acknowledges receipt.
 
 Browser automation and the Chrome extension are cooperating parts of the Collector. Other platforms may use supported APIs, webhooks, or other authorized collection mechanisms instead of browser automation.
 
@@ -124,7 +124,7 @@ A logical record or event describing a successfully committed canonical mutation
 
 This contract describes changes to persisted canonical data, not the raw-to-canonical conversion code itself. Downstream components can retrieve the canonical entity by ID rather than requiring a full entity payload in every change event.
 
-For LinkedIn HTML captures, `LinkedInNormalizer` (`services/ingestor/src/kass_ingestor/normalizers/linkedin.py`) parses both structured JSON payloads and captured HTML documents (including `meta[name="como-t"]`, serialized React/Como components inside `window.__como_rehydration__.push(...)` matched by `props.viewTrackingSpecs.viewName`, and inlined/sidecar iframes). A dry-run CLI (`python3 -m kass_ingestor.cli` / `scripts/inspect-capture.sh`) extracts and prints the normalized entities from a captured `.html` file without writing to the database.
+For LinkedIn HTML captures, `LinkedInNormalizer` (`services/ingestor/src/kass_ingestor/normalizers/linkedin.py`) parses structured JSON payloads, scoped single-conversation HTML/JSON captures (`data-kass-capture-scope="linkedin-conversation"` / `.capture.json`), and full-page HTML documents (including `meta[name="como-t"]`, serialized React/Como components inside `window.__como_rehydration__.push(...)` matched by `props.viewTrackingSpecs.viewName`, and inlined/sidecar iframes). A dry-run CLI (`python3 -m kass_ingestor.cli` / `scripts/inspect-capture.sh`) inspects a captured `.html` file or a batch directory of captures without writing to the database.
 
 Current LinkedIn HTML extraction rules and verified coverage:
 

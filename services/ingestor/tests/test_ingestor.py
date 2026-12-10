@@ -7,8 +7,37 @@ import unittest
 
 from kass_contracts import ChangeOperation, RawCapture
 from kass_ingestor import IngestorService, InMemoryCanonicalRepository
-from kass_ingestor.cli import inspect_capture_file
+from kass_ingestor.cli import inspect_capture_batch, inspect_capture_file
 from kass_ingestor.normalizers import LinkedInNormalizer
+
+
+SAMPLE_SCOPED_CONVERSATION_HTML = """<!DOCTYPE html>
+<html data-kass-capture-scope="linkedin-conversation" data-thread-id="urn:li:msg_conversation:7788" data-source-url="https://www.linkedin.com/messaging/thread/7788/">
+<head><meta charset="utf-8"><title>Jane Doe</title></head>
+<body>
+  <div class="msg-thread" data-urn="urn:li:msg_conversation:7788">
+    <div class="msg-thread__topcard">
+      <a class="msg-entity-lockup__entity-title" href="https://www.linkedin.com/in/janedoe">Jane Doe</a>
+    </div>
+    <ul class="msg-s-message-list">
+      <li class="msg-s-message-list__event" data-event-urn="urn:li:msg_event:1001">
+        <time class="msg-s-message-list__time-heading">Dec 9</time>
+        <div class="msg-s-message-group__meta">
+          <a class="msg-s-message-group__profile-link" href="https://www.linkedin.com/in/janedoe">
+            <span class="msg-s-message-group__name">Jane Doe</span>
+          </a>
+          <time class="msg-s-message-group__timestamp">10:15 AM</time>
+        </div>
+        <p class="msg-s-event-listitem__body">Hi Zack, let's chat about <a href="https://www.linkedin.com/company/acme-corp">Acme Corp</a>!</p>
+      </li>
+      <li class="msg-s-message-list__event" data-event-urn="urn:li:msg_event:1002">
+        <p class="msg-s-event-listitem__body">Sending calendar details shortly.</p>
+      </li>
+    </ul>
+  </div>
+</body>
+</html>
+"""
 
 
 SAMPLE_LINKEDIN_COMO_HTML = """<!DOCTYPE html>
@@ -246,6 +275,41 @@ class IngestorTestCase(unittest.TestCase):
             # Ensure JSON serializable
             encoded = json.dumps(cli_bundle.to_dict())
             self.assertIn("727000111222", encoded)
+
+    def test_scoped_linkedin_conversation_and_batch_cli(self) -> None:
+        capture = RawCapture(
+            capture_id="cap-scoped-1",
+            platform_id="linkedin",
+            platform_connection_id="conn-ext",
+            resource_type="conversation",
+            payload_format="captured-html",
+            payload_version="1.0",
+            payload={"html": SAMPLE_SCOPED_CONVERSATION_HTML},
+        )
+        bundle = LinkedInNormalizer().normalize(capture)
+        self.assertEqual(len(bundle.conversations), 1)
+        conv = bundle.conversations[0]
+        self.assertEqual(conv.external_id, "urn:li:msg_conversation:7788")
+        self.assertEqual(conv.subject, "Jane Doe")
+        self.assertEqual(len(conv.messages), 2)
+        self.assertEqual(conv.messages[0].external_id, "urn:li:msg_event:1001")
+        self.assertEqual(conv.messages[0].author_display_name, "Jane Doe")
+        self.assertEqual(conv.messages[0].relative_timestamp, "Dec 9 10:15 AM")
+        # Second message carries forward grouped sender and date heading
+        self.assertEqual(conv.messages[1].author_display_name, "Jane Doe")
+        self.assertEqual(len(bundle.mentions), 1)
+        self.assertEqual(bundle.mentions[0].mention_text, "Acme Corp")
+
+        # Verify batch directory dry-run skips _frame-*.html sidecars and reads .capture.json
+        with tempfile.TemporaryDirectory() as tmpdir:
+            batch_dir = Path(tmpdir)
+            (batch_dir / "0001.html").write_text(SAMPLE_LINKEDIN_COMO_HTML, encoding="utf-8")
+            (batch_dir / "0001_frame-42.html").write_text("<html><body>sidecar</body></html>", encoding="utf-8")
+            (batch_dir / "0002.html").write_text(SAMPLE_SCOPED_CONVERSATION_HTML, encoding="utf-8")
+            batch_results = inspect_capture_batch(batch_dir)
+            self.assertEqual([p.name for p, _ in batch_results], ["0001.html", "0002.html"])
+            self.assertEqual(len(batch_results[0][1].conversations), 1)
+            self.assertEqual(len(batch_results[1][1].conversations[0].messages), 2)
 
     def test_malformed_or_unsupported_capture_is_quarantined(self) -> None:
         repo = InMemoryCanonicalRepository()

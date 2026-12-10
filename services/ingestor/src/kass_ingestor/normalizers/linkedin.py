@@ -745,6 +745,274 @@ def _extract_mentions_from_commentary(
     return mentions, identities
 
 
+class _ScopedConversationHtmlParser(HTMLParser):
+    """Parses a single-conversation HTML capture (data-kass-capture-scope='linkedin-conversation')."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.thread_id: Optional[str] = None
+        self.source_url: Optional[str] = None
+        self.title: str = ""
+        self.participants: dict[tuple[str, str], NormalizedIdentity] = {}
+        self.messages: list[dict[str, Any]] = []
+
+        self._depth = 0
+        self._in_title = False
+        self._title_chunks: list[str] = []
+
+        self._header_depth: Optional[int] = None
+        self._header_chunks: list[str] = []
+
+        self._date_heading_depth: Optional[int] = None
+        self._date_heading_chunks: list[str] = []
+        self._current_date_heading = ""
+
+        self._event_depth: Optional[int] = None
+        self._current_event: Optional[dict[str, Any]] = None
+
+        self._sender_name_depth: Optional[int] = None
+        self._sender_name_chunks: list[str] = []
+
+        self._body_depth: Optional[int] = None
+        self._body_chunks: list[str] = []
+
+        self._time_depth: Optional[int] = None
+        self._time_chunks: list[str] = []
+
+        self._anchor_depth: Optional[int] = None
+        self._anchor_href: str = ""
+        self._anchor_urn: str = ""
+        self._anchor_chunks: list[str] = []
+        self._anchor_in_body: bool = False
+        self._anchor_in_sender_or_header: bool = False
+
+        self._current_sender: Optional[NormalizedIdentity] = None
+
+    @staticmethod
+    def _classes(attr_map: dict[str, str]) -> set[str]:
+        return set(attr_map.get("class", "").split())
+
+    def _parse_profile_anchor(
+        self, href: str, text: str, urn: str
+    ) -> Optional[NormalizedIdentity]:
+        m_in = _IN_PROFILE_RE.search(href)
+        m_co = _COMPANY_RE.search(href)
+        if not m_in and not m_co:
+            return None
+        vanity = m_co.group(1) if m_co else m_in.group(1)
+        id_type = "organization" if m_co else "person"
+        ext_id = urn or vanity
+        ext_ns = "linkedin:urn" if urn else ("linkedin:company" if m_co else "linkedin:vanity")
+        return NormalizedIdentity(
+            external_id=ext_id,
+            external_namespace=ext_ns,
+            identity_type=id_type,
+            entity_urn=urn or None,
+            vanity_name=vanity,
+            display_name=text.strip() or None,
+            profile_url=href,
+        )
+
+    _VOID_TAGS = frozenset(
+        {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+    )
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        tag_lower = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        classes = self._classes(attr_map)
+
+        if tag_lower in self._VOID_TAGS:
+            if self._body_depth is not None and tag_lower == "br":
+                self._body_chunks.append("\n")
+            return
+
+        self._depth += 1
+
+        if tag_lower == "html":
+            self.thread_id = attr_map.get("data-thread-id") or None
+            self.source_url = attr_map.get("data-source-url") or None
+
+        if tag_lower == "title":
+            self._in_title = True
+            self._title_chunks = []
+
+        if self._header_depth is None and (
+            "msg-entity-lockup__entity-title" in classes
+            or "msg-overlay-bubble-header__title" in classes
+        ):
+            self._header_depth = self._depth
+            self._header_chunks = []
+
+        if self._date_heading_depth is None and "msg-s-message-list__time-heading" in classes:
+            self._date_heading_depth = self._depth
+            self._date_heading_chunks = []
+
+        data_urn = attr_map.get("data-urn", "")
+        is_message_urn = "msg_event" in data_urn or "msg_message" in data_urn
+        is_event_start = (
+            "msg-thread" not in classes
+            and (
+                "msg-s-message-list__event" in classes
+                or "msg-s-event-listitem" in classes
+                or bool(attr_map.get("data-event-urn"))
+                or is_message_urn
+            )
+        )
+        if self._event_depth is None and is_event_start:
+            self._event_depth = self._depth
+            msg_urn = attr_map.get("data-event-urn") or (data_urn if is_message_urn else "")
+            self._current_event = {
+                "externalId": msg_urn,
+                "urn": msg_urn,
+                "sender": None,
+                "senderName": "",
+                "bodyParts": [],
+                "timeIso": None,
+                "timeLabel": "",
+                "dateHeading": self._current_date_heading,
+                "mentions": [],
+            }
+
+        if self._current_event is not None:
+            event_urn_attr = attr_map.get("data-event-urn") or (data_urn if is_message_urn else "")
+            if event_urn_attr and not self._current_event["urn"]:
+                self._current_event["urn"] = event_urn_attr
+                self._current_event["externalId"] = event_urn_attr
+
+            if self._sender_name_depth is None and "msg-s-message-group__name" in classes:
+                self._sender_name_depth = self._depth
+                self._sender_name_chunks = []
+
+            if self._body_depth is None and (
+                "msg-s-event-listitem__body" in classes or "msg-s-event__content" in classes
+            ):
+                self._body_depth = self._depth
+                self._body_chunks = []
+
+            if self._time_depth is None and (
+                tag_lower == "time" or "msg-s-message-group__timestamp" in classes
+            ):
+                if "msg-s-message-list__time-heading" not in classes:
+                    self._time_depth = self._depth
+                    self._time_chunks = []
+                    if attr_map.get("datetime"):
+                        self._current_event["timeIso"] = attr_map["datetime"]
+
+        if tag_lower == "a" and self._anchor_depth is None and attr_map.get("href"):
+            self._anchor_depth = self._depth
+            self._anchor_href = attr_map["href"]
+            self._anchor_urn = attr_map.get("data-entity-urn") or attr_map.get("data-urn") or ""
+            self._anchor_chunks = []
+            self._anchor_in_body = self._body_depth is not None
+            self._anchor_in_sender_or_header = (
+                self._current_event is None
+                or self._body_depth is None
+            )
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in self._VOID_TAGS:
+            return
+
+        if tag_lower == "title" and self._in_title:
+            self._in_title = False
+            self.title = "".join(self._title_chunks).strip()
+            self._title_chunks = []
+
+        if self._anchor_depth == self._depth:
+            anchor_text = "".join(self._anchor_chunks).strip()
+            identity = self._parse_profile_anchor(
+                self._anchor_href, anchor_text, self._anchor_urn
+            )
+            if identity is not None:
+                key = (identity.external_namespace, identity.external_id)
+                if self._anchor_in_sender_or_header:
+                    self.participants.setdefault(key, identity)
+                    if self._current_event is not None:
+                        self._current_sender = identity
+                        self._current_event["sender"] = identity
+                if self._anchor_in_body and self._current_event is not None:
+                    self.participants.setdefault(key, identity)
+                    self._current_event["mentions"].append((anchor_text, identity))
+            self._anchor_depth = None
+            self._anchor_chunks = []
+
+        if self._time_depth == self._depth and self._current_event is not None:
+            self._current_event["timeLabel"] = "".join(self._time_chunks).strip()
+            self._time_depth = None
+            self._time_chunks = []
+
+        if self._body_depth == self._depth and self._current_event is not None:
+            self._current_event["bodyParts"].append("".join(self._body_chunks).strip())
+            self._body_depth = None
+            self._body_chunks = []
+
+        if self._sender_name_depth == self._depth and self._current_event is not None:
+            self._current_event["senderName"] = "".join(self._sender_name_chunks).strip()
+            self._sender_name_depth = None
+            self._sender_name_chunks = []
+
+        if self._date_heading_depth == self._depth:
+            heading = "".join(self._date_heading_chunks).strip()
+            if heading:
+                self._current_date_heading = heading
+                if self._current_event is not None:
+                    self._current_event["dateHeading"] = heading
+            self._date_heading_depth = None
+            self._date_heading_chunks = []
+
+        if self._header_depth == self._depth:
+            hdr = "".join(self._header_chunks).strip()
+            if hdr and not self.title:
+                self.title = hdr
+            self._header_depth = None
+            self._header_chunks = []
+
+        if self._event_depth == self._depth and self._current_event is not None:
+            ev = self._current_event
+            if ev["sender"] is None and ev["senderName"]:
+                if (
+                    self._current_sender is not None
+                    and self._current_sender.display_name == ev["senderName"]
+                ):
+                    ev["sender"] = self._current_sender
+                else:
+                    sender_id = NormalizedIdentity(
+                        external_id=ev["senderName"],
+                        external_namespace="linkedin:display_name",
+                        identity_type="person",
+                        display_name=ev["senderName"],
+                    )
+                    self._current_sender = sender_id
+                    ev["sender"] = sender_id
+            elif ev["sender"] is None and self._current_sender is not None:
+                ev["sender"] = self._current_sender
+
+            if ev["bodyParts"]:
+                self.messages.append(ev)
+            self._current_event = None
+            self._event_depth = None
+
+        self._depth = max(0, self._depth - 1)
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._title_chunks.append(data)
+        if self._header_depth is not None:
+            self._header_chunks.append(data)
+        if self._date_heading_depth is not None:
+            self._date_heading_chunks.append(data)
+        if self._sender_name_depth is not None:
+            self._sender_name_chunks.append(data)
+        if self._body_depth is not None:
+            self._body_chunks.append(data)
+        if self._time_depth is not None:
+            self._time_chunks.append(data)
+        if self._anchor_depth is not None:
+            self._anchor_chunks.append(data)
+
+
 class LinkedInNormalizer:
     """Translates LinkedIn RawCapture payloads (HTML or structured JSON) into canonical bundles."""
 
@@ -755,6 +1023,11 @@ class LinkedInNormalizer:
             raise ValueError(f"Unsupported platform '{capture.platform_id}' for LinkedInNormalizer")
 
         payload = capture.payload
+        if isinstance(payload.get("conversation"), dict):
+            return self._normalize_structured_payload(
+                {"conversations": [payload["conversation"]]}
+            )
+
         if isinstance(payload.get("conversations"), list) or isinstance(
             payload.get("notifications"), list
         ):
@@ -762,6 +1035,8 @@ class LinkedInNormalizer:
 
         html = payload.get("html")
         if isinstance(html, str) and html.strip():
+            if 'data-kass-capture-scope="linkedin-conversation"' in html:
+                return self._normalize_scoped_conversation_html(html)
             frame_htmls = [
                 f["html"]
                 for f in (payload.get("frames") or [])
@@ -771,6 +1046,96 @@ class LinkedInNormalizer:
 
         raise ValueError(
             "LinkedIn capture payload must include 'conversations'/'notifications' or 'html'"
+        )
+
+    def _normalize_scoped_conversation_html(self, html: str) -> NormalizedBundle:
+        parser = _ScopedConversationHtmlParser()
+        parser.feed(html)
+        parser.close()
+
+        thread_id = parser.thread_id or "active-thread"
+        thread_ns = "linkedin:urn" if thread_id.startswith("urn:") else "linkedin:thread"
+
+        identities: dict[tuple[str, str], NormalizedIdentity] = dict(parser.participants)
+        participant_ids: list[str] = [ident.external_id for ident in parser.participants.values()]
+        messages: list[NormalizedMessage] = []
+        all_mentions: list[NormalizedMention] = []
+        warnings: list[str] = []
+        missing_native_msg_ids = 0
+
+        for idx, ev in enumerate(parser.messages, start=1):
+            msg_urn = ev.get("urn") or ""
+            if msg_urn:
+                msg_ext_id = msg_urn
+                msg_ns = "linkedin:urn"
+            else:
+                msg_ext_id = f"{thread_id}#msg-{idx}"
+                msg_ns = f"linkedin:thread-dom:{thread_id}"
+                missing_native_msg_ids += 1
+
+            sender: Optional[NormalizedIdentity] = ev.get("sender")
+            if sender is not None:
+                identities.setdefault((sender.external_namespace, sender.external_id), sender)
+                if sender.external_id not in participant_ids:
+                    participant_ids.append(sender.external_id)
+
+            msg_mentions: list[NormalizedMention] = []
+            for mention_text, target in ev.get("mentions") or []:
+                if not mention_text:
+                    continue
+                mention = NormalizedMention(
+                    external_id=f"{msg_ext_id}:{target.external_id}",
+                    external_namespace="linkedin:mention",
+                    message_external_id=msg_ext_id,
+                    mention_text=mention_text,
+                    is_explicit_link=True,
+                    target_identity_external_id=target.external_id,
+                    target_identity_namespace=target.external_namespace,
+                    target_url=target.profile_url,
+                )
+                msg_mentions.append(mention)
+                all_mentions.append(mention)
+
+            rel_ts = " ".join(
+                part for part in (ev.get("dateHeading"), ev.get("timeLabel")) if part
+            ).strip() or None
+
+            content = "\n".join(p for p in ev.get("bodyParts") or [] if p).strip()
+            messages.append(
+                NormalizedMessage(
+                    external_id=msg_ext_id,
+                    external_namespace=msg_ns,
+                    content=content,
+                    message_type="direct_message",
+                    conversation_external_id=thread_id,
+                    author_external_id=sender.external_id if sender else None,
+                    author_namespace=sender.external_namespace if sender else "linkedin:id",
+                    author_display_name=sender.display_name if sender else None,
+                    relative_timestamp=rel_ts,
+                    mentions=tuple(msg_mentions),
+                )
+            )
+
+        if missing_native_msg_ids > 0:
+            warnings.append(
+                f"{missing_native_msg_ids} message(s) lacked native data-event-urn/data-urn attributes and used scoped DOM positional fallback IDs."
+            )
+
+        conversation = NormalizedConversation(
+            external_id=thread_id,
+            external_namespace=thread_ns,
+            subject=parser.title or None,
+            thread_urn=thread_id if thread_id.startswith("urn:") else None,
+            participant_external_ids=tuple(participant_ids),
+            messages=tuple(messages),
+        )
+
+        return NormalizedBundle(
+            platform=NormalizedPlatformMetadata(platform_id="linkedin"),
+            identities=tuple(identities.values()),
+            conversations=(conversation,),
+            mentions=tuple(all_mentions),
+            warnings=tuple(warnings),
         )
 
     def _normalize_structured_payload(self, payload: dict[str, Any]) -> NormalizedBundle:
@@ -788,6 +1153,26 @@ class LinkedInNormalizer:
 
             messages: list[NormalizedMessage] = []
             participants: list[str] = []
+            for raw_p in conv.get("participants") or []:
+                if not isinstance(raw_p, dict) or not raw_p.get("externalId"):
+                    continue
+                p_id = str(raw_p["externalId"])
+                p_ns = str(raw_p.get("namespace") or "linkedin:id")
+                identities.setdefault(
+                    (p_ns, p_id),
+                    NormalizedIdentity(
+                        external_id=p_id,
+                        external_namespace=p_ns,
+                        identity_type=str(raw_p.get("identityType") or "person"),
+                        entity_urn=_as_opt_str(raw_p.get("entityUrn")),
+                        vanity_name=_as_opt_str(raw_p.get("vanityName")),
+                        display_name=_as_opt_str(raw_p.get("displayName")),
+                        profile_url=_as_opt_str(raw_p.get("profileUrl")),
+                    ),
+                )
+                if p_id not in participants:
+                    participants.append(p_id)
+
             for msg in raw_messages:
                 if not isinstance(msg, dict) or not msg.get("externalId") or "content" not in msg:
                     raise ValueError("Each LinkedIn message requires 'externalId' and 'content'")
@@ -817,6 +1202,20 @@ class LinkedInNormalizer:
                         continue
                     target_id = _as_opt_str(raw_m.get("targetIdentityExternalId"))
                     target_ns = _as_opt_str(raw_m.get("targetIdentityNamespace")) or "linkedin:id"
+                    raw_target_ident = raw_m.get("targetIdentity")
+                    if target_id and isinstance(raw_target_ident, dict):
+                        identities.setdefault(
+                            (target_ns, target_id),
+                            NormalizedIdentity(
+                                external_id=target_id,
+                                external_namespace=target_ns,
+                                identity_type=str(raw_target_ident.get("identityType") or "person"),
+                                entity_urn=_as_opt_str(raw_target_ident.get("entityUrn")),
+                                vanity_name=_as_opt_str(raw_target_ident.get("vanityName")),
+                                display_name=_as_opt_str(raw_target_ident.get("displayName")),
+                                profile_url=_as_opt_str(raw_target_ident.get("profileUrl")),
+                            ),
+                        )
                     mention = NormalizedMention(
                         external_id=str(
                             raw_m.get("externalId") or f"{msg_ext_id}:{raw_m['mentionText']}"
@@ -846,6 +1245,7 @@ class LinkedInNormalizer:
                         parent_external_id=(
                             str(msg["parentExternalId"]) if msg.get("parentExternalId") else None
                         ),
+                        relative_timestamp=_as_opt_str(msg.get("relativeTimestamp")),
                         mentions=tuple(msg_mentions),
                     )
                 )
@@ -855,6 +1255,7 @@ class LinkedInNormalizer:
                     external_id=str(conv["externalId"]),
                     external_namespace=str(conv.get("namespace") or "linkedin:global"),
                     subject=conv.get("subject"),
+                    thread_urn=_as_opt_str(conv.get("threadUrn")),
                     participant_external_ids=tuple(participants),
                     messages=tuple(messages),
                 )

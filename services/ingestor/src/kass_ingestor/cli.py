@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Dry-run CLI to inspect entities extracted by a normalizer from a captured HTML file (no DB writes)."""
+"""Dry-run CLI to inspect entities extracted from captured HTML files or batches (no DB writes)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
 from kass_contracts import RawCapture
 from kass_ingestor.normalizers import LinkedInNormalizer, NormalizedBundle
+
+
+_FRAME_SIDECAR_RE = re.compile(r"_frame-[^/\\]+\.html$", re.IGNORECASE)
 
 
 def _load_sidecar_frames(html_path: Path, explicit_manifest: Path | None) -> list[dict[str, Any]]:
@@ -43,6 +47,17 @@ def _load_sidecar_frames(html_path: Path, explicit_manifest: Path | None) -> lis
     return frames
 
 
+def _load_capture_metadata(html_path: Path) -> dict[str, Any] | None:
+    candidate = html_path.with_suffix(".capture.json")
+    if not candidate.is_file():
+        return None
+    try:
+        parsed = json.loads(candidate.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
 def inspect_capture_file(
     html_path: Path,
     *,
@@ -54,20 +69,63 @@ def inspect_capture_file(
 
     html = html_path.read_text(encoding="utf-8", errors="replace")
     frames = _load_sidecar_frames(html_path, frames_manifest)
+    capture_meta = _load_capture_metadata(html_path)
+
+    payload: dict[str, Any] = {
+        "html": html,
+        "frames": frames,
+    }
+    if capture_meta and isinstance(capture_meta.get("conversation"), dict):
+        payload["conversation"] = capture_meta["conversation"]
 
     capture = RawCapture(
         capture_id=f"cli-dry-run:{html_path.name}",
         platform_id=platform,
         platform_connection_id="cli-dry-run",
-        resource_type="html_document",
+        resource_type=(
+            str(capture_meta["resourceType"])
+            if capture_meta and capture_meta.get("resourceType")
+            else "html_document"
+        ),
         payload_format="captured-html",
         payload_version="1.0",
-        payload={
-            "html": html,
-            "frames": frames,
-        },
+        payload=payload,
     )
     return LinkedInNormalizer().normalize(capture)
+
+
+def discover_batch_html_files(target: Path) -> list[Path]:
+    if target.is_file():
+        return [target]
+    if target.is_dir():
+        files = [
+            p
+            for p in sorted(target.glob("*.html"))
+            if not _FRAME_SIDECAR_RE.search(p.name)
+        ]
+        return files
+    return []
+
+
+def inspect_capture_batch(
+    target: Path,
+    *,
+    platform: str = "linkedin",
+    frames_manifest: Path | None = None,
+) -> list[tuple[Path, NormalizedBundle]]:
+    files = discover_batch_html_files(target)
+    if not files:
+        raise FileNotFoundError(f"No capture .html files found at: {target}")
+    results: list[tuple[Path, NormalizedBundle]] = []
+    for html_file in files:
+        manifest = frames_manifest if len(files) == 1 else None
+        results.append(
+            (
+                html_file,
+                inspect_capture_file(html_file, platform=platform, frames_manifest=manifest),
+            )
+        )
+    return results
 
 
 def _format_summary(bundle: NormalizedBundle, html_path: Path) -> str:
@@ -94,9 +152,13 @@ def _format_summary(bundle: NormalizedBundle, html_path: Path) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Inspect entities extracted from a captured HTML file without writing to a database."
+        description="Inspect entities extracted from captured HTML files or a batch directory without writing to a database."
     )
-    parser.add_argument("html_file", type=Path, help="Path to the captured .html file")
+    parser.add_argument(
+        "target",
+        type=Path,
+        help="Path to a captured .html file or a batch directory containing .html captures",
+    )
     parser.add_argument(
         "--platform",
         default="linkedin",
@@ -116,20 +178,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not args.html_file.is_file():
-        print(f"Error: File not found: {args.html_file}", file=sys.stderr)
+    if not args.target.exists():
+        print(f"Error: Path not found: {args.target}", file=sys.stderr)
         return 1
 
-    bundle = inspect_capture_file(
-        args.html_file,
-        platform=args.platform,
-        frames_manifest=args.frames_manifest,
-    )
+    try:
+        batch_results = inspect_capture_batch(
+            args.target,
+            platform=args.platform,
+            frames_manifest=args.frames_manifest,
+        )
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     if args.format == "json":
-        print(json.dumps(bundle.to_dict(), indent=2, ensure_ascii=False))
+        if len(batch_results) == 1 and args.target.is_file():
+            print(json.dumps(batch_results[0][1].to_dict(), indent=2, ensure_ascii=False))
+        else:
+            print(
+                json.dumps(
+                    {
+                        "batchTarget": str(args.target),
+                        "fileCount": len(batch_results),
+                        "captures": [
+                            {"file": str(p), "bundle": b.to_dict()}
+                            for p, b in batch_results
+                        ],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
     else:
-        print(_format_summary(bundle, args.html_file))
+        for idx, (file_path, bundle) in enumerate(batch_results):
+            if idx > 0:
+                print("\n" + ("=" * 72) + "\n")
+            print(_format_summary(bundle, file_path))
     return 0
 
 
