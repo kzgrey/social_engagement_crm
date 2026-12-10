@@ -92,6 +92,10 @@ def main(argv: list[str] | None = None) -> int:
         title = ui.focus_chrome_window()
         snap = ui.inspect_messaging()
         print(f"Window: {title}")
+        print(f"Page URL: {snap.page_url or '<unavailable>'}")
+        if snap.safety_stop_reason:
+            print(f"SAFETY STOP ({snap.safety_stop_reason}): {snap.safety_stop_detail}")
+            return 3
         print(f"Visible conversation rows: {len(snap.rows)}")
         for row in snap.rows:
             marker = "*" if row.is_active else " "
@@ -137,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
             f"Finished: captured {summary.captured_count} conversation(s) "
             f"(reason={summary.stopped_reason})."
         )
+        if summary.stopped_reason in {"navigated_away_from_messaging", "captcha_detected"}:
+            return 3
         return 0
     except FailsafeAbortError as exc:
         print(f"\nAborted safely: {exc}", file=sys.stderr)

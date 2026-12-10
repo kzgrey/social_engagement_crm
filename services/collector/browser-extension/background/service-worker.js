@@ -11,6 +11,20 @@ import {
 } from '../shared/config.js';
 import { serializePageDom } from '../shared/dom-serializer.js';
 import { serializeActiveLinkedInConversation } from '../shared/linkedin-conversation-serializer.js';
+import { probePageContext } from '../shared/page-probe.js';
+
+function isLinkedInMessagingTabUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = (parsed.hostname || '').toLowerCase();
+    const isLinkedIn = host === 'linkedin.com' || host.endsWith('.linkedin.com');
+    const path = parsed.pathname || '/';
+    return isLinkedIn && (path === '/messaging' || path.startsWith('/messaging/'));
+  } catch {
+    return false;
+  }
+}
 
 const CONTEXT_MENU_IDS = {
   CAPTURE: 'kass-capture-dom',
@@ -247,6 +261,29 @@ async function executeLinkedInConversationCapture(tabId, options = {}) {
   const tab = await chrome.tabs.get(tabId);
   if (!tab || !isCapturableUrl(tab.url)) {
     throw new Error('This page cannot be captured. Open an http:// or https:// page.');
+  }
+
+  if (options.requireMessagingPath && !isLinkedInMessagingTabUrl(tab.url)) {
+    throw new Error(
+      `Safety stop: active tab navigated away from LinkedIn /messaging/ (${tab.url || 'unknown URL'}).`
+    );
+  }
+
+  try {
+    const probeResults = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: probePageContext,
+    });
+    if (
+      Array.isArray(probeResults) &&
+      probeResults.some((entry) => entry?.result?.hasVisibleCaptcha)
+    ) {
+      throw new Error('Safety stop: a visible CAPTCHA iframe was detected on the page.');
+    }
+  } catch (err) {
+    if (err?.message?.startsWith('Safety stop:')) {
+      throw err;
+    }
   }
 
   const target =
@@ -529,7 +566,7 @@ if (chrome.commands?.onCommand) {
     try {
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!activeTab?.id) return;
-      await executeLinkedInConversationCapture(activeTab.id);
+      await executeLinkedInConversationCapture(activeTab.id, { requireMessagingPath: true });
     } catch (err) {
       const error = err?.message || 'Capture failed';
       await flashBadge('ERR', '#dc2626');

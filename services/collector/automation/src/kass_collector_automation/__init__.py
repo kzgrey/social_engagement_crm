@@ -22,19 +22,30 @@ from kass_collector_automation.mouse import (
     pick_safe_target_point,
 )
 
+from kass_collector_automation.windows_chrome_uia import (
+    ConversationRow,
+    MessagingSnapshot,
+    WindowsChromeMessagingUIA,
+    is_linkedin_messaging_url,
+)
+
 __all__ = [
     "CheckpointStore",
+    "ConversationRow",
     "FailsafeAbortError",
     "InMemoryCheckpointStore",
     "InputBackend",
     "JsonFileCheckpointStore",
     "LinkedInConversationWalker",
+    "MessagingSnapshot",
     "MouseStep",
     "ScreenRect",
     "WalkConfig",
     "WalkSummary",
+    "WindowsChromeMessagingUIA",
     "emit_with_checkpoint",
     "generate_human_path",
+    "is_linkedin_messaging_url",
     "parse_hotkey",
     "pick_random_screen_point",
     "pick_safe_target_point",

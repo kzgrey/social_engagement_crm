@@ -42,6 +42,81 @@ export function probePageContext() {
     return rect.width > 0 && rect.height > 0;
   }
 
+  function detectVisibleCaptcha(roots) {
+    const captchaUrlOrTitleRe =
+      /(recaptcha|hcaptcha|arkose|funcaptcha|turnstile|challenges\.cloudflare\.com|checkpoint\/challenge|captcha)/i;
+    const captchaPhraseRe =
+      /(i(?:'m| am) not a robot|verify you are human|let'?s do a quick security check|complete the security check|select all (?:squares|images) with)/i;
+
+    const visibleCaptchaIframes = [];
+    const iframeEls = queryAllDeep(roots, 'iframe');
+    for (const el of iframeEls) {
+      if (!el || typeof el.getBoundingClientRect !== 'function') continue;
+      const rect = el.getBoundingClientRect();
+      if (!rect || rect.width < 100 || rect.height < 80) continue;
+
+      if (typeof window.getComputedStyle === 'function') {
+        try {
+          const style = window.getComputedStyle(el);
+          if (
+            style.display === 'none' ||
+            style.visibility === 'hidden' ||
+            Number.parseFloat(style.opacity || '1') === 0
+          ) {
+            continue;
+          }
+        } catch {
+          // Ignore getComputedStyle errors
+        }
+      }
+
+      const meta = [
+        typeof el.getAttribute === 'function' ? el.getAttribute('src') : el.src,
+        typeof el.getAttribute === 'function' ? el.getAttribute('title') : el.title,
+        typeof el.getAttribute === 'function' ? el.getAttribute('name') : el.name,
+      ]
+        .filter(Boolean)
+        .join(' ');
+      if (meta && captchaUrlOrTitleRe.test(meta)) {
+        visibleCaptchaIframes.push({
+          src: typeof el.getAttribute === 'function' ? el.getAttribute('src') || '' : el.src || '',
+          title:
+            typeof el.getAttribute === 'function' ? el.getAttribute('title') || '' : el.title || '',
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        });
+      }
+    }
+
+    let isSubframe = false;
+    try {
+      isSubframe = window.self !== window.top;
+    } catch {
+      isSubframe = true;
+    }
+
+    let isVisibleCaptchaFrame = false;
+    if (isSubframe && (window.innerWidth || 0) >= 100 && (window.innerHeight || 0) >= 80) {
+      const frameMeta = `${window.location?.href || ''} ${document.title || ''}`;
+      if (captchaUrlOrTitleRe.test(frameMeta)) {
+        isVisibleCaptchaFrame = true;
+      } else {
+        const bodyText = String(document.body?.innerText || document.body?.textContent || '').slice(
+          0,
+          1500
+        );
+        if (captchaPhraseRe.test(bodyText)) {
+          isVisibleCaptchaFrame = true;
+        }
+      }
+    }
+
+    return {
+      hasVisibleCaptcha: Boolean(isVisibleCaptchaFrame || visibleCaptchaIframes.length > 0),
+      visibleCaptchaIframes,
+    };
+  }
+
   function detectLinkedInConversation(roots) {
     const hostname = (window.location.hostname || '').toLowerCase();
     const isLinkedIn = hostname === 'linkedin.com' || hostname.endsWith('.linkedin.com');
@@ -133,6 +208,7 @@ export function probePageContext() {
   const mediaCount = document.querySelectorAll('img, video, audio, svg').length;
   const elementCount = document.querySelectorAll('*').length;
   const linkedInInfo = detectLinkedInConversation(roots);
+  const captchaInfo = detectVisibleCaptcha(roots);
 
   return {
     url: window.location.href,
@@ -148,5 +224,6 @@ export function probePageContext() {
     hasSelection: selectionText.length > 0,
     selectionLength: selectionText.length,
     ...linkedInInfo,
+    ...captchaInfo,
   };
 }

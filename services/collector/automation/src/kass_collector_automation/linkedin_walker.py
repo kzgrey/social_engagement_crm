@@ -106,6 +106,8 @@ class LinkedInConversationWalker:
         deadline = self.monotonic() + self.config.transition_timeout_s
         while self.monotonic() < deadline:
             snap = self.ui.inspect_messaging()
+            if snap.safety_stop_reason:
+                return snap
             if snap.active_index is not None:
                 active_row = snap.rows[snap.active_index]
                 if active_row.title and active_row.title != previous_title:
@@ -179,6 +181,14 @@ class LinkedInConversationWalker:
 
         for step_num in range(1, self.config.max_conversations + 1):
             before_snapshot = self.ui.inspect_messaging()
+            if before_snapshot.safety_stop_reason:
+                log(
+                    f"Safety stop ({before_snapshot.safety_stop_reason}): "
+                    f"{before_snapshot.safety_stop_detail or 'aborted'}"
+                )
+                stopped_reason = before_snapshot.safety_stop_reason
+                break
+
             active_title = ""
             if before_snapshot.active_index is not None:
                 active_title = before_snapshot.rows[before_snapshot.active_index].title
@@ -226,7 +236,14 @@ class LinkedInConversationWalker:
             self.input_backend.move_mouse_human(tx, ty)
             self.input_backend.click_left()
 
-            self._wait_for_active_change(active_title)
+            after_click = self._wait_for_active_change(active_title)
+            if after_click is not None and after_click.safety_stop_reason:
+                log(
+                    f"Safety stop ({after_click.safety_stop_reason}): "
+                    f"{after_click.safety_stop_detail or 'aborted'}"
+                )
+                stopped_reason = after_click.safety_stop_reason
+                break
             dwell = self.rng.uniform(self.config.min_delay_s, self.config.max_delay_s)
             log(f"  Waiting {dwell:.1f}s before next capture...")
             self.sleep(dwell)

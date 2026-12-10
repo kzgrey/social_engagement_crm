@@ -172,6 +172,35 @@ test('serializePageDom and probePageContext extract expected DOM structure', () 
     assert.equal(probed.formCount, 1);
     assert.equal(probed.tableCount, 1);
     assert.equal(probed.hasSelection, true);
+    assert.equal(probed.hasVisibleCaptcha, false);
+
+    // Hidden 0x0 reCAPTCHA Enterprise anchor iframe must be ignored; visible 320x480 challenge triggers
+    let fakeIframes = [
+      {
+        getBoundingClientRect: () => ({ width: 0, height: 0 }),
+        getAttribute: (k) => (k === 'src' ? 'https://www.google.com/recaptcha/enterprise/anchor' : ''),
+      },
+    ];
+    globalThis.document.querySelectorAll = (sel) => {
+      if (sel === '*') return new Array(5);
+      if (sel === 'table') return new Array(1);
+      if (sel === 'iframe') return fakeIframes;
+      return [];
+    };
+    assert.equal(probePageContext().hasVisibleCaptcha, false);
+
+    fakeIframes.push({
+      getBoundingClientRect: () => ({ width: 320, height: 480 }),
+      getAttribute: (k) =>
+        k === 'src'
+          ? 'https://www.google.com/recaptcha/enterprise/bframe'
+          : k === 'title'
+            ? 'recaptcha challenge expires in two minutes'
+            : '',
+    });
+    const captchaProbe = probePageContext();
+    assert.equal(captchaProbe.hasVisibleCaptcha, true);
+    assert.equal(captchaProbe.visibleCaptchaIframes.length, 1);
   } finally {
     globalThis.window = origWindow;
     globalThis.document = origDocument;
@@ -474,12 +503,21 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
         querySelectorAll: (sel) => (sel.includes('.msg-thread') ? [activeThreadEl] : []),
       };
 
+      let currentTabUrl = 'https://www.linkedin.com/messaging/thread/4de41224-033f-47db-b81c-792a8d6c2a05/';
+      let simulateVisibleCaptcha = false;
+      mockChrome.tabs.query = async () => [{ id: 1, url: currentTabUrl, active: true }];
+      mockChrome.tabs.get = async (tabId) => ({ id: tabId, url: currentTabUrl, active: true });
+
       const prevExec = mockChrome.scripting.executeScript;
       mockChrome.scripting.executeScript = async (injection) => {
         if (injection.func === serializeActiveLinkedInConversation) {
           return [{ frameId: 42, result: serializeActiveLinkedInConversation() }];
         }
-        return prevExec(injection);
+        const base = await prevExec(injection);
+        if (simulateVisibleCaptcha && Array.isArray(base) && base[0]?.result) {
+          base[0].result.hasVisibleCaptcha = true;
+        }
+        return base;
       };
 
       const convRes = await dispatch({
@@ -545,6 +583,19 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
 
       const clearedProj = await setActiveProject('', { addToHistory: false });
       assert.equal(clearedProj.lastProject, '');
+
+      // Safety stop when command hotkey runs outside LinkedIn /messaging/
+      currentTabUrl = 'https://www.linkedin.com/feed/';
+      await listeners.onCommand[0]('capture-linkedin-conversation');
+      assert.equal(storageData[STORAGE_KEYS.LAST_CAPTURE].ok, false);
+      assert.match(storageData[STORAGE_KEYS.LAST_CAPTURE].error, /navigated away/i);
+
+      // Safety stop when visible CAPTCHA iframe is detected on /messaging/
+      currentTabUrl = 'https://www.linkedin.com/messaging/thread/4de41224-033f-47db-b81c-792a8d6c2a05/';
+      simulateVisibleCaptcha = true;
+      await listeners.onCommand[0]('capture-linkedin-conversation');
+      assert.equal(storageData[STORAGE_KEYS.LAST_CAPTURE].ok, false);
+      assert.match(storageData[STORAGE_KEYS.LAST_CAPTURE].error, /CAPTCHA/i);
     } finally {
       globalThis.window = origWindow;
       globalThis.document = origDocument;

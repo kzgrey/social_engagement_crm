@@ -49,9 +49,10 @@ LinkedIn Messaging loads an embedded `interop-iframe` that runs Google reCAPTCHA
 4. **Receiver Confirmation & `SyncCheckpoint` Resumability**
    - `HttpReceiverClient` polls `GET /captures/latest` until a new capture ID confirms the extension's `POST /capture` completed and was durably saved to disk.
    - `JsonFileCheckpointStore` saves a canonical `SyncCheckpoint` (default `~/.kass-collector/linkedin-messaging-checkpoints.json`) tracking `last_thread_id` and up to 250 `seen_thread_ids`. Passing `--stop-on-seen` halts cleanly as soon as an incremental walk hits a previously captured thread.
-5. **Physical Failsafes**
-   - Move your physical mouse into the **top-left corner (`x <= 5, y <= 5`)** of the primary display at any time to trigger `FailsafeAbortError` and abort immediately.
-   - Or press `Ctrl+C` in the PowerShell terminal.
+5. **Physical & Navigation Safety Stops**
+   - Move your physical mouse into the **top-left corner (`x <= 5, y <= 5`)** of the primary display at any time to trigger `FailsafeAbortError` and abort immediately (or press `Ctrl+C`).
+   - **URL Path Guard (`navigated_away_from_messaging`):** Reads Chrome's toolbar Omnibox URL (with window/document title fallback) before each capture and during transitions; aborts automatically if Chrome leaves `linkedin.com/messaging/...` (e.g., `/feed/`, `/checkpoint/challenge/`, login).
+   - **Visible CAPTCHA Iframe Guard (`captcha_detected`):** Scans UIA `DocumentControl` frames (and in-browser `probePageContext` across frames) for a visibly sized (`>= 120×120 px` UIA / `>= 100×80 px` DOM) CAPTCHA/challenge iframe (`reCAPTCHA`, `hCaptcha`, `Arkose`/`FunCaptcha`, `Turnstile`, `Security Verification`), ignoring LinkedIn's hidden `0×0` background reCAPTCHA Enterprise anchor frame.
 
 ---
 

@@ -26,6 +26,7 @@ from kass_collector_automation.windows_chrome_uia import (
     MessagingSnapshot,
     WindowsChromeMessagingUIA,
     clean_conversation_row_title,
+    is_linkedin_messaging_url,
 )
 from kass_contracts import RawCapture
 
@@ -618,6 +619,188 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertLessEqual(inp.clicks[0][0], 400)
         self.assertGreaterEqual(inp.clicks[0][1], 290)
         self.assertLessEqual(inp.clicks[0][1], 370)
+
+    def test_is_linkedin_messaging_url_validation(self) -> None:
+        self.assertTrue(is_linkedin_messaging_url("https://www.linkedin.com/messaging/"))
+        self.assertTrue(is_linkedin_messaging_url("www.linkedin.com/messaging/thread/2-abc/?trk=1"))
+        self.assertTrue(is_linkedin_messaging_url("linkedin.com/messaging"))
+        self.assertFalse(is_linkedin_messaging_url("https://www.linkedin.com/feed/"))
+        self.assertFalse(is_linkedin_messaging_url("https://www.linkedin.com/checkpoint/challenge/123"))
+        self.assertFalse(is_linkedin_messaging_url("https://evil-linkedin.com/messaging/"))
+
+    def test_uia_stops_when_navigated_away_from_messaging_and_ignores_page_search_box(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _ValPattern:
+            def __init__(self, val: str) -> None:
+                self.Value = val
+
+        class _Node:
+            def __init__(self, *, name="", control_type="PaneControl", rect=None, value="", children=None):
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self.IsOffscreen = False
+                self._value = value
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+            def GetValuePattern(self):
+                return _ValPattern(self._value)
+
+        omnibox = _Node(name="Address and search bar", control_type="EditControl", value="www.linkedin.com/feed/")
+        # Inner search box inside DocumentControl should never be mistaken for Omnibox
+        search_messages = _Node(name="Search messages", control_type="EditControl", value="linkedin.com/messaging/")
+        doc = _Node(
+            name="Feed | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(0, 80, 1400, 900),
+            children=[search_messages],
+        )
+        chrome = _Node(name="Feed | LinkedIn - Google Chrome", control_type="WindowControl", children=[omnibox, doc])
+        desktop = _Node(children=[chrome])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return desktop
+
+        snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_messaging()
+        self.assertEqual(snap.page_url, "www.linkedin.com/feed/")
+        self.assertEqual(snap.safety_stop_reason, "navigated_away_from_messaging")
+        self.assertEqual(snap.rows, ())
+
+    def test_uia_stops_on_visible_captcha_iframe_and_ignores_hidden_recaptcha(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _ValPattern:
+            def __init__(self, val: str) -> None:
+                self.Value = val
+
+        class _Node:
+            def __init__(self, *, name="", control_type="PaneControl", rect=None, value="", children=None):
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self.IsOffscreen = False
+                self._value = value
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+            def GetValuePattern(self):
+                return _ValPattern(self._value)
+
+        omnibox = _Node(
+            name="Address and search bar",
+            control_type="EditControl",
+            value="www.linkedin.com/messaging/thread/abc/",
+        )
+        # Normal 0x0 hidden background reCAPTCHA Enterprise iframe should NOT trip safety check
+        hidden_recaptcha = _Node(
+            name="reCAPTCHA",
+            control_type="DocumentControl",
+            rect=_Rect(0, 0, 0, 0),
+            value="https://www.google.com/recaptcha/enterprise/anchor",
+        )
+        # Normal Messaging interop-iframe contains Conversation List -> ignored for CAPTCHA phrases even if a message says "challenge"
+        conv_list = _Node(
+            name="Conversation List",
+            control_type="ListControl",
+            children=[
+                _Node(
+                    control_type="ListItemControl",
+                    rect=_Rect(100, 200, 420, 300),
+                    children=[_Node(name="Alice Verify challenge . Active conversation", control_type="TextControl")],
+                )
+            ],
+        )
+        interop_doc = _Node(
+            control_type="DocumentControl",
+            rect=_Rect(80, 140, 1200, 880),
+            children=[conv_list],
+        )
+        top_doc = _Node(
+            name="Messaging | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(0, 80, 1400, 900),
+            children=[hidden_recaptcha, interop_doc],
+        )
+        chrome = _Node(
+            name="Messaging | LinkedIn - Google Chrome",
+            control_type="WindowControl",
+            children=[omnibox, top_doc],
+        )
+        desktop = _Node(children=[chrome])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return desktop
+
+        uia = WindowsChromeMessagingUIA(_auto=_FakeAuto())
+        clean_snap = uia.inspect_messaging()
+        self.assertIsNone(clean_snap.safety_stop_reason)
+        self.assertEqual(len(clean_snap.rows), 1)
+
+        # Now add a visible 360x480 CAPTCHA iframe modal
+        visible_captcha = _Node(
+            name="recaptcha challenge expires in two minutes",
+            control_type="DocumentControl",
+            rect=_Rect(450, 220, 810, 700),
+            value="https://www.google.com/recaptcha/enterprise/bframe",
+        )
+        top_doc._children.append(visible_captcha)
+        blocked_snap = uia.inspect_messaging()
+        self.assertEqual(blocked_snap.safety_stop_reason, "captcha_detected")
+        self.assertIn("360x480", blocked_snap.safety_stop_detail or "")
+
+    def test_walker_aborts_immediately_on_safety_stop_before_hotkey_or_next_step(self) -> None:
+        row0 = ConversationRow(0, "Alice", True, ScreenRect(100, 200, 400, 280), "Alice")
+        row1 = ConversationRow(1, "Bob", False, ScreenRect(100, 290, 400, 370), "Bob")
+        ui = _FakeUI(
+            [
+                MessagingSnapshot("Messaging | LinkedIn", (row0, row1), active_index=0, list_rect=None),
+                MessagingSnapshot("Messaging | LinkedIn", (row0, row1), active_index=0, list_rect=None),
+                MessagingSnapshot(
+                    "Security Verification | LinkedIn",
+                    (),
+                    active_index=None,
+                    list_rect=None,
+                    safety_stop_reason="captcha_detected",
+                    safety_stop_detail="Visible CAPTCHA iframe (360x480px)",
+                ),
+            ]
+        )
+        receiver = _FakeReceiver(
+            [CaptureReceipt("c1", "0001.html", "/tmp/0001.html", "linkedin-conversation", "t1", "Alice", 1, "t")]
+        )
+
+        class _HookedInput(_FakeInput):
+            def press_hotkey(self, hotkey: str) -> None:
+                super().press_hotkey(hotkey)
+                receiver.trigger_next()
+
+        inp = _HookedInput()
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=receiver,
+            config=WalkConfig(max_conversations=5, min_delay_s=0.0, max_delay_s=0.0, wander_probability=0.0),
+            sleep_fn=lambda _: None,
+            rng=random.Random(1),
+        )
+        summary = walker.run(log=lambda _: None)
+        self.assertEqual(summary.captured_count, 1)
+        self.assertEqual(summary.stopped_reason, "captcha_detected")
+        self.assertEqual(inp.hotkeys, ["ctrl+shift+y"])
 
 
 if __name__ == "__main__":

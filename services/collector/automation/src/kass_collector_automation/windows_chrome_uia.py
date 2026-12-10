@@ -7,12 +7,43 @@ import re
 import sys
 import time
 from typing import Any, Iterator, Optional, Protocol
+from urllib.parse import urlsplit
 
 from kass_collector_automation.mouse import ScreenRect
 
 
 _ACTIVE_MARKER = ". Active conversation"
 _DETAILS_MARKER = ". Press return to go to conversation details"
+
+_CAPTCHA_FRAME_RE = re.compile(
+    r"(?:recaptcha|hcaptcha|arkose|funcaptcha|turnstile|challenges\.cloudflare\.com"
+    r"|captcha|checkpoint/challenge|security verification)",
+    re.IGNORECASE,
+)
+_CAPTCHA_PHRASE_RE = re.compile(
+    r"(?:i(?:'m| am) not a robot|recaptcha challenge|select all (?:squares|images) with"
+    r"|verify you are human|let'?s do a quick security check|complete the security check"
+    r"|press\s*&\s*hold|security verification|funcaptcha|hcaptcha|arkose)",
+    re.IGNORECASE,
+)
+
+
+def is_linkedin_messaging_url(url: str) -> bool:
+    """Return True when the URL is on linkedin.com under the /messaging path."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    if "://" not in raw:
+        raw = f"https://{raw}"
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host != "linkedin.com" and not host.endswith(".linkedin.com"):
+        return False
+    path = parsed.path or "/"
+    return path == "/messaging" or path.startswith("/messaging/")
 
 
 @dataclass(frozen=True)
@@ -30,6 +61,9 @@ class MessagingSnapshot:
     rows: tuple[ConversationRow, ...]
     active_index: Optional[int]
     list_rect: Optional[ScreenRect]
+    page_url: Optional[str] = None
+    safety_stop_reason: Optional[str] = None
+    safety_stop_detail: Optional[str] = None
 
 
 class MessagingUIBackend(Protocol):
@@ -51,6 +85,28 @@ def _safe_rect(ctrl: Any) -> Optional[ScreenRect]:
         right=int(rect_obj.right),
         bottom=int(rect_obj.bottom),
     )
+
+
+def _safe_value(ctrl: Any) -> str:
+    if hasattr(ctrl, "GetValuePattern"):
+        try:
+            vp = ctrl.GetValuePattern()
+            if vp is not None:
+                val = str(getattr(vp, "Value", "") or "").strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+    if hasattr(ctrl, "GetLegacyIAccessiblePattern"):
+        try:
+            lp = ctrl.GetLegacyIAccessiblePattern()
+            if lp is not None:
+                val = str(getattr(lp, "Value", "") or "").strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+    return ""
 
 
 def _safe_name(ctrl: Any) -> str:
@@ -403,6 +459,101 @@ class WindowsChromeMessagingUIA:
                 )
         return lines
 
+    def _extract_chrome_url(self, win: Any) -> Optional[str]:
+        """Read Chrome's Omnibox URL from toolbar UIA without descending into DocumentControls."""
+        queue: deque[tuple[Any, int]] = deque()
+        try:
+            for ch in win.GetChildren() or ():
+                queue.append((ch, 1))
+        except Exception:
+            return None
+
+        visited = 0
+        fallback_candidate: Optional[str] = None
+        while queue and visited < 500:
+            ctrl, depth = queue.popleft()
+            visited += 1
+            ctype = getattr(ctrl, "ControlTypeName", None)
+            if ctype == "DocumentControl":
+                continue
+
+            if ctype == "EditControl":
+                cname = _safe_name(ctrl).lower()
+                aid = str(getattr(ctrl, "AutomationId", "") or "").lower()
+                val = _safe_value(ctrl)
+                if val and ("address" in cname or "omnibox" in aid or "url" in cname):
+                    return val
+                if val and ("linkedin.com/" in val.lower() or "://" in val) and " " not in val:
+                    fallback_candidate = fallback_candidate or val
+
+            if depth < 8:
+                try:
+                    for ch in ctrl.GetChildren() or ():
+                        queue.append((ch, depth + 1))
+                except Exception:
+                    pass
+        return fallback_candidate
+
+    def _detect_visible_captcha(
+        self, win: Any, doc_root: Any, viewport: Optional[ScreenRect]
+    ) -> Optional[str]:
+        """Detect a visible CAPTCHA/challenge iframe without tripping on hidden 0x0 reCAPTCHA."""
+        docs: list[Any] = []
+        for ctrl in _iter_controls(win, max_depth=18, max_nodes=2500):
+            try:
+                if getattr(ctrl, "ControlTypeName", None) == "DocumentControl":
+                    docs.append(ctrl)
+            except Exception:
+                continue
+
+        for dctrl in docs:
+            dname = _safe_name(dctrl)
+            dval = _safe_value(dctrl)
+            meta = f"{dname} {dval}".strip()
+
+            if dctrl is doc_root:
+                if meta and _CAPTCHA_FRAME_RE.search(meta):
+                    return f"Security/CAPTCHA frame title or URL matched: {meta[:100]}"
+                continue
+
+            rect = _safe_rect(dctrl)
+            if rect is None:
+                continue
+            clipped = self._clip_to_viewport(dctrl, rect, viewport)
+            if clipped is None or clipped.width < 120 or clipped.height < 120:
+                continue
+
+            if meta and _CAPTCHA_FRAME_RE.search(meta):
+                return (
+                    f"Visible CAPTCHA iframe ({clipped.width}x{clipped.height}px): "
+                    f"{meta[:100]}"
+                )
+
+            # Avoid scanning message text inside the LinkedIn Messaging interop-iframe itself
+            has_conv_list = False
+            desc_parts: list[str] = []
+            for desc in _iter_controls(dctrl, max_nodes=80):
+                if (
+                    getattr(desc, "ControlTypeName", None) == "ListControl"
+                    and "conversation list" in _safe_name(desc).lower()
+                ):
+                    has_conv_list = True
+                    break
+                txt = _safe_name(desc)
+                if txt:
+                    desc_parts.append(txt)
+            if has_conv_list:
+                continue
+
+            joined = " ".join(desc_parts)
+            m = _CAPTCHA_PHRASE_RE.search(joined)
+            if m:
+                return (
+                    f"Visible CAPTCHA challenge iframe ({clipped.width}x{clipped.height}px, "
+                    f"matched '{m.group(0)}')"
+                )
+        return None
+
     def inspect_messaging(self) -> MessagingSnapshot:
         win = self._find_chrome_window()
         win_title = str(win.Name or "Google Chrome")
@@ -410,14 +561,37 @@ class WindowsChromeMessagingUIA:
         doc_root = self._find_document_root(win)
         search_root = doc_root or win
         viewport = _safe_rect(doc_root) if doc_root is not None else _safe_rect(win)
+        page_url = self._extract_chrome_url(win)
+
+        safety_stop_reason: Optional[str] = None
+        safety_stop_detail: Optional[str] = None
+
+        if page_url is not None:
+            if not is_linkedin_messaging_url(page_url):
+                safety_stop_reason = "navigated_away_from_messaging"
+                safety_stop_detail = f"Browser navigated to '{page_url}' (outside /messaging/...)."
+        else:
+            doc_title = _safe_name(doc_root) if doc_root is not None else ""
+            if "messaging" not in win_title.lower() and "messaging" not in doc_title.lower():
+                safety_stop_reason = "navigated_away_from_messaging"
+                safety_stop_detail = (
+                    f"Active window/page title '{win_title}' is no longer LinkedIn Messaging."
+                )
+
+        if safety_stop_reason is None:
+            captcha_detail = self._detect_visible_captcha(win, doc_root, viewport)
+            if captcha_detail:
+                safety_stop_reason = "captcha_detected"
+                safety_stop_detail = captcha_detail
 
         rows: list[ConversationRow] = []
-        conv_list = self._find_conversation_list(search_root)
-        if conv_list is not None:
-            rows = self._rows_from_list_control(conv_list, viewport=viewport)
+        if safety_stop_reason is None:
+            conv_list = self._find_conversation_list(search_root)
+            if conv_list is not None:
+                rows = self._rows_from_list_control(conv_list, viewport=viewport)
 
-        if not rows:
-            rows = self._rows_via_marker_fallback(search_root, viewport=viewport)
+            if not rows:
+                rows = self._rows_via_marker_fallback(search_root, viewport=viewport)
 
         rows.sort(key=lambda r: (r.rect.top, r.rect.left))
         rows = [
@@ -451,4 +625,7 @@ class WindowsChromeMessagingUIA:
             rows=tuple(rows),
             active_index=active_index,
             list_rect=list_rect,
+            page_url=page_url,
+            safety_stop_reason=safety_stop_reason,
+            safety_stop_detail=safety_stop_detail,
         )
