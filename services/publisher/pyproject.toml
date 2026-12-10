@@ -18,5 +18,8 @@ dependencies = [
   "httpx>=0.27",
 ]
 
+[project.scripts]
+kass-monday-inspect = "kass_publisher.destinations.monday.cli:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/kass_publisher"]

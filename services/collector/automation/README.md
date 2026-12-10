@@ -127,6 +127,14 @@ Incremental sync — stop automatically as soon as the walker hits a thread ID a
 .\scripts\walk-linkedin-conversations.ps1 --max-conversations 50 --stop-on-seen
 ```
 
+Resume backfill after reloading Chrome — scroll the sidebar down from the top until locating the last checkpointed conversation, select the next uncaptured row below it, and keep walking older history:
+
+```powershell
+.\scripts\walk-linkedin-conversations.ps1 --resume --max-conversations 50
+```
+
+*(If your checkpoint predates UIA title tracking or you want to jump straight below a specific contact name/snippet, pass `--resume-target "Contact Name"`.)*
+
 Use custom pacing, hotkey, receiver URL, or API key:
 
 ```powershell
@@ -151,6 +159,9 @@ All CLI flags (`kass-walk-linkedin --help`):
 | `--hotkey` | `ctrl+shift+y` | Extension shortcut (`modifiers+key`, e.g. `ctrl+shift+u`) |
 | `--checkpoint-file` | `~/.kass-collector/linkedin-messaging-checkpoints.json` | JSON `SyncCheckpoint` file path |
 | `--stop-on-seen` | `false` | Stop when encountering an already-checkpointed `thread_id` |
+| `--resume` | `false` | Scroll sidebar down to last checkpointed row and continue below it |
+| `--resume-target` | empty | Optional name/snippet to scroll down to before continuing (implies `--resume`) |
+| `--max-resume-scrolls` | `80` | Maximum sidebar scroll steps while searching during `--resume` |
 | `--dry-run` | `false` | Inspect Chrome UIA tree and print target coordinates without input |
 
 ## Inspecting Captured Conversations

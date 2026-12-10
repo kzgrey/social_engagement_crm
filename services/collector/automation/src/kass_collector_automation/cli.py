@@ -72,6 +72,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Stop automatically when encountering a thread ID already recorded in SyncCheckpoint",
     )
     parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Scroll the sidebar down to the last checkpointed conversation and continue from the next uncaptured row",
+    )
+    parser.add_argument(
+        "--resume-target",
+        default="",
+        help="Optional name/snippet to scroll down to before capturing (implies --resume)",
+    )
+    parser.add_argument(
+        "--max-resume-scrolls",
+        type=int,
+        default=80,
+        help="Maximum sidebar scroll steps while searching for the --resume target (default: 80)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Inspect Chrome UIA tree and print visible conversation rows + target coordinates without clicking",
@@ -124,6 +140,9 @@ def main(argv: list[str] | None = None) -> int:
         max_delay_s=args.max_delay,
         hotkey=args.hotkey,
         stop_on_seen=args.stop_on_seen,
+        resume_from_checkpoint=bool(args.resume or args.resume_target),
+        resume_target=args.resume_target,
+        max_resume_scrolls=args.max_resume_scrolls,
     )
 
     walker = LinkedInConversationWalker(

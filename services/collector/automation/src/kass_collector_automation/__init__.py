@@ -10,6 +10,7 @@ from kass_collector_automation.linkedin_walker import (
     LinkedInConversationWalker,
     WalkConfig,
     WalkSummary,
+    normalize_row_fingerprint,
 )
 from kass_collector_automation.mouse import (
     FailsafeAbortError,
@@ -46,6 +47,7 @@ __all__ = [
     "emit_with_checkpoint",
     "generate_human_path",
     "is_linkedin_messaging_url",
+    "normalize_row_fingerprint",
     "parse_hotkey",
     "pick_random_screen_point",
     "pick_safe_target_point",

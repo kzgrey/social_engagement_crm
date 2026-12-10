@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import random
+import re
 import time
 from typing import Callable, Optional
 
@@ -32,6 +33,40 @@ class WalkConfig:
     wander_probability: float = 0.20
     wander_min_points: int = 0
     wander_max_points: int = 3
+    resume_from_checkpoint: bool = False
+    resume_target: str = ""
+    max_resume_scrolls: int = 80
+    resume_stagnant_limit: int = 8
+
+
+def normalize_row_fingerprint(raw_title: str) -> str:
+    """Normalize a UIA sidebar row string, stripping volatile LinkedIn status/accessibility text."""
+    text = (raw_title or "").strip()
+    text = re.sub(
+        r"^(?:Status is (?:online|reachable|offline|away)\s*)+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\.\s*Active conversation\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"\.\s*Press return to go to conversation details.*$",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return " ".join(text.split()).lower()
+
+
+def _fingerprint_matches(row_fp: str, target_fp: str, *, substring: bool = False) -> bool:
+    if not row_fp or not target_fp:
+        return False
+    if substring:
+        return target_fp in row_fp
+    if row_fp == target_fp:
+        return True
+    prefix_len = min(len(row_fp), len(target_fp), 24)
+    return prefix_len >= 18 and row_fp[:prefix_len] == target_fp[:prefix_len]
 
 
 @dataclass(frozen=True)
@@ -97,8 +132,12 @@ class LinkedInConversationWalker:
                 if after.active_index is not None and after.active_index + 1 < len(after.rows):
                     return after.rows[after.active_index + 1]
                 # Fallback if active row scrolled out of view: pick first row past previous title
+                prev_fp = normalize_row_fingerprint(previous_active_title)
                 for idx, row in enumerate(after.rows):
-                    if row.title == previous_active_title and idx + 1 < len(after.rows):
+                    if (
+                        row.title == previous_active_title
+                        or _fingerprint_matches(normalize_row_fingerprint(row.title), prev_fp)
+                    ) and idx + 1 < len(after.rows):
                         return after.rows[idx + 1]
         return None
 
@@ -115,19 +154,47 @@ class LinkedInConversationWalker:
             self.sleep(0.35)
         return None
 
-    def _load_seen_threads(self) -> list[str]:
+    def _load_checkpoint_state(self) -> tuple[list[str], list[str], str, str]:
         existing = self.checkpoint_store.get(
             self.config.platform_connection_id, self.RESOURCE_TYPE, self.SCOPE_KEY
         )
-        if existing and isinstance(existing.checkpoint_data.get("seen_thread_ids"), list):
-            return [str(x) for x in existing.checkpoint_data["seen_thread_ids"]]
-        return []
+        if not existing:
+            return [], [], "", ""
+        data = existing.checkpoint_data or {}
+        seen_ids = (
+            [str(x) for x in data["seen_thread_ids"]]
+            if isinstance(data.get("seen_thread_ids"), list)
+            else []
+        )
+        seen_fps = (
+            [str(x) for x in data["seen_fingerprints"]]
+            if isinstance(data.get("seen_fingerprints"), list)
+            else []
+        )
+        last_fp = str(
+            data.get("last_fingerprint")
+            or normalize_row_fingerprint(str(data.get("last_uia_title") or ""))
+        )
+        fallback_title = str(data.get("last_title") or "")
+        return seen_ids, seen_fps, last_fp, fallback_title
 
-    def _save_checkpoint(self, thread_id: str, title: Optional[str], seen: list[str]) -> None:
-        if thread_id not in seen:
-            seen.append(thread_id)
+    def _save_checkpoint(
+        self,
+        thread_id: str,
+        receipt_title: Optional[str],
+        uia_title: str,
+        seen_ids: list[str],
+        seen_fps: list[str],
+    ) -> None:
+        if thread_id not in seen_ids:
+            seen_ids.append(thread_id)
+        fp = normalize_row_fingerprint(uia_title)
+        if fp and fp not in seen_fps:
+            seen_fps.append(fp)
+
         # Keep bounded trailing history in checkpoint
-        bounded_seen = seen[-250:]
+        bounded_ids = seen_ids[-250:]
+        bounded_fps = seen_fps[-250:]
         self.checkpoint_store.save(
             SyncCheckpoint(
                 platform_connection_id=self.config.platform_connection_id,
@@ -135,11 +202,123 @@ class LinkedInConversationWalker:
                 scope_key=self.SCOPE_KEY,
                 checkpoint_data={
                     "last_thread_id": thread_id,
-                    "last_title": title or "",
-                    "seen_thread_ids": bounded_seen,
+                    "last_title": receipt_title or "",
+                    "last_uia_title": uia_title,
+                    "last_fingerprint": fp,
+                    "seen_thread_ids": bounded_ids,
+                    "seen_fingerprints": bounded_fps,
                 },
             )
         )
+
+    def _cursor_inside(self, rect: ScreenRect) -> bool:
+        cx, cy = self.input_backend.get_cursor_pos()
+        return rect.left <= cx <= rect.right and rect.top <= cy <= rect.bottom
+
+    def _resume_to_checkpoint(
+        self,
+        *,
+        last_fp: str,
+        seen_fps: list[str],
+        fallback_title: str,
+        log: Callable[[str], None],
+    ) -> Optional[str]:
+        """Scroll LinkedIn Messaging down to the last checkpointed row and select the next row."""
+        explicit_target = normalize_row_fingerprint(self.config.resume_target)
+        use_substring = bool(explicit_target)
+
+        targets: list[str] = []
+        if explicit_target:
+            targets.append(explicit_target)
+        else:
+            if last_fp:
+                targets.append(last_fp)
+            for fp in reversed(seen_fps):
+                if fp and fp not in targets:
+                    targets.append(fp)
+            fb_norm = normalize_row_fingerprint(fallback_title)
+            if fb_norm and "messaging | linkedin" not in fb_norm and fb_norm not in targets:
+                targets.append(fb_norm)
+                use_substring = True
+
+        if not targets:
+            log("No prior resume target in checkpoint; starting from current active row.")
+            return None
+
+        log(f"Resuming walk: scrolling sidebar to locate '{targets[0][:60]}'...")
+        last_tail_sig: tuple[str, ...] = ()
+        stagnant = 0
+
+        for scroll_idx in range(self.config.max_resume_scrolls + 1):
+            snap = self.ui.inspect_messaging()
+            if snap.safety_stop_reason:
+                log(
+                    f"Safety stop ({snap.safety_stop_reason}): "
+                    f"{snap.safety_stop_detail or 'aborted'}"
+                )
+                return snap.safety_stop_reason
+
+            if not snap.rows:
+                return "resume_target_not_found"
+
+            row_fps = [normalize_row_fingerprint(r.title) for r in snap.rows]
+            matched_idx: Optional[int] = None
+            for idx in range(len(snap.rows) - 1, -1, -1):
+                rfp = row_fps[idx]
+                for target_idx, target in enumerate(targets):
+                    # Use substring only for explicit --resume-target or receipt fallback title
+                    allow_sub = use_substring and (bool(explicit_target) or target_idx == len(targets) - 1)
+                    if _fingerprint_matches(rfp, target, substring=allow_sub):
+                        matched_idx = idx
+                        break
+                if matched_idx is not None:
+                    break
+
+            if matched_idx is not None and matched_idx + 1 < len(snap.rows):
+                next_row = snap.rows[matched_idx + 1]
+                matched_row = snap.rows[matched_idx]
+                log(
+                    f"  Found checkpoint row '{matched_row.title[:50]}' after {scroll_idx} scroll(s); "
+                    f"selecting next row '{next_row.title[:50]}'..."
+                )
+                if snap.active_index != next_row.index:
+                    prev_active = (
+                        snap.rows[snap.active_index].title if snap.active_index is not None else ""
+                    )
+                    tx, ty = pick_safe_target_point(next_row.rect, rng=self.rng)
+                    self.input_backend.move_mouse_human(tx, ty)
+                    self.input_backend.click_left()
+                    after = self._wait_for_active_change(prev_active)
+                    if after is not None and after.safety_stop_reason:
+                        return after.safety_stop_reason
+                    self.sleep(self.rng.uniform(0.7, 1.3))
+                return None
+
+            sig = tuple(row_fps[-3:])
+            if sig == last_tail_sig:
+                stagnant += 1
+            else:
+                stagnant = 0
+                last_tail_sig = sig
+
+            if stagnant >= self.config.resume_stagnant_limit:
+                if matched_idx is not None and matched_idx + 1 >= len(snap.rows):
+                    log("Checkpoint is already at the bottom of the conversation list.")
+                    return "end_of_list"
+                log("Reached end of conversation list without finding resume checkpoint.")
+                return "resume_target_not_found"
+
+            if scroll_idx >= self.config.max_resume_scrolls or snap.list_rect is None:
+                return "resume_target_not_found"
+
+            if not self._cursor_inside(snap.list_rect):
+                sx, sy = pick_safe_target_point(snap.list_rect, rng=self.rng)
+                self.input_backend.move_mouse_human(sx, sy)
+
+            self.input_backend.scroll_wheel(self.config.scroll_ticks_per_attempt - 1)
+            self.sleep(self.rng.uniform(0.85, 1.50))
+
+        return "resume_target_not_found"
 
     def _maybe_wander_mouse(
         self, next_row: ConversationRow, *, log: Callable[[str], None]
@@ -174,10 +353,24 @@ class LinkedInConversationWalker:
         win_title = self.ui.focus_chrome_window()
         log(f"Attached to Chrome window: {win_title}")
 
-        seen_threads = self._load_seen_threads()
+        seen_threads, seen_fps, last_fp, fallback_title = self._load_checkpoint_state()
         seen_set = set(seen_threads)
         captured_ids: list[str] = []
         stopped_reason = "max_conversations_reached"
+
+        if self.config.resume_from_checkpoint or self.config.resume_target:
+            resume_stop = self._resume_to_checkpoint(
+                last_fp=last_fp,
+                seen_fps=seen_fps,
+                fallback_title=fallback_title,
+                log=log,
+            )
+            if resume_stop is not None:
+                return WalkSummary(
+                    captured_count=0,
+                    captured_thread_ids=(),
+                    stopped_reason=resume_stop,
+                )
 
         for step_num in range(1, self.config.max_conversations + 1):
             before_snapshot = self.ui.inspect_messaging()
@@ -215,7 +408,7 @@ class LinkedInConversationWalker:
 
             captured_ids.append(thread_key)
             seen_set.add(thread_key)
-            self._save_checkpoint(thread_key, receipt.title, seen_threads)
+            self._save_checkpoint(thread_key, receipt.title, active_title, seen_threads, seen_fps)
             log(
                 f"  Saved {receipt.filename} ({receipt.message_count} messages, thread={thread_key})"
             )

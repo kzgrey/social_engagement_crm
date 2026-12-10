@@ -11,7 +11,11 @@ from kass_collector_automation.checkpoint import (
     JsonFileCheckpointStore,
     emit_with_checkpoint,
 )
-from kass_collector_automation.linkedin_walker import LinkedInConversationWalker, WalkConfig
+from kass_collector_automation.linkedin_walker import (
+    LinkedInConversationWalker,
+    WalkConfig,
+    normalize_row_fingerprint,
+)
 from kass_collector_automation.mouse import (
     FailsafeAbortError,
     ScreenRect,
@@ -801,6 +805,136 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertEqual(summary.captured_count, 1)
         self.assertEqual(summary.stopped_reason, "captcha_detected")
         self.assertEqual(inp.hotkeys, ["ctrl+shift+y"])
+
+    def test_normalize_row_fingerprint_strips_online_status_and_markers(self) -> None:
+        a = normalize_row_fingerprint(
+            "Status is onlinePhillip Pollard Dec 3 . Active conversation . Press return to go to conversation details"
+        )
+        b = normalize_row_fingerprint("Phillip Pollard Dec 3")
+        self.assertEqual(a, b)
+        self.assertEqual(a, "phillip pollard dec 3")
+
+    def test_walker_resume_scrolls_past_seen_rows_to_next_uncaptured(self) -> None:
+        list_rect = ScreenRect(100, 180, 420, 700)
+        today_row = ConversationRow(0, "Today Contact Dec 10", True, ScreenRect(100, 200, 420, 290), "Today")
+        recent_row = ConversationRow(1, "Recent Contact Nov 20", False, ScreenRect(100, 295, 420, 385), "Recent")
+        mid_row = ConversationRow(0, "Mid Contact Jul 5", False, ScreenRect(100, 200, 420, 290), "Mid")
+        # Volatile "Status is reachable" differs from saved checkpoint "Status is online"
+        april_row = ConversationRow(
+            0, "Status is reachableApril Contact Apr 12", False, ScreenRect(100, 200, 420, 290), "April"
+        )
+        next_uncaptured = ConversationRow(
+            1, "Before April Contact Apr 10", False, ScreenRect(100, 295, 420, 385), "Before April"
+        )
+        next_active = ConversationRow(
+            1, "Before April Contact Apr 10", True, ScreenRect(100, 295, 420, 385), "Before April"
+        )
+
+        # Resume scroll 0 (top of page) -> scroll 1 (mid) -> scroll 2 (finds April + next) -> click waits -> capture loop inspects
+        ui = _FakeUI(
+            [
+                MessagingSnapshot("Messaging | LinkedIn", (today_row, recent_row), active_index=0, list_rect=list_rect),
+                MessagingSnapshot("Messaging | LinkedIn", (mid_row,), active_index=None, list_rect=list_rect),
+                MessagingSnapshot(
+                    "Messaging | LinkedIn", (april_row, next_uncaptured), active_index=None, list_rect=list_rect
+                ),
+                MessagingSnapshot(
+                    "Messaging | LinkedIn", (april_row, next_active), active_index=1, list_rect=list_rect
+                ),
+                MessagingSnapshot(
+                    "Messaging | LinkedIn", (april_row, next_active), active_index=1, list_rect=list_rect
+                ),
+            ]
+        )
+        receiver = _FakeReceiver(
+            [
+                CaptureReceipt(
+                    "cap-new", "0001.html", "/tmp/0001.html", "linkedin-conversation", "thread-apr10", "Before April", 2, "t"
+                )
+            ]
+        )
+
+        class _HookedInput(_FakeInput):
+            def press_hotkey(self, hotkey: str) -> None:
+                super().press_hotkey(hotkey)
+                receiver.trigger_next()
+
+        store = InMemoryCheckpointStore()
+        store.save(
+            SyncCheckpoint(
+                platform_connection_id="linkedin-chrome-default",
+                resource_type=LinkedInConversationWalker.RESOURCE_TYPE,
+                scope_key=LinkedInConversationWalker.SCOPE_KEY,
+                checkpoint_data={
+                    "last_thread_id": "thread-apr12",
+                    "last_uia_title": "Status is onlineApril Contact Apr 12",
+                    "last_fingerprint": normalize_row_fingerprint("Status is onlineApril Contact Apr 12"),
+                    "seen_thread_ids": ["thread-apr12"],
+                    "seen_fingerprints": [normalize_row_fingerprint("Status is onlineApril Contact Apr 12")],
+                },
+            )
+        )
+
+        inp = _HookedInput()
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=receiver,
+            checkpoint_store=store,
+            config=WalkConfig(
+                max_conversations=1,
+                min_delay_s=0.0,
+                max_delay_s=0.0,
+                wander_probability=0.0,
+                resume_from_checkpoint=True,
+            ),
+            sleep_fn=lambda _: None,
+            rng=random.Random(3),
+        )
+        summary = walker.run(log=lambda _: None)
+
+        self.assertEqual(summary.captured_count, 1)
+        self.assertEqual(summary.captured_thread_ids, ("thread-apr10",))
+        self.assertEqual(len(inp.scrolls), 2)
+        self.assertEqual(len(inp.clicks), 1)
+        self.assertGreaterEqual(inp.clicks[0][1], 295)
+        self.assertLessEqual(inp.clicks[0][1], 385)
+        saved = store.get(
+            "linkedin-chrome-default",
+            LinkedInConversationWalker.RESOURCE_TYPE,
+            LinkedInConversationWalker.SCOPE_KEY,
+        )
+        assert saved is not None
+        self.assertEqual(saved.checkpoint_data["last_thread_id"], "thread-apr10")
+        self.assertEqual(saved.checkpoint_data["last_uia_title"], "Before April Contact Apr 10")
+
+    def test_walker_resume_stops_when_target_not_found_and_scroll_stagnates(self) -> None:
+        list_rect = ScreenRect(100, 180, 420, 700)
+        row0 = ConversationRow(0, "Only Row Dec 10", True, ScreenRect(100, 200, 420, 290), "Only")
+        ui = _FakeUI([MessagingSnapshot("Messaging | LinkedIn", (row0,), active_index=0, list_rect=list_rect)])
+        receiver = _FakeReceiver([])
+        inp = _FakeInput()
+
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=receiver,
+            config=WalkConfig(
+                max_conversations=5,
+                resume_from_checkpoint=True,
+                resume_target="Missing April Person",
+                resume_stagnant_limit=2,
+                max_resume_scrolls=10,
+                min_delay_s=0.0,
+                max_delay_s=0.0,
+            ),
+            sleep_fn=lambda _: None,
+            rng=random.Random(1),
+        )
+        summary = walker.run(log=lambda _: None)
+        self.assertEqual(summary.captured_count, 0)
+        self.assertEqual(summary.stopped_reason, "resume_target_not_found")
+        self.assertEqual(inp.clicks, [])
 
 
 if __name__ == "__main__":
