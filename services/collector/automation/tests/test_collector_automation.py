@@ -497,6 +497,48 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertTrue(snap.rows[0].is_active)
         self.assertEqual(snap.rows[0].rect, ScreenRect(100, 200, 400, 280))
 
+    def test_windows_chrome_uia_clips_bottom_row_and_skips_barely_peeking_row(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left = left
+                self.top = top
+                self.right = right
+                self.bottom = bottom
+
+        class _Node:
+            def __init__(self, *, name: str = "", control_type: str = "PaneControl", rect: _Rect | None = None, children=None):
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self.IsOffscreen = False
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+        row_visible = _Node(
+            control_type="ListItemControl",
+            rect=_Rect(100, 790, 420, 920),  # bottom extends 20px past viewport 900, 110px visible
+            children=[_Node(name="Mostly Visible . Active conversation", control_type="TextControl")],
+        )
+        row_peeking = _Node(
+            control_type="ListItemControl",
+            rect=_Rect(100, 888, 420, 1020),  # only 12px visible inside viewport 900 -> skip!
+            children=[_Node(name="Barely Peeking", control_type="TextControl")],
+        )
+        conv_list = _Node(name="Conversation List", control_type="ListControl", children=[row_visible, row_peeking])
+        doc = _Node(name="Messaging | LinkedIn", control_type="DocumentControl", rect=_Rect(0, 80, 1400, 900), children=[conv_list])
+        desktop = _Node(children=[_Node(name="Messaging | LinkedIn - Google Chrome", control_type="WindowControl", children=[doc])])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return desktop
+
+        snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_messaging()
+        self.assertEqual(len(snap.rows), 1)
+        self.assertEqual(snap.rows[0].rect, ScreenRect(100, 790, 420, 900))
+
 
 if __name__ == "__main__":
     unittest.main()

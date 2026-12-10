@@ -241,17 +241,21 @@ class WindowsChromeMessagingUIA:
                 return ctrl
         return None
 
-    def _is_row_visible(self, ctrl: Any, rect: ScreenRect, viewport: Optional[ScreenRect]) -> bool:
+    def _clip_to_viewport(
+        self, ctrl: Any, rect: ScreenRect, viewport: Optional[ScreenRect]
+    ) -> Optional[ScreenRect]:
         if viewport is not None and viewport.width > 0 and viewport.height > 0:
-            # Prefer real geometric overlap with the browser viewport; Chrome UIA
-            # sometimes reports IsOffscreen=True inside nested scroll containers/iframes.
-            return (
-                rect.right > viewport.left
-                and rect.left < viewport.right
-                and rect.bottom > viewport.top
-                and rect.top < viewport.bottom
-            )
-        return not _safe_is_offscreen(ctrl)
+            left = max(rect.left, viewport.left)
+            top = max(rect.top, viewport.top)
+            right = min(rect.right, viewport.right)
+            bottom = min(rect.bottom, viewport.bottom)
+            # Require enough visible height so pick_safe_target_point never clicks clipped edges/taskbar
+            if right - left < 80 or bottom - top < 44:
+                return None
+            return ScreenRect(left=left, top=top, right=right, bottom=bottom)
+        if _safe_is_offscreen(ctrl):
+            return None
+        return rect
 
     def _effective_row_rect(self, ctrl: Any) -> Optional[ScreenRect]:
         rect = _safe_rect(ctrl)
@@ -274,10 +278,11 @@ class WindowsChromeMessagingUIA:
             children = ()
 
         for child in children:
-            rect = self._effective_row_rect(child)
-            if rect is None:
+            raw_rect = self._effective_row_rect(child)
+            if raw_rect is None:
                 continue
-            if not self._is_row_visible(child, rect, viewport):
+            rect = self._clip_to_viewport(child, raw_rect, viewport)
+            if rect is None:
                 continue
 
             rect_key = (rect.left, rect.top, rect.right, rect.bottom)
@@ -337,8 +342,10 @@ class WindowsChromeMessagingUIA:
 
             if row_rect is None or row_rect.width < 80 or row_rect.height < 30:
                 continue
-            if not self._is_row_visible(row_ctrl, row_rect, viewport):
+            clipped_rect = self._clip_to_viewport(row_ctrl, row_rect, viewport)
+            if clipped_rect is None:
                 continue
+            row_rect = clipped_rect
 
             rect_key = (row_rect.left, row_rect.top, row_rect.right, row_rect.bottom)
             if rect_key in seen_rects:
