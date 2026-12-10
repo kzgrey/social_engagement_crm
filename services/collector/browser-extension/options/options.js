@@ -1,9 +1,11 @@
 import {
   DEFAULT_SETTINGS,
+  getProjectState,
   getSettings,
   resetSettings,
   saveSettings,
   sendRuntimeMessage,
+  setActiveProject,
   validateEndpointUrl,
 } from '../shared/config.js';
 
@@ -12,6 +14,8 @@ const endpointUrlInput = document.getElementById('endpoint-url');
 const timeoutMsInput = document.getElementById('timeout-ms');
 const apiKeyHeaderInput = document.getElementById('api-key-header');
 const apiKeyInput = document.getElementById('api-key');
+const defaultProjectInput = document.getElementById('default-project');
+const projectHistoryList = document.getElementById('options-project-history');
 const captureTagInput = document.getElementById('capture-tag');
 const toggleApiKeyBtn = document.getElementById('toggle-api-key');
 const saveBtn = document.getElementById('save-btn');
@@ -104,11 +108,26 @@ function setupValidationListeners() {
   }
 }
 
+function renderProjectHistory(history) {
+  if (!projectHistoryList) return;
+  projectHistoryList.replaceChildren();
+  for (const name of history) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    projectHistoryList.appendChild(opt);
+  }
+}
+
 async function init() {
   setupValidationListeners();
 
-  const currentSettings = await getSettings();
+  const [currentSettings, projectState] = await Promise.all([
+    getSettings(),
+    getProjectState(),
+  ]);
   applySettingsToForm(currentSettings);
+  defaultProjectInput.value = projectState.lastProject || '';
+  renderProjectHistory(projectState.history);
 
   toggleApiKeyBtn.addEventListener('click', () => {
     const revealing = apiKeyInput.type === 'password';
@@ -137,9 +156,18 @@ async function init() {
 
     saveBtn.disabled = true;
     try {
-      const saved = await saveSettings(readFormSettings());
+      const [saved, projectState] = await Promise.all([
+        saveSettings(readFormSettings()),
+        setActiveProject(defaultProjectInput.value, { addToHistory: true }),
+      ]);
       applySettingsToForm(saved);
-      showStatus('success', `Saved settings. Captures will POST to ${saved.endpointUrl}`);
+      defaultProjectInput.value = projectState.lastProject;
+      renderProjectHistory(projectState.history);
+      const projLabel = projectState.lastProject || 'Default';
+      showStatus(
+        'success',
+        `Saved settings (Project: ${projLabel}). Captures will POST to ${saved.endpointUrl}`
+      );
     } catch (err) {
       showStatus('error', `Failed to save settings: ${err?.message || 'Unknown error'}`);
     } finally {
@@ -182,8 +210,12 @@ async function init() {
   });
 
   resetBtn.addEventListener('click', async () => {
-    const defaults = await resetSettings();
+    const [defaults] = await Promise.all([
+      resetSettings(),
+      setActiveProject('', { addToHistory: false }),
+    ]);
     applySettingsToForm(defaults);
+    defaultProjectInput.value = '';
     endpointUrlInput.dataset.touched = 'false';
     timeoutMsInput.dataset.touched = 'false';
     endpointUrlInput.setCustomValidity('');

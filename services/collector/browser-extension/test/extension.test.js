@@ -11,9 +11,11 @@ import {
   STORAGE_KEYS,
   addProjectToHistory,
   deriveHealthUrl,
+  getProjectState,
   isCapturableUrl,
   normalizeProjectName,
   normalizeSettings,
+  setActiveProject,
   validateEndpointUrl,
 } from '../shared/config.js';
 import { getRelevantMenuOptions } from '../shared/menu-registry.js';
@@ -523,12 +525,26 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
 
       assert.ok(manifest.commands?.['capture-linkedin-conversation']);
       assert.equal(listeners.onCommand.length, 1);
+
+      const updatedProj = await setActiveProject('  Kevin  ', { addToHistory: true });
+      assert.equal(updatedProj.lastProject, 'Kevin');
+      assert.ok(updatedProj.history.includes('Kevin'));
+      const reloadedProj = await getProjectState();
+      assert.equal(reloadedProj.lastProject, 'Kevin');
+
       await listeners.onCommand[0]('capture-linkedin-conversation');
+      const lastCap = storageData[STORAGE_KEYS.LAST_CAPTURE];
+      assert.equal(lastCap.ok, true);
+      assert.equal(lastCap.project, 'Kevin');
+      assert.match(lastCap.filePath, /[/\\]Kevin[/\\]RawData[/\\]/);
       const cmdConvMeta = JSON.parse(
-        await fs.readFile(path.join(path.dirname(convRes.result.filePath), '0002.capture.json'), 'utf8')
+        await fs.readFile(path.join(path.dirname(lastCap.filePath), '0001.capture.json'), 'utf8')
       );
       assert.equal(cmdConvMeta.captureScope, 'linkedin-conversation');
       assert.equal(cmdConvMeta.conversation.externalId, '4de41224-033f-47db-b81c-792a8d6c2a05');
+
+      const clearedProj = await setActiveProject('', { addToHistory: false });
+      assert.equal(clearedProj.lastProject, '');
     } finally {
       globalThis.window = origWindow;
       globalThis.document = origDocument;

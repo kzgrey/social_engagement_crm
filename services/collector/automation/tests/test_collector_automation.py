@@ -17,6 +17,7 @@ from kass_collector_automation.mouse import (
     ScreenRect,
     generate_human_path,
     parse_hotkey,
+    pick_random_screen_point,
     pick_safe_target_point,
 )
 from kass_collector_automation.receiver_client import CaptureReceipt
@@ -55,6 +56,9 @@ class _FakeInput:
 
     def get_cursor_pos(self) -> tuple[int, int]:
         return self.cursor
+
+    def get_screen_bounds(self) -> ScreenRect:
+        return ScreenRect(left=0, top=0, right=1920, bottom=1080)
 
     def move_mouse_human(self, target_x: int, target_y: int) -> None:
         if self._fail_on_move:
@@ -225,7 +229,12 @@ class CollectorAutomationTestCase(unittest.TestCase):
             input_backend=inp,
             receiver=receiver,
             checkpoint_store=store,
-            config=WalkConfig(max_conversations=3, min_delay_s=0.1, max_delay_s=0.2),
+            config=WalkConfig(
+                max_conversations=3,
+                min_delay_s=0.1,
+                max_delay_s=0.2,
+                wander_probability=0.0,
+            ),
             sleep_fn=advance_sleep,
             monotonic_fn=lambda: clock[0],
             rng=random.Random(99),
@@ -538,6 +547,77 @@ class CollectorAutomationTestCase(unittest.TestCase):
         snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_messaging()
         self.assertEqual(len(snap.rows), 1)
         self.assertEqual(snap.rows[0].rect, ScreenRect(100, 790, 420, 900))
+
+    def test_generate_human_path_has_inconsistent_velocity(self) -> None:
+        rng = random.Random(42)
+        path = generate_human_path((100, 120), (880, 640), rng=rng)
+        delays = [step.delay_s for step in path]
+        self.assertGreaterEqual(len(path), 14)
+        self.assertEqual((path[-1].x, path[-1].y), (880, 640))
+        self.assertGreater(max(delays) / min(delays), 1.8)
+
+    def test_pick_random_screen_point_respects_margins_and_failsafe(self) -> None:
+        bounds = ScreenRect(left=0, top=0, right=1920, bottom=1080)
+        rng = random.Random(17)
+        for _ in range(50):
+            x, y = pick_random_screen_point(bounds, margin_px=60, rng=rng)
+            self.assertGreaterEqual(x, 60)
+            self.assertLessEqual(x, 1860)
+            self.assertGreaterEqual(y, 60)
+            self.assertLessEqual(y, 1020)
+            self.assertFalse(x <= 5 and y <= 5)
+
+    def test_walker_wanders_without_clicking_random_screen_points(self) -> None:
+        row0 = ConversationRow(0, "Alice", True, ScreenRect(100, 200, 400, 280), "Alice")
+        row1 = ConversationRow(1, "Bob", False, ScreenRect(100, 290, 400, 370), "Bob")
+        row1_active = ConversationRow(1, "Bob", True, ScreenRect(100, 290, 400, 370), "Bob . Active conversation")
+        ui = _FakeUI(
+            [
+                MessagingSnapshot("Messaging | LinkedIn", (row0, row1), active_index=0, list_rect=None),
+                MessagingSnapshot("Messaging | LinkedIn", (row0, row1), active_index=0, list_rect=None),
+                MessagingSnapshot("Messaging | LinkedIn", (row0, row1_active), active_index=1, list_rect=None),
+            ]
+        )
+        receiver = _FakeReceiver(
+            [
+                CaptureReceipt("c1", "0001.html", "/tmp/0001.html", "linkedin-conversation", "t1", "Alice", 1, "t"),
+                CaptureReceipt("c2", "0002.html", "/tmp/0002.html", "linkedin-conversation", "t2", "Bob", 1, "t"),
+            ]
+        )
+
+        class _HookedInput(_FakeInput):
+            def press_hotkey(self, hotkey: str) -> None:
+                super().press_hotkey(hotkey)
+                receiver.trigger_next()
+
+        class _FixedWanderRng(random.Random):
+            def random(self) -> float:
+                return 0.10  # Always < default 0.20 wander probability
+
+            def randint(self, a: int, b: int) -> int:
+                if (a, b) == (0, 3):
+                    return 3
+                return super().randint(a, b)
+
+        inp = _HookedInput()
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=receiver,
+            config=WalkConfig(max_conversations=2, min_delay_s=0.0, max_delay_s=0.0),
+            sleep_fn=lambda _: None,
+            rng=_FixedWanderRng(5),
+        )
+        summary = walker.run(log=lambda _: None)
+
+        self.assertEqual(summary.captured_count, 2)
+        # 3 random wander moves + 1 final target row move; ONLY the target row is clicked
+        self.assertEqual(len(inp.moves), 4)
+        self.assertEqual(len(inp.clicks), 1)
+        self.assertGreaterEqual(inp.clicks[0][0], 100)
+        self.assertLessEqual(inp.clicks[0][0], 400)
+        self.assertGreaterEqual(inp.clicks[0][1], 290)
+        self.assertLessEqual(inp.clicks[0][1], 370)
 
 
 if __name__ == "__main__":

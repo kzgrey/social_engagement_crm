@@ -7,7 +7,12 @@ from typing import Callable, Optional
 
 from kass_canonical import SyncCheckpoint
 from kass_collector_automation.checkpoint import CheckpointStore, InMemoryCheckpointStore
-from kass_collector_automation.mouse import InputBackend, pick_safe_target_point
+from kass_collector_automation.mouse import (
+    InputBackend,
+    ScreenRect,
+    pick_random_screen_point,
+    pick_safe_target_point,
+)
 from kass_collector_automation.receiver_client import CaptureReceipt, ReceiverClient
 from kass_collector_automation.windows_chrome_uia import ConversationRow, MessagingSnapshot, MessagingUIBackend
 
@@ -24,6 +29,9 @@ class WalkConfig:
     stop_on_seen: bool = False
     max_scroll_attempts: int = 3
     scroll_ticks_per_attempt: int = -4
+    wander_probability: float = 0.20
+    wander_min_points: int = 0
+    wander_max_points: int = 3
 
 
 @dataclass(frozen=True)
@@ -131,6 +139,35 @@ class LinkedInConversationWalker:
             )
         )
 
+    def _maybe_wander_mouse(
+        self, next_row: ConversationRow, *, log: Callable[[str], None]
+    ) -> None:
+        if self.config.wander_probability <= 0.0:
+            return
+        if self.rng.random() >= self.config.wander_probability:
+            return
+
+        n_points = self.rng.randint(self.config.wander_min_points, self.config.wander_max_points)
+        if n_points <= 0:
+            return
+
+        get_bounds = getattr(self.input_backend, "get_screen_bounds", None)
+        if callable(get_bounds):
+            bounds = get_bounds()
+        else:
+            bounds = ScreenRect(
+                left=max(0, next_row.rect.left - 80),
+                top=max(0, next_row.rect.top - 240),
+                right=next_row.rect.right + 900,
+                bottom=next_row.rect.bottom + 360,
+            )
+
+        log(f"  Moving mouse across {n_points} random screen point(s)...")
+        for _ in range(n_points):
+            wx, wy = pick_random_screen_point(bounds, rng=self.rng)
+            self.input_backend.move_mouse_human(wx, wy)
+            self.sleep(self.rng.uniform(0.15, 0.70))
+
     def run(self, *, log: Callable[[str], None] = print) -> WalkSummary:
         win_title = self.ui.focus_chrome_window()
         log(f"Attached to Chrome window: {win_title}")
@@ -181,6 +218,8 @@ class LinkedInConversationWalker:
                 log("No further conversation rows found; reached end of list.")
                 stopped_reason = "end_of_list"
                 break
+
+            self._maybe_wander_mouse(next_row, log=log)
 
             tx, ty = pick_safe_target_point(next_row.rect, rng=self.rng)
             log(f"  Moving cursor to '{next_row.title}' at ({tx}, {ty})...")

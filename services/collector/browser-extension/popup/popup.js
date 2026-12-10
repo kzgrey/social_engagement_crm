@@ -4,6 +4,7 @@ import {
   isCapturableUrl,
   normalizeProjectName,
   sendRuntimeMessage,
+  setActiveProject,
 } from '../shared/config.js';
 import { getRelevantMenuOptions } from '../shared/menu-registry.js';
 import { probePageContext } from '../shared/page-probe.js';
@@ -134,12 +135,11 @@ async function handleMenuAction(option, button) {
 
 function renderMenu(options) {
   menuListEl.replaceChildren();
+  captureFieldsEl.hidden = false;
   if (options.length === 0) {
-    captureFieldsEl.hidden = true;
     emptyStateEl.hidden = false;
     return;
   }
-  captureFieldsEl.hidden = false;
   emptyStateEl.hidden = true;
 
   options.forEach((option, index) => {
@@ -276,11 +276,33 @@ async function init() {
 
   setupMenuKeyboardNavigation();
 
+  const commitProjectInput = async ({ showConfirmation = false } = {}) => {
+    const state = await setActiveProject(projectInputEl.value, { addToHistory: true });
+    renderProjectHistory(state.history);
+    if (showConfirmation) {
+      renderStatus(
+        'success',
+        state.lastProject
+          ? `Active project set to "${state.lastProject}"`
+          : 'Active project cleared (using Default)',
+        'Applies to Ctrl+Shift+Y shortcuts and captures'
+      );
+    }
+  };
+
+  projectInputEl.addEventListener('input', () => {
+    void setActiveProject(projectInputEl.value, { addToHistory: false });
+  });
+  projectInputEl.addEventListener('change', () => {
+    void commitProjectInput();
+  });
+  projectInputEl.addEventListener('blur', () => {
+    void commitProjectInput();
+  });
   projectInputEl.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.isComposing) {
       event.preventDefault();
-      const primaryButton = menuListEl.querySelector('.menu-item--primary:not(:disabled)');
-      primaryButton?.click();
+      void commitProjectInput({ showConfirmation: true });
     }
   });
 

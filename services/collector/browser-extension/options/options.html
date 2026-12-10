@@ -129,6 +129,27 @@
         </div>
 
         <div class="field">
+          <label for="default-project">Active Project (optional)</label>
+          <span id="default-project-hint" class="hint">
+            Subdirectory used for captures and Ctrl+Shift+Y walks (defaults to Default if blank).
+          </span>
+          <input
+            type="text"
+            id="default-project"
+            name="defaultProject"
+            list="options-project-history"
+            maxlength="80"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="default-project-hint"
+            placeholder="Default"
+          >
+          <datalist id="options-project-history"></datalist>
+        </div>
+
+        <div class="field">
           <label for="capture-tag">Capture Tag (optional)</label>
           <span id="capture-tag-hint" class="hint">
             Optional label included in the payload and temporary filename.

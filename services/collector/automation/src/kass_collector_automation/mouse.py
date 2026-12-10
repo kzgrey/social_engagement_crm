@@ -43,6 +43,8 @@ class MouseStep:
 class InputBackend(Protocol):
     def get_cursor_pos(self) -> tuple[int, int]: ...
 
+    def get_screen_bounds(self) -> ScreenRect: ...
+
     def move_mouse_human(self, target_x: int, target_y: int) -> None: ...
 
     def click_left(self, hold_min_s: float = 0.055, hold_max_s: float = 0.125) -> None: ...
@@ -50,6 +52,28 @@ class InputBackend(Protocol):
     def scroll_wheel(self, ticks: int) -> None: ...
 
     def press_hotkey(self, hotkey: str) -> None: ...
+
+
+def pick_random_screen_point(
+    bounds: ScreenRect,
+    *,
+    margin_px: int = 60,
+    rng: random.Random | None = None,
+) -> tuple[int, int]:
+    """Pick a safe random point on the active display, staying clear of screen edges and (<=5, <=5) failsafe."""
+    gen = rng or random.Random()
+    if bounds.width <= 20 or bounds.height <= 20:
+        x, y = bounds.center
+    else:
+        mx = min(margin_px, max(4, bounds.width // 6))
+        my = min(margin_px, max(4, bounds.height // 6))
+        x = gen.randint(bounds.left + mx, max(bounds.left + mx, bounds.right - mx))
+        y = gen.randint(bounds.top + my, max(bounds.top + my, bounds.bottom - my))
+
+    if x <= 10 and y <= 10:
+        x = max(x, bounds.left + 40)
+        y = max(y, bounds.top + 40)
+    return (x, y)
 
 
 def pick_safe_target_point(
@@ -86,7 +110,7 @@ def generate_human_path(
     duration_s: float | None = None,
     rng: random.Random | None = None,
 ) -> list[MouseStep]:
-    """Generate a smooth cubic-Bezier mouse trajectory with minimum-jerk easing and micro-jitter."""
+    """Generate a cubic-Bezier mouse trajectory with inconsistent human velocity and micro-jitter."""
     gen = rng or random.Random()
     sx, sy = start
     ex, ey = end
@@ -95,30 +119,47 @@ def generate_human_path(
     distance = math.hypot(dx, dy)
 
     if distance < 2.0:
-        return [MouseStep(x=ex, y=ey, delay_s=gen.uniform(0.01, 0.025))]
+        return [MouseStep(x=ex, y=ey, delay_s=gen.uniform(0.01, 0.03))]
 
     if steps is None:
-        steps = max(14, min(65, int(distance / 14.0) + gen.randint(4, 12)))
+        steps = max(14, min(70, int(distance / 14.0) + gen.randint(4, 14)))
     if duration_s is None:
-        duration_s = min(0.85, max(0.18, 0.14 + (distance / 1800.0) * gen.uniform(0.85, 1.25)))
+        speed_regime = gen.choice((0.65, 1.0, 1.45, 1.85))
+        base_dur = 0.16 + (distance / 1700.0) * gen.uniform(0.8, 1.3)
+        duration_s = min(1.50, max(0.16, base_dur * speed_regime * gen.uniform(0.85, 1.25)))
 
     # Perpendicular unit vector for natural arc curvature
     ux = -dy / distance
     uy = dx / distance
-    arc_mag = min(75.0, distance * gen.uniform(0.06, 0.20)) * gen.choice((-1.0, 1.0))
+    arc_mag = min(85.0, distance * gen.uniform(0.06, 0.22)) * gen.choice((-1.0, 1.0))
 
-    c1x = sx + dx * gen.uniform(0.22, 0.38) + ux * arc_mag * gen.uniform(0.6, 1.1)
-    c1y = sy + dy * gen.uniform(0.22, 0.38) + uy * arc_mag * gen.uniform(0.6, 1.1)
-    c2x = sx + dx * gen.uniform(0.62, 0.80) + ux * arc_mag * gen.uniform(0.3, 0.8)
-    c2y = sy + dy * gen.uniform(0.62, 0.80) + uy * arc_mag * gen.uniform(0.3, 0.8)
+    c1x = sx + dx * gen.uniform(0.20, 0.40) + ux * arc_mag * gen.uniform(0.55, 1.15)
+    c1y = sy + dy * gen.uniform(0.20, 0.40) + uy * arc_mag * gen.uniform(0.55, 1.15)
+    c2x = sx + dx * gen.uniform(0.60, 0.82) + ux * arc_mag * gen.uniform(0.25, 0.85)
+    c2y = sy + dy * gen.uniform(0.60, 0.82) + uy * arc_mag * gen.uniform(0.25, 0.85)
+
+    # Skewed/modulated progress warp creates variable acceleration & deceleration bursts
+    warp_power = gen.uniform(0.65, 1.45)
+    surge_freq = gen.uniform(1.0, 2.5)
+    surge_phase = gen.uniform(0.0, math.tau)
+    surge_amp = gen.uniform(0.015, 0.055)
 
     base_step_delay = duration_s / steps
+    tempo_mult = gen.uniform(0.75, 1.35)
+    prev_t = 0.0
     trajectory: list[MouseStep] = []
 
     for i in range(1, steps + 1):
         linear_t = i / steps
-        # Minimum-jerk easing: starts slow, peaks mid-path, settles cleanly on target
-        t = (linear_t**3) * (10.0 - 15.0 * linear_t + 6.0 * (linear_t**2))
+        if i < steps:
+            warped_u = linear_t**warp_power
+            mj = (warped_u**3) * (10.0 - 15.0 * warped_u + 6.0 * (warped_u**2))
+            envelope = math.sin(math.pi * linear_t)
+            modulated = mj + envelope * surge_amp * math.sin(surge_freq * math.pi * linear_t + surge_phase)
+            t = max(prev_t, min(1.0, modulated))
+        else:
+            t = 1.0
+        prev_t = t
         omt = 1.0 - t
 
         bx = (omt**3) * sx + 3 * (omt**2) * t * c1x + 3 * omt * (t**2) * c2x + (t**3) * ex
@@ -134,7 +175,10 @@ def generate_human_path(
         else:
             px, py = ex, ey
 
-        step_delay = max(0.004, base_step_delay * gen.uniform(0.75, 1.30))
+        # Correlated tempo drift + occasional mid-flight micro-hesitations for inconsistent velocity
+        tempo_mult = max(0.42, min(2.15, tempo_mult * gen.uniform(0.80, 1.25)))
+        hesitation = gen.uniform(1.8, 3.4) if (2 < i < steps - 2 and gen.random() < 0.09) else 1.0
+        step_delay = max(0.004, base_step_delay * tempo_mult * hesitation * gen.uniform(0.75, 1.30))
         trajectory.append(MouseStep(x=px, y=py, delay_s=step_delay))
 
     return trajectory
@@ -254,17 +298,55 @@ class Win32InputBackend:
         class _INPUT(ctypes.Structure):
             _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
 
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
         self._POINT = _POINT
+        self._RECT = wintypes.RECT
+        self._MONITORINFO = _MONITORINFO
         self._MOUSEINPUT = _MOUSEINPUT
         self._KEYBDINPUT = _KEYBDINPUT
         self._INPUT_UNION = _INPUT_UNION
         self._INPUT = _INPUT
+        try:
+            self._user32.MonitorFromRect.restype = wintypes.HMONITOR
+        except Exception:
+            pass
 
     def get_cursor_pos(self) -> tuple[int, int]:
         pt = self._POINT()
         if not self._user32.GetCursorPos(ctypes.byref(pt)):
             raise OSError("GetCursorPos failed")
         return (int(pt.x), int(pt.y))
+
+    def get_screen_bounds(self) -> ScreenRect:
+        """Return usable work-area bounds for the monitor currently holding the cursor."""
+        try:
+            cx, cy = self.get_cursor_pos()
+            probe = self._RECT(cx, cy, cx + 1, cy + 1)
+            hmon = self._user32.MonitorFromRect(ctypes.byref(probe), 2)
+            if hmon:
+                mi = self._MONITORINFO()
+                mi.cbSize = ctypes.sizeof(self._MONITORINFO)
+                if self._user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    rc = mi.rcWork
+                    return ScreenRect(
+                        left=int(rc.left),
+                        top=int(rc.top),
+                        right=int(rc.right),
+                        bottom=int(rc.bottom),
+                    )
+        except Exception:
+            pass
+
+        w = max(800, int(self._user32.GetSystemMetrics(0)))
+        h = max(600, int(self._user32.GetSystemMetrics(1)))
+        return ScreenRect(left=0, top=0, right=w, bottom=h)
 
     def _check_failsafe(self) -> None:
         if not self.failsafe:

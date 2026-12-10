@@ -134,16 +134,24 @@ export async function getProjectState() {
   return { history, lastProject };
 }
 
+export async function setActiveProject(rawProject, { addToHistory = true } = {}) {
+  const normalized = normalizeProjectName(rawProject);
+  const { history } = await getProjectState();
+  const nextHistory =
+    addToHistory && normalized ? addProjectToHistory(history, normalized) : history;
+
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.LAST_PROJECT]: normalized,
+    ...(addToHistory && normalized ? { [STORAGE_KEYS.PROJECT_HISTORY]: nextHistory } : {}),
+  });
+
+  return { history: nextHistory, lastProject: normalized };
+}
+
 export async function recordSubmittedProject(rawProject) {
   const normalized = normalizeProjectName(rawProject);
   if (!normalized) {
     return getProjectState();
   }
-  const { history } = await getProjectState();
-  const nextHistory = addProjectToHistory(history, normalized);
-  await chrome.storage.local.set({
-    [STORAGE_KEYS.PROJECT_HISTORY]: nextHistory,
-    [STORAGE_KEYS.LAST_PROJECT]: normalized,
-  });
-  return { history: nextHistory, lastProject: normalized };
+  return setActiveProject(normalized, { addToHistory: true });
 }

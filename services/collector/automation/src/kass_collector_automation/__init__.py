@@ -18,6 +18,7 @@ from kass_collector_automation.mouse import (
     ScreenRect,
     generate_human_path,
     parse_hotkey,
+    pick_random_screen_point,
     pick_safe_target_point,
 )
 
@@ -35,5 +36,6 @@ __all__ = [
     "emit_with_checkpoint",
     "generate_human_path",
     "parse_hotkey",
+    "pick_random_screen_point",
     "pick_safe_target_point",
 ]
