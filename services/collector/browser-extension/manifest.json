@@ -36,5 +36,14 @@
   "options_ui": {
     "page": "options/options.html",
     "open_in_tab": false
+  },
+  "commands": {
+    "capture-linkedin-conversation": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Y",
+        "mac": "Command+Shift+Y"
+      },
+      "description": "Capture the currently active LinkedIn conversation"
+    }
   }
 }

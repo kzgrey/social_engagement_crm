@@ -523,6 +523,27 @@ async function handleCaptureMessage(executor, sendResponse) {
   }
 }
 
+if (chrome.commands?.onCommand) {
+  chrome.commands.onCommand.addListener(async (command) => {
+    if (command !== 'capture-linkedin-conversation') return;
+    try {
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!activeTab?.id) return;
+      await executeLinkedInConversationCapture(activeTab.id);
+    } catch (err) {
+      const error = err?.message || 'Capture failed';
+      await flashBadge('ERR', '#dc2626');
+      await chrome.storage.local.set({
+        [STORAGE_KEYS.LAST_CAPTURE]: {
+          ok: false,
+          error,
+          capturedAt: new Date().toISOString(),
+        },
+      });
+    }
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'CAPTURE_TAB') {
     handleCaptureMessage(

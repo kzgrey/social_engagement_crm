@@ -15,6 +15,7 @@ Both Bash (`.sh`) and PowerShell (`.ps1`) versions are provided:
 - `./scripts/remove.sh` / `.\scripts\remove.ps1` — Stop and remove the container (pass `--rmi` / `-RemoveImage` to also remove the image; host data is preserved).
 - `python3 scripts/generate_schema_diagram.py` / `./scripts/generate-schema-diagram.sh` — Parse `infra/db/*.sql` and render a Graphviz ER diagram PNG to `documentation/schema-diagram.png` (requires Graphviz `dot`; pass `--help` for `--input`, `--output`, and `--dot-out`).
 - `./scripts/inspect-capture.sh` / `.\scripts\inspect-capture.ps1` — Dry-run `LinkedInNormalizer` against a captured `.html` file or batch directory (auto-loading `.frames.json` and `.capture.json` sidecars) and print extracted canonical entities without writing to a database.
+- `.\scripts\walk-linkedin-conversations.ps1` — Windows PowerShell launcher for `kass_collector_automation.cli`: walks LinkedIn Messaging in a live Windows Chrome window using UIA row discovery, `Ctrl+Shift+Y` extension shortcut capture, `GET /captures/latest` confirmation, `SyncCheckpoint` persistence, and humanized cubic-Bezier Win32 mouse clicks (pass `--dry-run` first to inspect targets without clicking; see `services/collector/automation/README.md`).
 
 Pass `--help` (Bash) or `-Help` (PowerShell) to any script for all supported options.
 

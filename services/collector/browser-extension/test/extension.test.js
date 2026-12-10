@@ -196,6 +196,7 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
     onInstalled: [],
     onMessage: [],
     onAlarm: [],
+    onCommand: [],
   };
 
   const origChrome = globalThis.chrome;
@@ -206,6 +207,11 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
         onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
         openOptionsPage: async () => {},
       },
+      commands: manifest.commands
+        ? {
+            onCommand: { addListener: (fn) => listeners.onCommand.push(fn) },
+          }
+        : undefined,
       action: manifest.action
         ? {
             setBadgeText: async () => {},
@@ -514,6 +520,15 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
         '2026-05-21T19:38:50.316Z'
       );
       assert.equal(convMeta.conversation.messages[0].mentions.length, 1);
+
+      assert.ok(manifest.commands?.['capture-linkedin-conversation']);
+      assert.equal(listeners.onCommand.length, 1);
+      await listeners.onCommand[0]('capture-linkedin-conversation');
+      const cmdConvMeta = JSON.parse(
+        await fs.readFile(path.join(path.dirname(convRes.result.filePath), '0002.capture.json'), 'utf8')
+      );
+      assert.equal(cmdConvMeta.captureScope, 'linkedin-conversation');
+      assert.equal(cmdConvMeta.conversation.externalId, '4de41224-033f-47db-b81c-792a8d6c2a05');
     } finally {
       globalThis.window = origWindow;
       globalThis.document = origDocument;

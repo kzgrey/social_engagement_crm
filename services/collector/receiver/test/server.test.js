@@ -380,3 +380,47 @@ test('POST /capture persists scoped LinkedIn conversation and .capture.json side
     assert.equal(meta.conversation.externalId, 'thread-99');
   });
 });
+
+test('GET /captures/latest returns latest capture metadata and enforces API key when configured', async () => {
+  await withServer({ apiKey: 'secret-token' }, async ({ baseUrl }) => {
+    const unauthorized = await fetch(`${baseUrl}/captures/latest`);
+    assert.equal(unauthorized.status, 401);
+
+    const initial = await fetch(`${baseUrl}/captures/latest`, {
+      headers: { 'X-API-Key': 'secret-token' },
+    });
+    assert.equal(initial.status, 200);
+    const initialBody = await initial.json();
+    assert.equal(initialBody.ok, true);
+    assert.equal(initialBody.capture, null);
+
+    const postRes = await fetch(`${baseUrl}/capture`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-token',
+      },
+      body: JSON.stringify({
+        url: 'https://www.linkedin.com/messaging/thread/thread-latest/',
+        title: 'Latest Thread',
+        html: '<html><body>Latest</body></html>',
+        captureScope: 'linkedin-conversation',
+        conversation: {
+          externalId: 'thread-latest',
+          messages: [{ externalId: 'm1', content: 'Hello' }, { externalId: 'm2', content: 'World' }],
+        },
+      }),
+    });
+    assert.equal(postRes.status, 201);
+
+    const latestRes = await fetch(`${baseUrl}/captures/latest`, {
+      headers: { 'X-API-Key': 'secret-token' },
+    });
+    assert.equal(latestRes.status, 200);
+    const latestBody = await latestRes.json();
+    assert.equal(latestBody.ok, true);
+    assert.equal(latestBody.capture.filename, '0001.html');
+    assert.equal(latestBody.capture.threadId, 'thread-latest');
+    assert.equal(latestBody.capture.messageCount, 2);
+  });
+});

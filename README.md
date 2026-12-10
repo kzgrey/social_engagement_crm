@@ -8,8 +8,8 @@ Synchronization Pipeline microservices for collecting social and media interacti
 - `packages/canonical-model/` — Shared Python canonical entities and reference models (`ExternalReference`, `SyncCheckpoint`, `PublishingReference`).
 - `services/collector/`
   - `browser-extension/` — Manifest V3 Chrome extension for capturing active DOM payloads.
-  - `receiver/` — Local/containerized Node.js HTTP capture receiver (`GET /health`, `POST /capture`).
-  - `automation/` — Python (`Playwright`) browser automation and platform capture drivers.
+  - `receiver/` — Local/containerized Node.js HTTP capture receiver (`GET /health`, `GET /captures/latest`, `POST /capture`).
+  - `automation/` — Python Windows UIA + humanized Win32 `SendInput` Chrome conversation walker and `SyncCheckpoint` helpers (`services/collector/automation/README.md`).
 - `services/ingestor/` — Python service for `RawCapture` normalization, `ExternalReference` deduplication, and canonical persistence.
 - `services/enricher/` — Python service for intent classification, person resolution, event correlation, and reply drafting.
 - `services/publisher/` — Python service for Monday.com publishing, `PublishingReference` reconciliation, and `Intent` config sync.
@@ -36,7 +36,16 @@ Or via Docker (`scripts/README.md`):
 1. Open `chrome://extensions` in Chrome.
 2. Enable **Developer mode** (top right).
 3. Click **Load unpacked** and select `services/collector/browser-extension/` in this repo.
-4. Click the extension toolbar icon on any `http://` or `https://` page and choose **Capture** (or **Settings** to customize the endpoint URL).
+4. Click the extension toolbar icon on any `http://` or `https://` page and choose **Capture** or **Capture LinkedIn Conversation** (or press `Ctrl+Shift+Y` on LinkedIn Messaging; choose **Settings** to customize the endpoint URL).
+
+### 3. Automated LinkedIn Conversation Walk (Windows)
+
+On Windows with standard Google Chrome open to LinkedIn Messaging, install dependencies and run the native OS mouse walker (see [services/collector/automation/README.md](services/collector/automation/README.md) for full Windows setup instructions):
+
+```powershell
+.\scripts\walk-linkedin-conversations.ps1 --dry-run
+.\scripts\walk-linkedin-conversations.ps1 --max-conversations 10
+```
 
 ## Verification
 

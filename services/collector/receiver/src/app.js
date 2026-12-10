@@ -545,6 +545,7 @@ export function createCaptureServer(options = {}) {
   const apiKey = options.apiKey ?? process.env.CAPTURE_API_KEY ?? '';
   const logger = options.logger ?? console;
   const now = options.now ?? (() => new Date());
+  let latestCapture = null;
 
   const server = http.createServer(async (req, res) => {
     const requestUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
@@ -568,6 +569,22 @@ export function createCaptureServer(options = {}) {
         tmpDir: repositoryPath,
         authRequired: Boolean(apiKey),
         timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (pathname === '/captures/latest') {
+      if (req.method !== 'GET') {
+        sendJson(req, res, 405, { ok: false, error: 'Method not allowed. Use GET.' });
+        return;
+      }
+      if (!isAuthorized(req, apiKey)) {
+        sendJson(req, res, 401, { ok: false, error: 'Unauthorized: invalid or missing API key.' });
+        return;
+      }
+      sendJson(req, res, 200, {
+        ok: true,
+        capture: latestCapture,
       });
       return;
     }
@@ -615,7 +632,7 @@ export function createCaptureServer(options = {}) {
           `[capture] Saved ${bytesWritten} bytes [project: ${projectSegment}] [source: ${sourceSegment}]${capture.captureScope !== 'full-page' ? ` [scope: ${capture.captureScope}]` : ''}${capture.frames.length > 0 ? ` (${capture.frames.length} frames)` : ''} -> ${filePath}`
         );
 
-        sendJson(req, res, 201, {
+        const responsePayload = {
           ok: true,
           id,
           filePath,
@@ -631,7 +648,14 @@ export function createCaptureServer(options = {}) {
           title: capture.title,
           project: projectSegment,
           source: sourceSegment,
-        });
+          threadId: capture.conversation?.externalId || null,
+          messageCount: Array.isArray(capture.conversation?.messages)
+            ? capture.conversation.messages.length
+            : 0,
+        };
+        latestCapture = responsePayload;
+
+        sendJson(req, res, 201, responsePayload);
       } catch (err) {
         const statusCode = err.statusCode || 500;
         if (statusCode >= 500) {
@@ -648,7 +672,7 @@ export function createCaptureServer(options = {}) {
     sendJson(req, res, 404, {
       ok: false,
       error: `Route not found: ${req.method} ${pathname}`,
-      availableEndpoints: ['GET /health', 'POST /capture'],
+      availableEndpoints: ['GET /health', 'GET /captures/latest', 'POST /capture'],
     });
   });
 

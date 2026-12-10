@@ -1,0 +1,162 @@
+# Collector Automation — Windows Chrome Conversation Walker
+
+OS-level Windows automation (`kass_collector_automation`) that walks LinkedIn Messaging inside your **real, already-signed-in Google Chrome (`chrome.exe`) window**—without launching Playwright Chromium, enabling Chrome DevTools debugging flags, or injecting synthetic click scripts into LinkedIn's DOM—and coordinates with the **Kass Page Menu** Chrome extension and **Capture Receiver** (`services/collector/receiver/`) to persist each conversation sequentially.
+
+## Architecture & Detection-Minimization Design
+
+LinkedIn Messaging loads an embedded `interop-iframe` that runs Google reCAPTCHA Enterprise (`frame-961`) and monitors synthetic (`isTrusted === false`) DOM events. To keep automation indistinguishable from normal desktop browsing while automating the repetitive capture-and-advance loop:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Windows Desktop (Native User Session)                                   │
+│                                                                         │
+│  ┌────────────────────────────────────┐    1. Inspect row bounds &      │
+│  │ Google Chrome (chrome.exe)         │       active marker via UIA     │
+│  │  • Real user profile & session     │◄───────────────────────────┐    │
+│  │  • LinkedIn Messaging open         │                            │    │
+│  │  • Extension shortcut Ctrl+Shift+Y │    2. Win32 SendInput      │    │
+│  └──────────────┬─────────────────────┘       Ctrl+Shift+Y /       │    │
+│                 │ POST /capture               Bezier mouse + click │    │
+│                 │ (full HTML + .capture.json)      ▲               │    │
+│                 ▼                                  │               │    │
+│  ┌────────────────────────────────────┐    3. Poll │               │    │
+│  │ Capture Receiver (127.0.0.1:8787)  │◄───────────┴───────────────┴──┐ │
+│  │  • Saves 0001.html + sidecars      │   GET /captures/latest        │ │
+│  │  • Tracks latestCapture summary    │                               │ │
+│  └────────────────────────────────────┘   ┌───────────────────────────┴┐│
+│                                           │ kass-walk-linkedin (Python)││
+│                                           │  • WindowsChromeMessagingUIA│
+│                                           │  • Win32InputBackend       ││
+│                                           │  • LinkedInConversationWalker
+│                                           │  • JsonFileCheckpointStore ││
+│                                           └────────────────────────────┘│
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### How Each Component Cooperates
+
+1. **Silent Extension Shortcut (`chrome.commands`)**
+   - [`manifest.json`](../browser-extension/manifest.json) defines the `capture-linkedin-conversation` command (default `Ctrl+Shift+Y` on Windows/Linux, `Command+Shift+Y` on macOS).
+   - [`service-worker.js`](../browser-extension/background/service-worker.js) handles `chrome.commands.onCommand` by calling `executeLinkedInConversationCapture(activeTab.id)` directly and flashing the toolbar badge (`OK` / `ERR`), **without injecting any confirmation toast into the LinkedIn webpage DOM**.
+2. **UI Discovery via Windows UI Automation (`WindowsChromeMessagingUIA`)**
+   - Attaches to the live `Chrome_WidgetWin_1` window (skipping DevTools windows) and walks its `DocumentControl` accessibility tree.
+   - Identifies visible conversation rows by LinkedIn's accessibility text marker (`. Press return to go to conversation details`), identifies the currently active thread via `. Active conversation`, and records DPI-aware physical `ScreenRect` coordinates plus the combined sidebar `list_rect`.
+3. **Humanized OS Input (`Win32InputBackend`)**
+   - Uses Per-Monitor DPI Awareness v2 (`SetProcessDpiAwarenessContext(-4)`) and Win32 `SendInput` with multi-monitor virtual-desktop coordinates (`MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE`).
+   - `pick_safe_target_point()` aims inside the middle band (`30%–72%` X, `28%–72%` Y) of a conversation row so clicks avoid the left selection checkbox/avatar and right-side overflow menu.
+   - `generate_human_path()` moves the OS cursor along a randomized cubic-Bezier arc with minimum-jerk velocity easing and endpoint-tapered Gaussian jitter, followed by a physical mouse press/release (`55–125 ms`) that produces `isTrusted === true` events in Chrome.
+   - **Scrolling past occluded rows:** Because LinkedIn virtualizes bottom rows (`msg-conversation-card--occluded`) until scrolled into view, when the active conversation reaches the bottom of the visible list, the walker moves into `list_rect` and sends native `MOUSEEVENTF_WHEEL` ticks (`-4` per attempt, up to `3` attempts) to reveal the next thread before clicking.
+4. **Receiver Confirmation & `SyncCheckpoint` Resumability**
+   - `HttpReceiverClient` polls `GET /captures/latest` until a new capture ID confirms the extension's `POST /capture` completed and was durably saved to disk.
+   - `JsonFileCheckpointStore` saves a canonical `SyncCheckpoint` (default `~/.kass-collector/linkedin-messaging-checkpoints.json`) tracking `last_thread_id` and up to 250 `seen_thread_ids`. Passing `--stop-on-seen` halts cleanly as soon as an incremental walk hits a previously captured thread.
+5. **Physical Failsafes**
+   - Move your physical mouse into the **top-left corner (`x <= 5, y <= 5`)** of the primary display at any time to trigger `FailsafeAbortError` and abort immediately.
+   - Or press `Ctrl+C` in the PowerShell terminal.
+
+---
+
+## Windows Setup Guide
+
+### Prerequisites
+
+- **Google Chrome on Windows** (standard desktop installation—not Playwright's Chromium).
+- **Python 3.12+** installed natively on **Windows** (with `python` in your Windows `PATH`).
+  > **Important:** Run `.\scripts\walk-linkedin-conversations.ps1` from **Windows PowerShell** on the Windows host, **not** inside WSL Linux. Windows UI Automation and Win32 `SendInput` must execute in the same Windows desktop session as `chrome.exe`.
+- **Docker Desktop / Node.js** running the Capture Receiver so `http://127.0.0.1:8787` is reachable from Windows PowerShell.
+
+### 1. Start (or Rebuild) the Capture Receiver
+
+From the repository root in Windows PowerShell (use `--build` if upgrading from an older image so `GET /captures/latest` is live):
+
+```powershell
+.\scripts\restart.ps1 -Build
+.\scripts\status.ps1
+```
+
+Confirm `http://127.0.0.1:8787/captures/latest` returns HTTP `200` (with `capture: null` before your first capture, or HTTP `401` if you configured `CAPTURE_API_KEY`).
+
+### 2. Reload the Chrome Extension & Verify the Shortcut
+
+1. Open `chrome://extensions` in your Windows Chrome window.
+2. Enable **Developer mode** and click **Load unpacked** targeting `<repo>\services\collector\browser-extension` (or click the **Reload** icon on **Kass Page Menu** if already loaded).
+3. Open `chrome://extensions/shortcuts` and verify **Kass Page Menu -> Capture the currently active LinkedIn conversation** is bound to `Ctrl+Shift+Y`.
+   - If another application or extension claims `Ctrl+Shift+Y`, reassign it in `chrome://extensions/shortcuts` (for example to `Ctrl+Shift+U`) and pass `--hotkey ctrl+shift+u` to the walker.
+
+### 3. Install Python Dependencies on Windows
+
+From the repository root in Windows PowerShell:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -e .\packages\contracts -e .\packages\canonical-model -e .\services\collector\automation
+```
+
+> **Note:** On non-Windows hosts (`Linux`/`macOS`), `uiautomation` is automatically skipped by environment markers (`sys_platform == 'win32'`) while all pure-Python tests still run.
+
+### 4. Prepare Chrome & Run a Dry-Run Inspection (No Clicking)
+
+1. Open your normal Google Chrome window at **100% zoom**, keep it visible on screen (not minimized), and log into LinkedIn Messaging (`https://www.linkedin.com/messaging/`).
+2. Manually click the conversation where you want to start (usually the top/newest conversation).
+3. Run the dry-run inspector in Windows PowerShell:
+
+```powershell
+.\scripts\walk-linkedin-conversations.ps1 --dry-run
+```
+
+Verify the output prints the Chrome window title, the list of visible conversation rows with `*` beside the active row, their screen coordinates, and the next target row.
+
+> **Troubleshooting if 0 rows appear on `--dry-run`:**
+> - Ensure Chrome is visible (not minimized) and on `linkedin.com/messaging/`, and that DevTools is not covering/stealing focus.
+> - Chrome enables its accessibility tree automatically when queried by UI Automation, though occasionally a freshly launched Chrome instance needs a second `--dry-run` call (or `--force-renderer-accessibility` on Chrome's launch shortcut if accessibility remains disabled by policy).
+
+---
+
+## Usage Examples
+
+Walk and capture up to **10** conversations using default randomized `4.0–9.0 s` delays:
+
+```powershell
+.\scripts\walk-linkedin-conversations.ps1 --max-conversations 10
+```
+
+Incremental sync — stop automatically as soon as the walker hits a thread ID already recorded in `SyncCheckpoint`:
+
+```powershell
+.\scripts\walk-linkedin-conversations.ps1 --max-conversations 50 --stop-on-seen
+```
+
+Use custom pacing, hotkey, receiver URL, or API key:
+
+```powershell
+.\scripts\walk-linkedin-conversations.ps1 `
+  --max-conversations 25 `
+  --min-delay 5.0 `
+  --max-delay 11.0 `
+  --hotkey ctrl+shift+y `
+  --receiver-url http://127.0.0.1:8787 `
+  --api-key YOUR_API_KEY
+```
+
+All CLI flags (`kass-walk-linkedin --help`):
+
+| Flag | Default | Description |
+|---|---|---|
+| `--receiver-url` | `$env:CAPTURE_RECEIVER_URL` or `http://127.0.0.1:8787` | Capture Receiver base URL |
+| `--api-key` | `$env:CAPTURE_API_KEY` or empty | API key sent via `X-API-Key` |
+| `--max-conversations` | `10` | Maximum conversations to capture in one run |
+| `--min-delay` | `4.0` | Minimum randomized dwell seconds between clicks |
+| `--max-delay` | `9.0` | Maximum randomized dwell seconds between clicks |
+| `--hotkey` | `ctrl+shift+y` | Extension shortcut (`modifiers+key`, e.g. `ctrl+shift+u`) |
+| `--checkpoint-file` | `~/.kass-collector/linkedin-messaging-checkpoints.json` | JSON `SyncCheckpoint` file path |
+| `--stop-on-seen` | `false` | Stop when encountering an already-checkpointed `thread_id` |
+| `--dry-run` | `false` | Inspect Chrome UIA tree and print target coordinates without input |
+
+## Inspecting Captured Conversations
+
+Captured files are written to `<PROJECT_REPOSITORY_PATH>\Default\RawData\LinkedIn\<batch>\` (`0001.html` + `0001.capture.json`). Dry-run the ingestor normalizer against a capture batch using:
+
+```powershell
+.\scripts\inspect-capture.ps1 C:\path\to\captures\Default\RawData\LinkedIn\<batch>
+```

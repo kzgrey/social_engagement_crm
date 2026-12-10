@@ -1,10 +1,91 @@
 from __future__ import annotations
 
+from pathlib import Path
+import random
+import tempfile
 import unittest
 
 from kass_canonical import SyncCheckpoint
-from kass_collector_automation.checkpoint import InMemoryCheckpointStore, emit_with_checkpoint
+from kass_collector_automation.checkpoint import (
+    InMemoryCheckpointStore,
+    JsonFileCheckpointStore,
+    emit_with_checkpoint,
+)
+from kass_collector_automation.linkedin_walker import LinkedInConversationWalker, WalkConfig
+from kass_collector_automation.mouse import (
+    FailsafeAbortError,
+    ScreenRect,
+    generate_human_path,
+    parse_hotkey,
+    pick_safe_target_point,
+)
+from kass_collector_automation.receiver_client import CaptureReceipt
+from kass_collector_automation.windows_chrome_uia import (
+    ConversationRow,
+    MessagingSnapshot,
+    clean_conversation_row_title,
+)
 from kass_contracts import RawCapture
+
+
+class _FakeUI:
+    def __init__(self, snapshots: list[MessagingSnapshot]) -> None:
+        self._snapshots = list(snapshots)
+        self._last = snapshots[-1]
+
+    def focus_chrome_window(self) -> str:
+        return "Messaging | LinkedIn - Google Chrome"
+
+    def inspect_messaging(self) -> MessagingSnapshot:
+        if self._snapshots:
+            self._last = self._snapshots.pop(0)
+        return self._last
+
+
+class _FakeInput:
+    def __init__(self, *, on_scroll=None, fail_on_move: bool = False) -> None:
+        self.cursor = (200, 200)
+        self.moves: list[tuple[int, int]] = []
+        self.clicks: list[tuple[int, int]] = []
+        self.scrolls: list[int] = []
+        self.hotkeys: list[str] = []
+        self._on_scroll = on_scroll
+        self._fail_on_move = fail_on_move
+
+    def get_cursor_pos(self) -> tuple[int, int]:
+        return self.cursor
+
+    def move_mouse_human(self, target_x: int, target_y: int) -> None:
+        if self._fail_on_move:
+            raise FailsafeAbortError("Failsafe corner reached")
+        self.cursor = (target_x, target_y)
+        self.moves.append((target_x, target_y))
+
+    def click_left(self, hold_min_s: float = 0.055, hold_max_s: float = 0.125) -> None:
+        self.clicks.append(self.cursor)
+
+    def scroll_wheel(self, ticks: int) -> None:
+        self.scrolls.append(ticks)
+        if self._on_scroll:
+            self._on_scroll(ticks)
+
+    def press_hotkey(self, hotkey: str) -> None:
+        self.hotkeys.append(hotkey)
+
+
+class _FakeReceiver:
+    def __init__(self, receipts: list[CaptureReceipt]) -> None:
+        self._receipts = list(receipts)
+        self._current: CaptureReceipt | None = None
+        self._hotkey_step = 0
+
+    def trigger_next(self) -> None:
+        if self._hotkey_step < len(self._receipts):
+            self._current = self._receipts[self._hotkey_step]
+            self._hotkey_step += 1
+
+    def get_latest_capture(self) -> CaptureReceipt | None:
+        return self._current
 
 
 class CollectorAutomationTestCase(unittest.TestCase):
@@ -39,6 +120,195 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertIsNotNone(saved)
         assert saved is not None
         self.assertEqual(saved.checkpoint_data["cursor"], "msg-100")
+
+    def test_json_file_checkpoint_store_persists_across_reloads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = Path(tmpdir) / "checkpoints.json"
+            store1 = JsonFileCheckpointStore(ckpt_path)
+            store1.save(
+                SyncCheckpoint(
+                    platform_connection_id="linkedin-chrome-default",
+                    resource_type="conversation",
+                    scope_key="linkedin-messaging-inbox",
+                    checkpoint_data={"last_thread_id": "thread-42", "seen_thread_ids": ["thread-42"]},
+                )
+            )
+
+            store2 = JsonFileCheckpointStore(ckpt_path)
+            loaded = store2.get(
+                "linkedin-chrome-default", "conversation", "linkedin-messaging-inbox"
+            )
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded.checkpoint_data["last_thread_id"], "thread-42")
+            self.assertEqual(loaded.checkpoint_data["seen_thread_ids"], ["thread-42"])
+
+    def test_pick_safe_target_point_avoids_checkbox_and_menu_edges(self) -> None:
+        rect = ScreenRect(left=100, top=200, right=400, bottom=280)
+        rng = random.Random(123)
+        for _ in range(25):
+            x, y = pick_safe_target_point(rect, rng=rng)
+            self.assertGreaterEqual(x, 190)
+            self.assertLessEqual(x, 316)
+            self.assertGreaterEqual(y, 222)
+            self.assertLessEqual(y, 258)
+
+    def test_generate_human_path_has_curved_steps_and_exact_endpoint(self) -> None:
+        rng = random.Random(7)
+        path = generate_human_path((100, 120), (620, 480), rng=rng)
+        self.assertGreaterEqual(len(path), 14)
+        self.assertEqual((path[-1].x, path[-1].y), (620, 480))
+        self.assertTrue(all(step.delay_s >= 0.004 for step in path))
+
+    def test_parse_hotkey_variants_and_validation(self) -> None:
+        mods, key = parse_hotkey("ctrl+shift+y")
+        self.assertEqual(mods, [0x11, 0x10])
+        self.assertEqual(key, ord("Y"))
+        with self.assertRaises(ValueError):
+            parse_hotkey("")
+        with self.assertRaises(ValueError):
+            parse_hotkey("ctrl+notakey")
+
+    def test_clean_conversation_row_title_strips_linkedin_markers(self) -> None:
+        raw = (
+            "Peter Yim May 21 You: Sounds good . Active conversation "
+            ". Press return to go to conversation details"
+        )
+        self.assertEqual(clean_conversation_row_title(raw), "Peter Yim May 21 You: Sounds good")
+
+    def test_walker_captures_advances_scrolls_and_checkpoints(self) -> None:
+        list_rect = ScreenRect(left=120, top=180, right=420, bottom=620)
+        row0 = ConversationRow(0, "Alice", True, ScreenRect(120, 200, 420, 290), "Alice . Active conversation")
+        row1 = ConversationRow(1, "Bob", False, ScreenRect(120, 295, 420, 385), "Bob")
+        row1_active = ConversationRow(0, "Bob", True, ScreenRect(120, 295, 420, 385), "Bob . Active conversation")
+        row2 = ConversationRow(1, "Carol", False, ScreenRect(120, 390, 420, 480), "Carol")
+        row2_active = ConversationRow(1, "Carol", True, ScreenRect(120, 390, 420, 480), "Carol . Active conversation")
+
+        # Initial snapshot -> after row 1 click (at bottom) -> after scroll reveals row2 -> after row 2 click -> final check
+        snapshots = [
+            MessagingSnapshot("Messaging | LinkedIn", (row0, row1), active_index=0, list_rect=list_rect),
+            MessagingSnapshot("Messaging | LinkedIn", (row0, row1), active_index=0, list_rect=list_rect),
+            # Before step 2 capture (after clicking row1, wait_for_active_change + next step inspect)
+            MessagingSnapshot("Messaging | LinkedIn", (row1_active,), active_index=0, list_rect=list_rect),
+            MessagingSnapshot("Messaging | LinkedIn", (row1_active,), active_index=0, list_rect=list_rect),
+            # During _find_next_row: first inspect sees only row1_active, scroll reveals row2
+            MessagingSnapshot("Messaging | LinkedIn", (row1_active,), active_index=0, list_rect=list_rect),
+            MessagingSnapshot("Messaging | LinkedIn", (row1_active, row2), active_index=0, list_rect=list_rect),
+            # After clicking row2
+            MessagingSnapshot("Messaging | LinkedIn", (row1, row2_active), active_index=1, list_rect=list_rect),
+            MessagingSnapshot("Messaging | LinkedIn", (row1, row2_active), active_index=1, list_rect=list_rect),
+        ]
+        ui = _FakeUI(snapshots)
+
+        receipts = [
+            CaptureReceipt("cap-1", "0001.html", "/tmp/0001.html", "linkedin-conversation", "thread-1", "Alice", 2, "t1"),
+            CaptureReceipt("cap-2", "0002.html", "/tmp/0002.html", "linkedin-conversation", "thread-2", "Bob", 3, "t2"),
+            CaptureReceipt("cap-3", "0003.html", "/tmp/0003.html", "linkedin-conversation", "thread-3", "Carol", 1, "t3"),
+        ]
+        receiver = _FakeReceiver(receipts)
+
+        class _HookedInput(_FakeInput):
+            def press_hotkey(self, hotkey: str) -> None:
+                super().press_hotkey(hotkey)
+                receiver.trigger_next()
+
+        inp = _HookedInput()
+        store = InMemoryCheckpointStore()
+        clock = [0.0]
+
+        def advance_sleep(dt: float) -> None:
+            clock[0] += max(dt, 0.01)
+
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=receiver,
+            checkpoint_store=store,
+            config=WalkConfig(max_conversations=3, min_delay_s=0.1, max_delay_s=0.2),
+            sleep_fn=advance_sleep,
+            monotonic_fn=lambda: clock[0],
+            rng=random.Random(99),
+        )
+        summary = walker.run(log=lambda _: None)
+
+        self.assertEqual(summary.captured_count, 3)
+        self.assertEqual(summary.captured_thread_ids, ("thread-1", "thread-2", "thread-3"))
+        self.assertEqual(summary.stopped_reason, "max_conversations_reached")
+        self.assertEqual(inp.hotkeys, ["ctrl+shift+y", "ctrl+shift+y", "ctrl+shift+y"])
+        self.assertEqual(len(inp.clicks), 2)
+        self.assertEqual(inp.scrolls, [-4])
+
+        saved = store.get(
+            "linkedin-chrome-default",
+            LinkedInConversationWalker.RESOURCE_TYPE,
+            LinkedInConversationWalker.SCOPE_KEY,
+        )
+        self.assertIsNotNone(saved)
+        assert saved is not None
+        self.assertEqual(saved.checkpoint_data["last_thread_id"], "thread-3")
+        self.assertEqual(saved.checkpoint_data["seen_thread_ids"], ["thread-1", "thread-2", "thread-3"])
+
+    def test_walker_stops_on_seen_checkpoint(self) -> None:
+        row0 = ConversationRow(0, "Alice", True, ScreenRect(100, 200, 400, 280), "Alice")
+        ui = _FakeUI([MessagingSnapshot("Messaging | LinkedIn", (row0,), active_index=0, list_rect=None)])
+        receiver = _FakeReceiver(
+            [CaptureReceipt("cap-1", "0001.html", "/tmp/0001.html", "linkedin-conversation", "thread-1", "Alice", 2, "t1")]
+        )
+
+        class _HookedInput(_FakeInput):
+            def press_hotkey(self, hotkey: str) -> None:
+                super().press_hotkey(hotkey)
+                receiver.trigger_next()
+
+        inp = _HookedInput()
+        store = InMemoryCheckpointStore()
+        store.save(
+            SyncCheckpoint(
+                platform_connection_id="linkedin-chrome-default",
+                resource_type=LinkedInConversationWalker.RESOURCE_TYPE,
+                scope_key=LinkedInConversationWalker.SCOPE_KEY,
+                checkpoint_data={"seen_thread_ids": ["thread-1"]},
+            )
+        )
+
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=receiver,
+            checkpoint_store=store,
+            config=WalkConfig(max_conversations=5, stop_on_seen=True, min_delay_s=0.0, max_delay_s=0.0),
+            sleep_fn=lambda _: None,
+            rng=random.Random(1),
+        )
+        summary = walker.run(log=lambda _: None)
+        self.assertEqual(summary.stopped_reason, "checkpoint_reached")
+        self.assertEqual(summary.captured_count, 0)
+        self.assertEqual(inp.clicks, [])
+
+    def test_walker_propagates_failsafe_abort(self) -> None:
+        row0 = ConversationRow(0, "Alice", True, ScreenRect(100, 200, 400, 280), "Alice")
+        row1 = ConversationRow(1, "Bob", False, ScreenRect(100, 290, 400, 370), "Bob")
+        ui = _FakeUI([MessagingSnapshot("Messaging | LinkedIn", (row0, row1), active_index=0, list_rect=None)])
+        receiver = _FakeReceiver(
+            [CaptureReceipt("cap-1", "0001.html", "/tmp/0001.html", "linkedin-conversation", "thread-1", "Alice", 2, "t1")]
+        )
+
+        class _AbortInput(_FakeInput):
+            def press_hotkey(self, hotkey: str) -> None:
+                super().press_hotkey(hotkey)
+                receiver.trigger_next()
+
+        inp = _AbortInput(fail_on_move=True)
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=receiver,
+            config=WalkConfig(max_conversations=2, min_delay_s=0.0, max_delay_s=0.0),
+            sleep_fn=lambda _: None,
+            rng=random.Random(1),
+        )
+        with self.assertRaises(FailsafeAbortError):
+            walker.run(log=lambda _: None)
 
 
 if __name__ == "__main__":

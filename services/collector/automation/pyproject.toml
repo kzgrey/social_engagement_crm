@@ -5,14 +5,17 @@ build-backend = "hatchling.build"
 [project]
 name = "kass-collector-automation"
 version = "0.1.0"
-description = "Collector browser automation and platform-specific capture drivers."
+description = "Collector native Windows UIA & humanized Win32 input automation for Google Chrome."
 requires-python = ">=3.12"
 dependencies = [
   "kass-contracts",
   "kass-canonical-model",
   "httpx>=0.27",
-  "playwright>=1.48",
+  "uiautomation>=2.0.18; sys_platform == 'win32'",
 ]
+
+[project.scripts]
+kass-walk-linkedin = "kass_collector_automation.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/kass_collector_automation"]
