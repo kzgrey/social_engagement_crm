@@ -1,5 +1,6 @@
 -- Conceptual-to-PostgreSQL starter schema aligned with documentation/ARCHITECTURE.md
--- Separates collector, canonical, enrichment, and publishing concerns by schema.
+-- Separates collector, canonical, enrichment, and publishing concerns by schema,
+-- and segregates canonical/ingestor entities by project_id.
 
 CREATE SCHEMA IF NOT EXISTS collector;
 CREATE SCHEMA IF NOT EXISTS canonical;
@@ -16,6 +17,12 @@ CREATE TABLE IF NOT EXISTS collector.sync_checkpoints (
     PRIMARY KEY (platform_connection_id, resource_type, scope_key)
 );
 
+CREATE TABLE IF NOT EXISTS canonical.projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS canonical.platforms (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -24,11 +31,13 @@ CREATE TABLE IF NOT EXISTS canonical.platforms (
 
 CREATE TABLE IF NOT EXISTS canonical.people (
     id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
     name TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS canonical.platform_identities (
     id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
     platform_id TEXT NOT NULL REFERENCES canonical.platforms(id),
     person_id TEXT REFERENCES canonical.people(id),
     identity_type TEXT NOT NULL DEFAULT 'person',
@@ -40,6 +49,7 @@ CREATE TABLE IF NOT EXISTS canonical.platform_identities (
 
 CREATE TABLE IF NOT EXISTS canonical.platform_connections (
     id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
     platform_id TEXT NOT NULL REFERENCES canonical.platforms(id),
     account_identity_id TEXT NOT NULL REFERENCES canonical.platform_identities(id),
     credential_ref TEXT NOT NULL DEFAULT ''
@@ -47,6 +57,7 @@ CREATE TABLE IF NOT EXISTS canonical.platform_connections (
 
 CREATE TABLE IF NOT EXISTS canonical.conversations (
     id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
     platform_id TEXT NOT NULL REFERENCES canonical.platforms(id),
     subject TEXT,
     revision INTEGER NOT NULL DEFAULT 1,
@@ -62,11 +73,13 @@ CREATE TABLE IF NOT EXISTS canonical.conversation_participants (
 
 CREATE TABLE IF NOT EXISTS canonical.messages (
     id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
     conversation_id TEXT REFERENCES canonical.conversations(id),
     author_identity_id TEXT REFERENCES canonical.platform_identities(id),
     type TEXT NOT NULL,
     content TEXT NOT NULL,
     parent_message_id TEXT REFERENCES canonical.messages(id),
+    relative_timestamp TEXT,
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -74,6 +87,7 @@ CREATE TABLE IF NOT EXISTS canonical.messages (
 
 CREATE TABLE IF NOT EXISTS canonical.mentions (
     id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
     message_id TEXT NOT NULL REFERENCES canonical.messages(id),
     mentioned_identity_id TEXT REFERENCES canonical.platform_identities(id),
     mention_text TEXT,
@@ -83,6 +97,7 @@ CREATE TABLE IF NOT EXISTS canonical.mentions (
 
 CREATE TABLE IF NOT EXISTS canonical.notifications (
     id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
     recipient_identity_id TEXT NOT NULL REFERENCES canonical.platform_identities(id),
     type TEXT NOT NULL,
     related_object_type TEXT,
@@ -92,6 +107,7 @@ CREATE TABLE IF NOT EXISTS canonical.notifications (
 );
 
 CREATE TABLE IF NOT EXISTS canonical.external_references (
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
     entity_type TEXT NOT NULL,
     entity_id TEXT NOT NULL,
     platform_id TEXT NOT NULL,
@@ -100,7 +116,7 @@ CREATE TABLE IF NOT EXISTS canonical.external_references (
     external_id TEXT NOT NULL,
     last_synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     deleted_at TIMESTAMPTZ,
-    PRIMARY KEY (platform_id, external_type, external_namespace, external_id)
+    PRIMARY KEY (project_id, platform_id, external_type, external_namespace, external_id)
 );
 
 CREATE TABLE IF NOT EXISTS enrichment.intents (

@@ -26,12 +26,14 @@ class PlatformConnection:
     platform_id: str
     account_identity_id: str
     credential_ref: str
+    project_id: str = "Default"
     id: str = field(default_factory=_new_id)
 
 
 @dataclass
 class Person:
     name: str
+    project_id: str = "Default"
     id: str = field(default_factory=_new_id)
 
 
@@ -44,6 +46,7 @@ class PlatformIdentity:
     display_name: Optional[str] = None
     profile_url: Optional[str] = None
     identity_type: str = "person"
+    project_id: str = "Default"
     id: str = field(default_factory=_new_id)
 
 
@@ -54,6 +57,7 @@ class Conversation:
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
     revision: int = 1
+    project_id: str = "Default"
     id: str = field(default_factory=_new_id)
 
 
@@ -73,6 +77,7 @@ class Message:
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
     revision: int = 1
+    project_id: str = "Default"
     id: str = field(default_factory=_new_id)
 
 
@@ -83,6 +88,7 @@ class Mention:
     mention_text: Optional[str] = None
     is_explicit_link: bool = True
     created_at: datetime = field(default_factory=_utc_now)
+    project_id: str = "Default"
     id: str = field(default_factory=_new_id)
 
 
@@ -94,6 +100,7 @@ class Notification:
     related_object_id: Optional[str] = None
     created_at: datetime = field(default_factory=_utc_now)
     read_at: Optional[datetime] = None
+    project_id: str = "Default"
     id: str = field(default_factory=_new_id)
 
 

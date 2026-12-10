@@ -20,6 +20,7 @@ DEFAULT_OUTPUT = REPO_ROOT / "documentation" / "schema-diagram.png"
 SCHEMA_PALETTE: dict[str, tuple[str, str, str]] = {
     # schema -> (cluster_bg, header_bg, border_color)
     "collector": ("#FFFBEB", "#D97706", "#F59E0B"),
+    "ingestor": ("#ECFEFF", "#0E7490", "#06B6D4"),
     "canonical": ("#EFF6FF", "#1D4ED8", "#3B82F6"),
     "enrichment": ("#F5F3FF", "#6D28D9", "#8B5CF6"),
     "publishing": ("#ECFDF5", "#047857", "#10B981"),

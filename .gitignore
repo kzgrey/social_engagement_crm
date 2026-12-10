@@ -12,6 +12,7 @@ node_modules/
 # Temporary captures (if redirected locally)
 tmp/
 captures/
+backups/
 
 # Python
 __pycache__/

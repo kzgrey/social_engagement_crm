@@ -6,7 +6,12 @@ import tempfile
 import unittest
 
 from kass_contracts import ChangeOperation, RawCapture
-from kass_ingestor import IngestorService, InMemoryCanonicalRepository
+from kass_ingestor import (
+    CaptureDirectoryIngestor,
+    IngestorService,
+    InMemoryCanonicalRepository,
+    PostgresCanonicalRepository,
+)
 from kass_ingestor.cli import inspect_capture_batch, inspect_capture_file
 from kass_ingestor.normalizers import LinkedInNormalizer
 
@@ -409,6 +414,388 @@ class IngestorTestCase(unittest.TestCase):
         res = service.ingest(bad_platform)
         self.assertTrue(res.quarantined)
         self.assertEqual(len(repo.quarantined_captures), 1)
+
+    def test_postgres_repository_and_capture_directory_ingestor_dedup_and_ledger(self) -> None:
+        class _FakeDbState:
+            def __init__(self) -> None:
+                self.projects: dict[str, dict] = {}
+                self.platforms: dict[str, dict] = {}
+                self.identities: dict[str, dict] = {}
+                self.connections: dict[str, dict] = {}
+                self.conversations: dict[str, dict] = {}
+                self.participants: set[tuple[str, str]] = set()
+                self.messages: dict[str, dict] = {}
+                self.mentions: dict[str, dict] = {}
+                self.notifications: dict[str, dict] = {}
+                self.external_refs: dict[tuple[str, str, str, str, str], dict] = {}
+                self.canonical_changes: dict[str, dict] = {}
+                self.capture_files: dict[str, dict] = {}
+                self.quarantined: list[dict] = []
+
+        db = _FakeDbState()
+
+        class _FakeCursor:
+            def __init__(self) -> None:
+                self._one: dict | None = None
+                self._many: list[dict] = []
+
+            def execute(self, sql: str, params: tuple = ()) -> None:
+                norm = " ".join(sql.split()).lower()
+                self._one = None
+                self._many = []
+
+                if norm.startswith("select 1"):
+                    self._one = {"ok": 1}
+                elif "insert into canonical.projects" in norm:
+                    proj_id, proj_name = params
+                    db.projects.setdefault(proj_id, {"id": proj_id, "name": proj_name})
+                elif "insert into canonical.platforms" in norm:
+                    pid, name, ptype = params
+                    db.platforms.setdefault(pid, {"id": pid, "name": name, "type": ptype})
+                elif "from canonical.external_references" in norm and norm.startswith("select"):
+                    key = params
+                    self._one = db.external_refs.get(key)
+                elif "insert into canonical.external_references" in norm:
+                    proj_id, etype, eid, pid, ex_type, ex_ns, ex_id, synced = params
+                    db.external_refs[(proj_id, pid, ex_type, ex_ns, ex_id)] = {
+                        "project_id": proj_id,
+                        "entity_type": etype,
+                        "entity_id": eid,
+                        "platform_id": pid,
+                        "external_type": ex_type,
+                        "external_namespace": ex_ns,
+                        "external_id": ex_id,
+                        "last_synced_at": synced,
+                    }
+                elif "update canonical.external_references" in norm:
+                    synced, proj_id, pid, ex_type, ex_ns, ex_id = params
+                    row = db.external_refs[(proj_id, pid, ex_type, ex_ns, ex_id)]
+                    row["last_synced_at"] = synced
+                elif "insert into canonical.platform_identities" in norm:
+                    iid, proj_id, pid, person_id, itype, uname, vname, dname, purl = params
+                    db.identities[iid] = {
+                        "id": iid,
+                        "project_id": proj_id,
+                        "platform_id": pid,
+                        "person_id": person_id,
+                        "identity_type": itype,
+                        "username": uname,
+                        "vanity_name": vname,
+                        "display_name": dname,
+                        "profile_url": purl,
+                    }
+                elif "from canonical.platform_identities where id" in norm:
+                    self._one = db.identities.get(params[0])
+                elif "update canonical.platform_identities" in norm:
+                    dname, vname, purl, uname, itype, iid = params
+                    row = db.identities[iid]
+                    row.update(
+                        {
+                            "display_name": dname,
+                            "vanity_name": vname,
+                            "profile_url": purl,
+                            "username": uname,
+                            "identity_type": itype,
+                        }
+                    )
+                elif "insert into canonical.platform_connections" in norm:
+                    cid, proj_id, pid, acct, cred = params
+                    db.connections[cid] = {
+                        "id": cid,
+                        "project_id": proj_id,
+                        "platform_id": pid,
+                        "account_identity_id": acct,
+                        "credential_ref": cred,
+                    }
+                elif "from canonical.platform_connections where id" in norm:
+                    self._one = db.connections.get(params[0])
+                elif "insert into canonical.conversations" in norm:
+                    cid, proj_id, pid, subj, rev, cat, uat = params
+                    db.conversations[cid] = {
+                        "id": cid,
+                        "project_id": proj_id,
+                        "platform_id": pid,
+                        "subject": subj,
+                        "revision": rev,
+                        "created_at": cat,
+                        "updated_at": uat,
+                    }
+                elif "from canonical.conversations where id" in norm:
+                    self._one = db.conversations.get(params[0])
+                elif "update canonical.conversations" in norm:
+                    subj, rev, uat, cid = params
+                    db.conversations[cid].update({"subject": subj, "revision": rev, "updated_at": uat})
+                elif "insert into canonical.conversation_participants" in norm:
+                    db.participants.add((params[0], params[1]))
+                elif "insert into canonical.messages" in norm:
+                    mid, proj_id, cid, aid, mtype, content, pmid, rel_ts, rev, cat, uat = params
+                    db.messages[mid] = {
+                        "id": mid,
+                        "project_id": proj_id,
+                        "conversation_id": cid,
+                        "author_identity_id": aid,
+                        "type": mtype,
+                        "content": content,
+                        "parent_message_id": pmid,
+                        "relative_timestamp": rel_ts,
+                        "revision": rev,
+                        "created_at": cat,
+                        "updated_at": uat,
+                    }
+                elif "from canonical.messages where id" in norm:
+                    self._one = db.messages.get(params[0])
+                elif "update canonical.messages" in norm:
+                    content, mtype, aid, rel_ts, rev, uat, mid = params
+                    db.messages[mid].update(
+                        {
+                            "content": content,
+                            "type": mtype,
+                            "author_identity_id": aid,
+                            "relative_timestamp": rel_ts,
+                            "revision": rev,
+                            "updated_at": uat,
+                        }
+                    )
+                elif "insert into canonical.mentions" in norm:
+                    mnid, proj_id, mid, target_id, txt, explicit, cat = params
+                    db.mentions[mnid] = {
+                        "id": mnid,
+                        "project_id": proj_id,
+                        "message_id": mid,
+                        "mentioned_identity_id": target_id,
+                        "mention_text": txt,
+                        "is_explicit_link": explicit,
+                        "created_at": cat,
+                    }
+                elif "from canonical.mentions where id" in norm:
+                    self._one = db.mentions.get(params[0])
+                elif "insert into canonical.canonical_changes" in norm:
+                    chid, proj_id, etype, eid, op, rev, cap_id, occ = params
+                    db.canonical_changes[chid] = {
+                        "change_id": chid,
+                        "project_id": proj_id,
+                        "entity_type": etype,
+                        "entity_id": eid,
+                        "operation": op,
+                        "revision": rev,
+                        "capture_id": cap_id,
+                        "occurred_at": occ,
+                    }
+                elif "select content_sha256, status from ingestor.capture_files" in norm:
+                    self._one = db.capture_files.get(params[0])
+                elif "insert into ingestor.capture_files" in norm:
+                    (
+                        fid,
+                        rel,
+                        proj,
+                        src,
+                        sha,
+                        cap_id,
+                        status,
+                        ecounts,
+                        warns,
+                        err,
+                        nver,
+                        iat,
+                        uat,
+                    ) = params
+                    db.capture_files[rel] = {
+                        "id": fid,
+                        "relative_path": rel,
+                        "project_name": proj,
+                        "source_name": src,
+                        "content_sha256": sha,
+                        "capture_id": cap_id,
+                        "status": status,
+                        "entity_counts": json.loads(ecounts) if isinstance(ecounts, str) else ecounts,
+                        "warnings": json.loads(warns) if isinstance(warns, str) else warns,
+                        "error_message": err,
+                        "normalizer_version": nver,
+                        "ingested_at": iat,
+                        "updated_at": uat,
+                    }
+                elif "select count(*) as cnt from canonical.projects" in norm:
+                    self._one = {"cnt": len(db.projects)}
+                elif "select count(*) as cnt from canonical.conversations" in norm:
+                    self._one = {"cnt": len(db.conversations)}
+                elif "select count(*) as cnt from canonical.messages" in norm:
+                    self._one = {"cnt": len(db.messages)}
+                elif "select count(*) as cnt from canonical.platform_identities" in norm:
+                    self._one = {"cnt": len(db.identities)}
+                elif "select count(*) as cnt from canonical.mentions" in norm:
+                    self._one = {"cnt": len(db.mentions)}
+                elif "select count(*) as cnt from canonical.notifications" in norm:
+                    self._one = {"cnt": len(db.notifications)}
+                elif "select count(*) as cnt from canonical.external_references" in norm:
+                    self._one = {"cnt": len(db.external_refs)}
+                elif "select count(*) as cnt from canonical.canonical_changes" in norm:
+                    self._one = {"cnt": len(db.canonical_changes)}
+                elif "select count(*) as cnt from ingestor.quarantined_captures" in norm:
+                    self._one = {"cnt": len(db.quarantined)}
+                elif "from canonical.conversations group by project_id" in norm:
+                    pcounts: dict[str, int] = {}
+                    for r in db.conversations.values():
+                        pcounts[r["project_id"]] = pcounts.get(r["project_id"], 0) + 1
+                    self._many = [{"project_id": k, "cnt": v} for k, v in pcounts.items()]
+                elif "from ingestor.capture_files group by status" in norm:
+                    counts: dict[str, int] = {}
+                    for r in db.capture_files.values():
+                        counts[r["status"]] = counts.get(r["status"], 0) + 1
+                    self._many = [{"status": k, "cnt": v} for k, v in counts.items()]
+                elif "from ingestor.capture_files order by updated_at" in norm:
+                    self._many = list(db.capture_files.values())
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._many)
+
+            def close(self) -> None:
+                pass
+
+        class _FakeConn:
+            def __init__(self) -> None:
+                self.scripts: list[str] = []
+
+            def cursor(self) -> _FakeCursor:
+                return _FakeCursor()
+
+            def execute(self, script: str) -> None:
+                self.scripts.append(script)
+
+            def commit(self) -> None:
+                pass
+
+            def rollback(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        repo = PostgresCanonicalRepository(
+            "postgresql://test",
+            connect_fn=lambda _: _FakeConn(),
+        )
+        repo.ensure_schema()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            batch_dir = root / "Kevin" / "RawData" / "LinkedIn" / "2026-12-10_1400"
+            batch_dir.mkdir(parents=True, exist_ok=True)
+            html_file = batch_dir / "0001.html"
+            html_file.write_text(SAMPLE_SCOPED_CONVERSATION_HTML, encoding="utf-8")
+            (batch_dir / "0001_frame-42.html").write_text("<html><body>sidecar</body></html>", encoding="utf-8")
+            meta_file = batch_dir / "0001.capture.json"
+            meta_file.write_text(
+                json.dumps(
+                    {
+                        "project": "Kevin",
+                        "source": "LinkedIn",
+                        "captureScope": "linkedin-conversation",
+                        "resourceType": "conversation",
+                        "conversation": {
+                            "externalId": "urn:li:msg_conversation:7788",
+                            "namespace": "linkedin:thread",
+                            "subject": "Jane Doe",
+                            "messages": [
+                                {
+                                    "externalId": "urn:li:msg_event:1001",
+                                    "namespace": "linkedin:urn",
+                                    "type": "direct_message",
+                                    "content": "Hi Zack!",
+                                    "authorExternalId": "janedoe",
+                                    "authorNamespace": "linkedin:vanity",
+                                    "authorDisplayName": "Jane Doe",
+                                    "createdAt": "2026-05-21T19:38:50.316Z",
+                                    "relativeTimestamp": "Dec 9 10:15 AM",
+                                }
+                            ],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ingestor = CaptureDirectoryIngestor(repository=repo, root_dir=root, min_file_age_s=0.0)
+
+            # Pass 1: discovers 0001.html (ignores 0001_frame-42.html) and ingests entities
+            first = ingestor.scan()
+            self.assertEqual(first.scanned, 1)
+            self.assertEqual(first.ingested, 1)
+            self.assertEqual(first.skipped, 0)
+            self.assertEqual(first.failed, 0)
+            self.assertEqual(len(db.conversations), 1)
+            self.assertEqual(len(db.messages), 1)
+            saved_msg = next(iter(db.messages.values()))
+            self.assertEqual(saved_msg["relative_timestamp"], "Dec 9 10:15 AM")
+            self.assertEqual(saved_msg["created_at"].isoformat(), "2026-05-21T19:38:50.316000+00:00")
+            self.assertIn("Kevin/RawData/LinkedIn/2026-12-10_1400/0001.html", db.capture_files)
+
+            # Pass 2: identical SHA-256 -> skipped cleanly via capture_files ledger
+            second = ingestor.scan()
+            self.assertEqual(second.scanned, 1)
+            self.assertEqual(second.skipped, 1)
+            self.assertEqual(second.ingested, 0)
+
+            # Pass 3: forced reprocess with unchanged content -> ExternalReference prevents duplicates (0 changes)
+            third = ingestor.scan(reprocess=True)
+            self.assertEqual(third.ingested, 1)
+            self.assertEqual(third.changes_emitted, 0)
+            self.assertEqual(len(db.conversations), 1)
+            self.assertEqual(len(db.messages), 1)
+
+            stats = repo.get_stats()
+            self.assertEqual(stats["counts"]["conversations"], 1)
+            self.assertEqual(stats["captureFilesByStatus"]["ingested"], 1)
+            self.assertEqual(stats["conversationsByProject"], {"Kevin": 1})
+
+            # Pass 4: Add a second project ("ZackKass") with identical LinkedIn external IDs -> strictly segregated!
+            zack_dir = root / "ZackKass" / "RawData" / "LinkedIn" / "2026-12-10_1405"
+            zack_dir.mkdir(parents=True, exist_ok=True)
+            (zack_dir / "0001.html").write_text(SAMPLE_SCOPED_CONVERSATION_HTML, encoding="utf-8")
+            (zack_dir / "0001.capture.json").write_text(
+                json.dumps(
+                    {
+                        "project": "ZackKass",
+                        "source": "LinkedIn",
+                        "captureScope": "linkedin-conversation",
+                        "resourceType": "conversation",
+                        "conversation": {
+                            "externalId": "urn:li:msg_conversation:7788",
+                            "namespace": "linkedin:thread",
+                            "subject": "Zack Thread Subject",
+                            "messages": [
+                                {
+                                    "externalId": "urn:li:msg_event:1001",
+                                    "namespace": "linkedin:urn",
+                                    "type": "direct_message",
+                                    "content": "Hi from Zack account!",
+                                    "authorExternalId": "janedoe",
+                                    "authorNamespace": "linkedin:vanity",
+                                    "authorDisplayName": "Jane Doe",
+                                }
+                            ],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fourth = ingestor.scan()
+            self.assertEqual(fourth.ingested, 1)
+            self.assertEqual(fourth.skipped, 1)  # Kevin's 0001.html skipped
+            self.assertEqual(len(db.conversations), 2)
+            self.assertEqual(len(db.messages), 2)
+            self.assertEqual(len(db.identities), 2)
+            self.assertEqual(
+                {c["project_id"]: c["subject"] for c in db.conversations.values()},
+                {"Kevin": "Jane Doe", "ZackKass": "Zack Thread Subject"},
+            )
+            self.assertEqual(
+                {m["project_id"]: m["content"] for m in db.messages.values()},
+                {"Kevin": "Hi Zack!", "ZackKass": "Hi from Zack account!"},
+            )
+            self.assertEqual(repo.get_stats()["conversationsByProject"], {"Kevin": 1, "ZackKass": 1})
 
 
 if __name__ == "__main__":

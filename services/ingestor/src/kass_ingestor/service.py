@@ -1,10 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from kass_contracts import CanonicalChange, RawCapture
 from kass_ingestor.normalizers import LinkedInNormalizer, PlatformNormalizer
-from kass_ingestor.repository import InMemoryCanonicalRepository
+from kass_ingestor.repository import CanonicalRepository
+
+
+def _parse_optional_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -20,7 +31,7 @@ class IngestorService:
 
     def __init__(
         self,
-        repository: InMemoryCanonicalRepository,
+        repository: CanonicalRepository,
         normalizers: dict[str, PlatformNormalizer] | None = None,
     ) -> None:
         self.repository = repository
@@ -29,10 +40,13 @@ class IngestorService:
         }
 
     def ingest(self, capture: RawCapture) -> IngestionResult:
+        project_id = capture.project_id or "Default"
         normalizer = self.normalizers.get(capture.platform_id)
         if normalizer is None:
             reason = f"No normalizer registered for platform '{capture.platform_id}'"
-            self.repository.quarantine(capture.capture_id, reason)
+            self.repository.quarantine(
+                capture.capture_id, reason, platform_id=capture.platform_id, project_id=project_id
+            )
             return IngestionResult(
                 capture_id=capture.capture_id,
                 changes=(),
@@ -44,7 +58,9 @@ class IngestorService:
             bundle = normalizer.normalize(capture)
         except ValueError as exc:
             reason = str(exc)
-            self.repository.quarantine(capture.capture_id, reason)
+            self.repository.quarantine(
+                capture.capture_id, reason, platform_id=capture.platform_id, project_id=project_id
+            )
             return IngestionResult(
                 capture_id=capture.capture_id,
                 changes=(),
@@ -66,6 +82,7 @@ class IngestorService:
                 vanity_name=norm_id.vanity_name,
                 profile_url=norm_id.profile_url,
                 username=norm_id.native_profile_id,
+                project_id=project_id,
             )
             identity_map[(norm_id.external_namespace, norm_id.external_id)] = persisted_id.id
             identity_by_ext_id[norm_id.external_id] = persisted_id.id
@@ -79,6 +96,7 @@ class IngestorService:
                     external_namespace="linkedin:id",
                     external_id=acct_id,
                     display_name=None,
+                    project_id=project_id,
                 ).id
                 identity_by_ext_id[acct_id] = acct_internal_id
             self.repository.upsert_connection(
@@ -86,6 +104,7 @@ class IngestorService:
                 external_namespace=norm_conn.external_namespace,
                 external_id=norm_conn.external_id,
                 account_identity_id=acct_internal_id,
+                project_id=project_id,
             )
 
         for norm_conv in bundle.conversations:
@@ -95,6 +114,7 @@ class IngestorService:
                 external_id=norm_conv.external_id,
                 subject=norm_conv.subject,
                 capture_id=capture.capture_id,
+                project_id=project_id,
             )
             if conv_change is not None:
                 changes.append(conv_change)
@@ -116,8 +136,12 @@ class IngestorService:
                             external_namespace=norm_msg.author_namespace,
                             external_id=norm_msg.author_external_id,
                             display_name=norm_msg.author_display_name,
+                            project_id=project_id,
                         ).id
                         identity_by_ext_id[norm_msg.author_external_id] = author_id
+
+                if author_id is not None:
+                    self.repository.upsert_participant(conv.id, author_id)
 
                 msg, msg_change = self.repository.upsert_message(
                     platform_id=capture.platform_id,
@@ -128,6 +152,9 @@ class IngestorService:
                     message_type=norm_msg.message_type,
                     content=norm_msg.content,
                     capture_id=capture.capture_id,
+                    created_at=_parse_optional_dt(norm_msg.created_at),
+                    relative_timestamp=norm_msg.relative_timestamp,
+                    project_id=project_id,
                 )
                 if msg_change is not None:
                     changes.append(msg_change)
@@ -148,6 +175,7 @@ class IngestorService:
                         mention_text=norm_mention.mention_text,
                         is_explicit_link=norm_mention.is_explicit_link,
                         capture_id=capture.capture_id,
+                        project_id=project_id,
                     )
                     if mention_change is not None:
                         changes.append(mention_change)
@@ -162,6 +190,7 @@ class IngestorService:
                     external_namespace=norm_notif.recipient_namespace,
                     external_id=norm_notif.recipient_external_id,
                     display_name=None,
+                    project_id=project_id,
                 ).id
             _, notif_change = self.repository.upsert_notification(
                 platform_id=capture.platform_id,
@@ -172,8 +201,13 @@ class IngestorService:
                 related_object_type=norm_notif.related_object_type,
                 related_object_id=norm_notif.related_object_external_id,
                 capture_id=capture.capture_id,
+                project_id=project_id,
             )
             if notif_change is not None:
                 changes.append(notif_change)
+
+        record_changes = getattr(self.repository, "record_changes", None)
+        if callable(record_changes) and changes:
+            record_changes(changes)
 
         return IngestionResult(capture_id=capture.capture_id, changes=tuple(changes))

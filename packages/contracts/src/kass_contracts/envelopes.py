@@ -63,12 +63,14 @@ class RawCapture:
     payload_format: str
     payload_version: str
     payload: dict[str, Any]
+    project_id: str = "Default"
     capture_id: str = field(default_factory=_new_id)
     captured_at: datetime = field(default_factory=_utc_now)
 
     def __post_init__(self) -> None:
         for field_name in (
             "capture_id",
+            "project_id",
             "platform_id",
             "platform_connection_id",
             "resource_type",
@@ -92,6 +94,12 @@ class RawCapture:
     def from_dict(cls, data: dict[str, Any]) -> RawCapture:
         return cls(
             capture_id=data.get("capture_id") or data.get("captureId") or _new_id(),
+            project_id=(
+                data.get("project_id")
+                or data.get("projectId")
+                or data.get("project")
+                or "Default"
+            ),
             platform_id=data.get("platform_id") or data["platformId"],
             platform_connection_id=(
                 data.get("platform_connection_id") or data["platformConnectionId"]
@@ -113,6 +121,7 @@ class CanonicalChange:
     operation: ChangeOperation
     revision: int
     capture_id: str
+    project_id: str = "Default"
     change_id: str = field(default_factory=_new_id)
     occurred_at: datetime = field(default_factory=_utc_now)
 

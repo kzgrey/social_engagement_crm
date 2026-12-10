@@ -1,0 +1,1338 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
+import uuid
+
+from kass_canonical import (
+    Conversation,
+    Mention,
+    Message,
+    Notification,
+    PlatformConnection,
+    PlatformIdentity,
+)
+from kass_contracts import CanonicalChange, ChangeOperation
+
+
+_FALLBACK_SCHEMA_SQL = """
+CREATE SCHEMA IF NOT EXISTS collector;
+CREATE SCHEMA IF NOT EXISTS ingestor;
+CREATE SCHEMA IF NOT EXISTS canonical;
+CREATE SCHEMA IF NOT EXISTS enrichment;
+CREATE SCHEMA IF NOT EXISTS publishing;
+
+CREATE TABLE IF NOT EXISTS canonical.projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS canonical.platforms (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS canonical.people (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
+    name TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS canonical.platform_identities (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
+    platform_id TEXT NOT NULL REFERENCES canonical.platforms(id),
+    person_id TEXT REFERENCES canonical.people(id),
+    identity_type TEXT NOT NULL DEFAULT 'person',
+    username TEXT,
+    vanity_name TEXT,
+    display_name TEXT,
+    profile_url TEXT
+);
+
+CREATE TABLE IF NOT EXISTS canonical.platform_connections (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
+    platform_id TEXT NOT NULL REFERENCES canonical.platforms(id),
+    account_identity_id TEXT NOT NULL REFERENCES canonical.platform_identities(id),
+    credential_ref TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS canonical.conversations (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
+    platform_id TEXT NOT NULL REFERENCES canonical.platforms(id),
+    subject TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS canonical.conversation_participants (
+    conversation_id TEXT NOT NULL REFERENCES canonical.conversations(id),
+    platform_identity_id TEXT NOT NULL REFERENCES canonical.platform_identities(id),
+    PRIMARY KEY (conversation_id, platform_identity_id)
+);
+
+CREATE TABLE IF NOT EXISTS canonical.messages (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
+    conversation_id TEXT REFERENCES canonical.conversations(id),
+    author_identity_id TEXT REFERENCES canonical.platform_identities(id),
+    type TEXT NOT NULL,
+    content TEXT NOT NULL,
+    parent_message_id TEXT REFERENCES canonical.messages(id),
+    relative_timestamp TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS canonical.mentions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
+    message_id TEXT NOT NULL REFERENCES canonical.messages(id),
+    mentioned_identity_id TEXT REFERENCES canonical.platform_identities(id),
+    mention_text TEXT,
+    is_explicit_link BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS canonical.notifications (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
+    recipient_identity_id TEXT NOT NULL REFERENCES canonical.platform_identities(id),
+    type TEXT NOT NULL,
+    related_object_type TEXT,
+    related_object_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    read_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS canonical.external_references (
+    project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    platform_id TEXT NOT NULL,
+    external_type TEXT NOT NULL,
+    external_namespace TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    last_synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_at TIMESTAMPTZ,
+    PRIMARY KEY (project_id, platform_id, external_type, external_namespace, external_id)
+);
+
+CREATE TABLE IF NOT EXISTS canonical.canonical_changes (
+    change_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default',
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    capture_id TEXT NOT NULL,
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ingestor.capture_files (
+    id TEXT PRIMARY KEY,
+    relative_path TEXT NOT NULL UNIQUE,
+    project_name TEXT,
+    source_name TEXT,
+    content_sha256 TEXT NOT NULL,
+    capture_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    entity_counts JSONB NOT NULL DEFAULT '{}'::jsonb,
+    warnings JSONB NOT NULL DEFAULT '[]'::jsonb,
+    error_message TEXT,
+    normalizer_version TEXT NOT NULL DEFAULT '1.0',
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ingestor.quarantined_captures (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL DEFAULT 'Default',
+    capture_id TEXT NOT NULL,
+    platform_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    source_path TEXT,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO canonical.projects (id, name)
+VALUES ('Default', 'Default')
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO canonical.platforms (id, name, type)
+VALUES ('linkedin', 'LinkedIn', 'social_network')
+ON CONFLICT (id) DO NOTHING;
+"""
+
+
+def _find_schema_sql_files() -> list[Path]:
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[4] / "infra" / "db",
+        here.parents[3] / "infra" / "db",
+        Path("/app/infra/db"),
+        Path.cwd() / "infra" / "db",
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            files = sorted(candidate.glob("*.sql"))
+            if files:
+                return files
+    return []
+
+
+class PostgresCanonicalRepository:
+    """PostgreSQL-backed CanonicalRepository with project-isolated ExternalReference upserts."""
+
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        connect_fn: Callable[[str], Any] | None = None,
+    ) -> None:
+        self.database_url = database_url
+        self._connect_fn = connect_fn
+        self._active_conn: Any = None
+        self._tx_depth = 0
+        self._known_platforms: set[str] = set()
+        self._known_projects: set[str] = set()
+        self._json_wrapper: Any = None
+        if connect_fn is None:
+            try:
+                import psycopg  # type: ignore[import-not-found]
+                from psycopg.rows import dict_row  # type: ignore[import-not-found]
+                from psycopg.types.json import Jsonb  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "psycopg is required for PostgresCanonicalRepository. "
+                    "Install with: pip install 'psycopg[binary]>=3.2'"
+                ) from exc
+            self._psycopg = psycopg
+            self._dict_row = dict_row
+            self._json_wrapper = Jsonb
+        else:
+            self._psycopg = None
+            self._dict_row = None
+
+    def _open_connection(self) -> Any:
+        if self._connect_fn is not None:
+            return self._connect_fn(self.database_url)
+        return self._psycopg.connect(self.database_url, row_factory=self._dict_row)
+
+    def _wrap_json(self, value: Any) -> Any:
+        if self._json_wrapper is not None:
+            return self._json_wrapper(value)
+        return json.dumps(value)
+
+    @contextmanager
+    def transaction(self) -> Iterator[Any]:
+        if self._active_conn is not None:
+            self._tx_depth += 1
+            try:
+                yield self._active_conn
+            finally:
+                self._tx_depth -= 1
+            return
+
+        conn = self._open_connection()
+        self._active_conn = conn
+        self._tx_depth = 1
+        try:
+            if hasattr(conn, "transaction"):
+                with conn.transaction():
+                    yield conn
+            else:
+                try:
+                    yield conn
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+        finally:
+            self._active_conn = None
+            self._tx_depth = 0
+            conn.close()
+
+    @contextmanager
+    def _cursor(self) -> Iterator[Any]:
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            try:
+                yield cur
+            finally:
+                close_fn = getattr(cur, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+    def ensure_schema(self) -> None:
+        sql_files = _find_schema_sql_files()
+        scripts = (
+            [p.read_text(encoding="utf-8") for p in sql_files]
+            if sql_files
+            else [_FALLBACK_SCHEMA_SQL]
+        )
+        with self.transaction() as conn:
+            for script in scripts:
+                conn.execute(script)
+
+    def ping(self) -> bool:
+        with self._cursor() as cur:
+            cur.execute("SELECT 1 AS ok")
+            row = cur.fetchone()
+            return bool(row)
+
+    def _ensure_platform(self, cur: Any, platform_id: str) -> None:
+        if platform_id in self._known_platforms:
+            return
+        cur.execute(
+            """
+            INSERT INTO canonical.platforms (id, name, type)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (id) DO NOTHING
+            """,
+            (platform_id, platform_id.capitalize(), "social_network"),
+        )
+        self._known_platforms.add(platform_id)
+
+    def _ensure_project(self, cur: Any, project_id: str) -> None:
+        clean = (project_id or "Default").strip() or "Default"
+        if clean in self._known_projects:
+            return
+        cur.execute(
+            """
+            INSERT INTO canonical.projects (id, name)
+            VALUES (%s, %s)
+            ON CONFLICT (id) DO NOTHING
+            """,
+            (clean, clean),
+        )
+        self._known_projects.add(clean)
+
+    def _get_external_ref(
+        self,
+        cur: Any,
+        *,
+        project_id: str,
+        platform_id: str,
+        external_type: str,
+        external_namespace: str,
+        external_id: str,
+    ) -> dict[str, Any] | None:
+        cur.execute(
+            """
+            SELECT project_id, entity_type, entity_id, platform_id, external_type, external_namespace, external_id, last_synced_at
+            FROM canonical.external_references
+            WHERE project_id = %s
+              AND platform_id = %s
+              AND external_type = %s
+              AND external_namespace = %s
+              AND external_id = %s
+            FOR UPDATE
+            """,
+            (project_id, platform_id, external_type, external_namespace, external_id),
+        )
+        return cur.fetchone()
+
+    def _insert_external_ref(
+        self,
+        cur: Any,
+        *,
+        project_id: str,
+        entity_type: str,
+        entity_id: str,
+        platform_id: str,
+        external_type: str,
+        external_namespace: str,
+        external_id: str,
+        synced_at: datetime,
+    ) -> None:
+        cur.execute(
+            """
+            INSERT INTO canonical.external_references (
+                project_id, entity_type, entity_id, platform_id, external_type, external_namespace, external_id, last_synced_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                project_id,
+                entity_type,
+                entity_id,
+                platform_id,
+                external_type,
+                external_namespace,
+                external_id,
+                synced_at,
+            ),
+        )
+
+    def _touch_external_ref(
+        self,
+        cur: Any,
+        *,
+        project_id: str,
+        platform_id: str,
+        external_type: str,
+        external_namespace: str,
+        external_id: str,
+        synced_at: datetime,
+    ) -> None:
+        cur.execute(
+            """
+            UPDATE canonical.external_references
+            SET last_synced_at = %s
+            WHERE project_id = %s
+              AND platform_id = %s
+              AND external_type = %s
+              AND external_namespace = %s
+              AND external_id = %s
+            """,
+            (synced_at, project_id, platform_id, external_type, external_namespace, external_id),
+        )
+
+    def quarantine(
+        self,
+        capture_id: str,
+        reason: str,
+        *,
+        platform_id: str = "unknown",
+        source_path: Optional[str] = None,
+        payload: dict[str, Any] | None = None,
+        project_id: str = "Default",
+    ) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO ingestor.quarantined_captures (
+                    id, project_id, capture_id, platform_id, reason, source_path, payload
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    project_id,
+                    capture_id,
+                    platform_id,
+                    reason,
+                    source_path,
+                    self._wrap_json(payload or {}),
+                ),
+            )
+
+    def upsert_identity(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        display_name: Optional[str],
+        identity_type: str = "person",
+        vanity_name: Optional[str] = None,
+        profile_url: Optional[str] = None,
+        username: Optional[str] = None,
+        project_id: str = "Default",
+    ) -> PlatformIdentity:
+        now = datetime.now(timezone.utc)
+        with self._cursor() as cur:
+            self._ensure_project(cur, project_id)
+            self._ensure_platform(cur, platform_id)
+            ref = self._get_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="identity",
+                external_namespace=external_namespace,
+                external_id=external_id,
+            )
+            if ref is None:
+                identity = PlatformIdentity(
+                    platform_id=platform_id,
+                    person_id=None,
+                    username=username,
+                    vanity_name=vanity_name,
+                    display_name=display_name,
+                    profile_url=profile_url,
+                    identity_type=identity_type,
+                    project_id=project_id,
+                )
+                cur.execute(
+                    """
+                    INSERT INTO canonical.platform_identities (
+                        id, project_id, platform_id, person_id, identity_type, username, vanity_name, display_name, profile_url
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        identity.id,
+                        project_id,
+                        identity.platform_id,
+                        identity.person_id,
+                        identity.identity_type,
+                        identity.username,
+                        identity.vanity_name,
+                        identity.display_name,
+                        identity.profile_url,
+                    ),
+                )
+                self._insert_external_ref(
+                    cur,
+                    project_id=project_id,
+                    entity_type="PlatformIdentity",
+                    entity_id=identity.id,
+                    platform_id=platform_id,
+                    external_type="identity",
+                    external_namespace=external_namespace,
+                    external_id=external_id,
+                    synced_at=now,
+                )
+                return identity
+
+            self._touch_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="identity",
+                external_namespace=external_namespace,
+                external_id=external_id,
+                synced_at=now,
+            )
+            cur.execute(
+                """
+                SELECT id, project_id, platform_id, person_id, identity_type, username, vanity_name, display_name, profile_url
+                FROM canonical.platform_identities
+                WHERE id = %s
+                """,
+                (ref["entity_id"],),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            next_display = display_name if display_name is not None else row["display_name"]
+            next_vanity = vanity_name if vanity_name is not None else row["vanity_name"]
+            next_profile = profile_url if profile_url is not None else row["profile_url"]
+            next_username = username if username is not None else row["username"]
+            next_type = (
+                identity_type
+                if (row["identity_type"] == "unknown" and identity_type != "unknown")
+                else row["identity_type"]
+            )
+            if (
+                next_display != row["display_name"]
+                or next_vanity != row["vanity_name"]
+                or next_profile != row["profile_url"]
+                or next_username != row["username"]
+                or next_type != row["identity_type"]
+            ):
+                cur.execute(
+                    """
+                    UPDATE canonical.platform_identities
+                    SET display_name = %s,
+                        vanity_name = %s,
+                        profile_url = %s,
+                        username = %s,
+                        identity_type = %s
+                    WHERE id = %s
+                    """,
+                    (
+                        next_display,
+                        next_vanity,
+                        next_profile,
+                        next_username,
+                        next_type,
+                        row["id"],
+                    ),
+                )
+            return PlatformIdentity(
+                id=row["id"],
+                project_id=row["project_id"],
+                platform_id=row["platform_id"],
+                person_id=row["person_id"],
+                identity_type=next_type,
+                username=next_username,
+                vanity_name=next_vanity,
+                display_name=next_display,
+                profile_url=next_profile,
+            )
+
+    def upsert_connection(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        account_identity_id: str,
+        project_id: str = "Default",
+    ) -> PlatformConnection:
+        now = datetime.now(timezone.utc)
+        with self._cursor() as cur:
+            self._ensure_project(cur, project_id)
+            self._ensure_platform(cur, platform_id)
+            ref = self._get_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="connection",
+                external_namespace=external_namespace,
+                external_id=external_id,
+            )
+            if ref is None:
+                conn_obj = PlatformConnection(
+                    platform_id=platform_id,
+                    account_identity_id=account_identity_id,
+                    credential_ref="",
+                    project_id=project_id,
+                )
+                cur.execute(
+                    """
+                    INSERT INTO canonical.platform_connections (
+                        id, project_id, platform_id, account_identity_id, credential_ref
+                    )
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (
+                        conn_obj.id,
+                        project_id,
+                        conn_obj.platform_id,
+                        conn_obj.account_identity_id,
+                        conn_obj.credential_ref,
+                    ),
+                )
+                self._insert_external_ref(
+                    cur,
+                    project_id=project_id,
+                    entity_type="PlatformConnection",
+                    entity_id=conn_obj.id,
+                    platform_id=platform_id,
+                    external_type="connection",
+                    external_namespace=external_namespace,
+                    external_id=external_id,
+                    synced_at=now,
+                )
+                return conn_obj
+
+            self._touch_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="connection",
+                external_namespace=external_namespace,
+                external_id=external_id,
+                synced_at=now,
+            )
+            cur.execute(
+                """
+                SELECT id, project_id, platform_id, account_identity_id, credential_ref
+                FROM canonical.platform_connections
+                WHERE id = %s
+                """,
+                (ref["entity_id"],),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            return PlatformConnection(
+                id=row["id"],
+                project_id=row["project_id"],
+                platform_id=row["platform_id"],
+                account_identity_id=row["account_identity_id"],
+                credential_ref=row["credential_ref"],
+            )
+
+    def upsert_conversation(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        subject: Optional[str],
+        capture_id: str,
+        project_id: str = "Default",
+    ) -> tuple[Conversation, Optional[CanonicalChange]]:
+        now = datetime.now(timezone.utc)
+        with self._cursor() as cur:
+            self._ensure_project(cur, project_id)
+            self._ensure_platform(cur, platform_id)
+            ref = self._get_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="conversation",
+                external_namespace=external_namespace,
+                external_id=external_id,
+            )
+            if ref is None:
+                conv = Conversation(
+                    platform_id=platform_id,
+                    subject=subject,
+                    created_at=now,
+                    updated_at=now,
+                    project_id=project_id,
+                )
+                cur.execute(
+                    """
+                    INSERT INTO canonical.conversations (
+                        id, project_id, platform_id, subject, revision, created_at, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (conv.id, project_id, conv.platform_id, conv.subject, conv.revision, now, now),
+                )
+                self._insert_external_ref(
+                    cur,
+                    project_id=project_id,
+                    entity_type="Conversation",
+                    entity_id=conv.id,
+                    platform_id=platform_id,
+                    external_type="conversation",
+                    external_namespace=external_namespace,
+                    external_id=external_id,
+                    synced_at=now,
+                )
+                return conv, CanonicalChange(
+                    entity_type="Conversation",
+                    entity_id=conv.id,
+                    operation=ChangeOperation.CREATE,
+                    revision=conv.revision,
+                    capture_id=capture_id,
+                    project_id=project_id,
+                )
+
+            self._touch_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="conversation",
+                external_namespace=external_namespace,
+                external_id=external_id,
+                synced_at=now,
+            )
+            cur.execute(
+                """
+                SELECT id, project_id, platform_id, subject, revision, created_at, updated_at
+                FROM canonical.conversations
+                WHERE id = %s
+                """,
+                (ref["entity_id"],),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            conv = Conversation(
+                id=row["id"],
+                project_id=row["project_id"],
+                platform_id=row["platform_id"],
+                subject=row["subject"],
+                revision=row["revision"],
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+            if conv.subject == subject or (subject is None and conv.subject is not None):
+                return conv, None
+
+            conv.subject = subject
+            conv.updated_at = now
+            conv.revision += 1
+            cur.execute(
+                """
+                UPDATE canonical.conversations
+                SET subject = %s, revision = %s, updated_at = %s
+                WHERE id = %s
+                """,
+                (conv.subject, conv.revision, now, conv.id),
+            )
+            return conv, CanonicalChange(
+                entity_type="Conversation",
+                entity_id=conv.id,
+                operation=ChangeOperation.UPDATE,
+                revision=conv.revision,
+                capture_id=capture_id,
+                project_id=project_id,
+            )
+
+    def upsert_participant(self, conversation_id: str, platform_identity_id: str) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO canonical.conversation_participants (conversation_id, platform_identity_id)
+                VALUES (%s, %s)
+                ON CONFLICT (conversation_id, platform_identity_id) DO NOTHING
+                """,
+                (conversation_id, platform_identity_id),
+            )
+
+    def upsert_message(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        conversation_id: str,
+        author_identity_id: Optional[str],
+        message_type: str,
+        content: str,
+        capture_id: str,
+        created_at: Optional[datetime] = None,
+        relative_timestamp: Optional[str] = None,
+        project_id: str = "Default",
+    ) -> tuple[Message, Optional[CanonicalChange]]:
+        now = datetime.now(timezone.utc)
+        effective_created_at = created_at or now
+        with self._cursor() as cur:
+            self._ensure_project(cur, project_id)
+            ref = self._get_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="message",
+                external_namespace=external_namespace,
+                external_id=external_id,
+            )
+            if ref is None:
+                msg = Message(
+                    type=message_type,
+                    content=content,
+                    conversation_id=conversation_id,
+                    author_identity_id=author_identity_id,
+                    created_at=effective_created_at,
+                    updated_at=now,
+                    project_id=project_id,
+                )
+                cur.execute(
+                    """
+                    INSERT INTO canonical.messages (
+                        id, project_id, conversation_id, author_identity_id, type, content,
+                        parent_message_id, relative_timestamp, revision, created_at, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        msg.id,
+                        project_id,
+                        msg.conversation_id,
+                        msg.author_identity_id,
+                        msg.type,
+                        msg.content,
+                        msg.parent_message_id,
+                        relative_timestamp,
+                        msg.revision,
+                        effective_created_at,
+                        now,
+                    ),
+                )
+                self._insert_external_ref(
+                    cur,
+                    project_id=project_id,
+                    entity_type="Message",
+                    entity_id=msg.id,
+                    platform_id=platform_id,
+                    external_type="message",
+                    external_namespace=external_namespace,
+                    external_id=external_id,
+                    synced_at=now,
+                )
+                return msg, CanonicalChange(
+                    entity_type="Message",
+                    entity_id=msg.id,
+                    operation=ChangeOperation.CREATE,
+                    revision=msg.revision,
+                    capture_id=capture_id,
+                    project_id=project_id,
+                )
+
+            self._touch_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="message",
+                external_namespace=external_namespace,
+                external_id=external_id,
+                synced_at=now,
+            )
+            cur.execute(
+                """
+                SELECT id, project_id, conversation_id, author_identity_id, type, content,
+                       parent_message_id, relative_timestamp, revision, created_at, updated_at
+                FROM canonical.messages
+                WHERE id = %s
+                """,
+                (ref["entity_id"],),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            msg = Message(
+                id=row["id"],
+                project_id=row["project_id"],
+                conversation_id=row["conversation_id"],
+                author_identity_id=row["author_identity_id"],
+                type=row["type"],
+                content=row["content"],
+                parent_message_id=row["parent_message_id"],
+                revision=row["revision"],
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+            next_author = author_identity_id if author_identity_id is not None else msg.author_identity_id
+            next_rel_ts = (
+                relative_timestamp
+                if relative_timestamp is not None
+                else row.get("relative_timestamp")
+            )
+            if (
+                msg.content == content
+                and msg.type == message_type
+                and msg.author_identity_id == next_author
+                and next_rel_ts == row.get("relative_timestamp")
+            ):
+                return msg, None
+
+            msg.content = content
+            msg.type = message_type
+            msg.author_identity_id = next_author
+            msg.updated_at = now
+            msg.revision += 1
+            cur.execute(
+                """
+                UPDATE canonical.messages
+                SET content = %s,
+                    type = %s,
+                    author_identity_id = %s,
+                    relative_timestamp = %s,
+                    revision = %s,
+                    updated_at = %s
+                WHERE id = %s
+                """,
+                (msg.content, msg.type, msg.author_identity_id, next_rel_ts, msg.revision, now, msg.id),
+            )
+            return msg, CanonicalChange(
+                entity_type="Message",
+                entity_id=msg.id,
+                operation=ChangeOperation.UPDATE,
+                revision=msg.revision,
+                capture_id=capture_id,
+                project_id=project_id,
+            )
+
+    def upsert_mention(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        message_id: str,
+        mentioned_identity_id: Optional[str],
+        mention_text: str,
+        is_explicit_link: bool,
+        capture_id: str,
+        created_at: Optional[datetime] = None,
+        project_id: str = "Default",
+    ) -> tuple[Mention, Optional[CanonicalChange]]:
+        now = datetime.now(timezone.utc)
+        effective_created_at = created_at or now
+        with self._cursor() as cur:
+            self._ensure_project(cur, project_id)
+            ref = self._get_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="mention",
+                external_namespace=external_namespace,
+                external_id=external_id,
+            )
+            if ref is None:
+                mention = Mention(
+                    message_id=message_id,
+                    mentioned_identity_id=mentioned_identity_id,
+                    mention_text=mention_text,
+                    is_explicit_link=is_explicit_link,
+                    created_at=effective_created_at,
+                    project_id=project_id,
+                )
+                cur.execute(
+                    """
+                    INSERT INTO canonical.mentions (
+                        id, project_id, message_id, mentioned_identity_id, mention_text, is_explicit_link, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        mention.id,
+                        project_id,
+                        mention.message_id,
+                        mention.mentioned_identity_id,
+                        mention.mention_text,
+                        mention.is_explicit_link,
+                        effective_created_at,
+                    ),
+                )
+                self._insert_external_ref(
+                    cur,
+                    project_id=project_id,
+                    entity_type="Mention",
+                    entity_id=mention.id,
+                    platform_id=platform_id,
+                    external_type="mention",
+                    external_namespace=external_namespace,
+                    external_id=external_id,
+                    synced_at=now,
+                )
+                return mention, CanonicalChange(
+                    entity_type="Mention",
+                    entity_id=mention.id,
+                    operation=ChangeOperation.CREATE,
+                    revision=1,
+                    capture_id=capture_id,
+                    project_id=project_id,
+                )
+
+            self._touch_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="mention",
+                external_namespace=external_namespace,
+                external_id=external_id,
+                synced_at=now,
+            )
+            cur.execute(
+                """
+                SELECT id, project_id, message_id, mentioned_identity_id, mention_text, is_explicit_link, created_at
+                FROM canonical.mentions
+                WHERE id = %s
+                """,
+                (ref["entity_id"],),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            mention = Mention(
+                id=row["id"],
+                project_id=row["project_id"],
+                message_id=row["message_id"],
+                mentioned_identity_id=row["mentioned_identity_id"],
+                mention_text=row["mention_text"],
+                is_explicit_link=row["is_explicit_link"],
+                created_at=row["created_at"],
+            )
+            next_mentioned_id = (
+                mentioned_identity_id
+                if mentioned_identity_id is not None
+                else mention.mentioned_identity_id
+            )
+            if mention.mentioned_identity_id == next_mentioned_id and mention.mention_text == mention_text:
+                return mention, None
+
+            mention.mentioned_identity_id = next_mentioned_id
+            mention.mention_text = mention_text
+            cur.execute(
+                """
+                UPDATE canonical.mentions
+                SET mentioned_identity_id = %s, mention_text = %s
+                WHERE id = %s
+                """,
+                (mention.mentioned_identity_id, mention.mention_text, mention.id),
+            )
+            return mention, CanonicalChange(
+                entity_type="Mention",
+                entity_id=mention.id,
+                operation=ChangeOperation.UPDATE,
+                revision=2,
+                capture_id=capture_id,
+                project_id=project_id,
+            )
+
+    def upsert_notification(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        recipient_identity_id: str,
+        notification_type: str,
+        related_object_type: Optional[str],
+        related_object_id: Optional[str],
+        capture_id: str,
+        created_at: Optional[datetime] = None,
+        project_id: str = "Default",
+    ) -> tuple[Notification, Optional[CanonicalChange]]:
+        now = datetime.now(timezone.utc)
+        effective_created_at = created_at or now
+        with self._cursor() as cur:
+            self._ensure_project(cur, project_id)
+            ref = self._get_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="notification",
+                external_namespace=external_namespace,
+                external_id=external_id,
+            )
+            if ref is None:
+                notif = Notification(
+                    recipient_identity_id=recipient_identity_id,
+                    type=notification_type,
+                    related_object_type=related_object_type,
+                    related_object_id=related_object_id,
+                    created_at=effective_created_at,
+                    project_id=project_id,
+                )
+                cur.execute(
+                    """
+                    INSERT INTO canonical.notifications (
+                        id, project_id, recipient_identity_id, type, related_object_type, related_object_id, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        notif.id,
+                        project_id,
+                        notif.recipient_identity_id,
+                        notif.type,
+                        notif.related_object_type,
+                        notif.related_object_id,
+                        effective_created_at,
+                    ),
+                )
+                self._insert_external_ref(
+                    cur,
+                    project_id=project_id,
+                    entity_type="Notification",
+                    entity_id=notif.id,
+                    platform_id=platform_id,
+                    external_type="notification",
+                    external_namespace=external_namespace,
+                    external_id=external_id,
+                    synced_at=now,
+                )
+                return notif, CanonicalChange(
+                    entity_type="Notification",
+                    entity_id=notif.id,
+                    operation=ChangeOperation.CREATE,
+                    revision=1,
+                    capture_id=capture_id,
+                    project_id=project_id,
+                )
+
+            self._touch_external_ref(
+                cur,
+                project_id=project_id,
+                platform_id=platform_id,
+                external_type="notification",
+                external_namespace=external_namespace,
+                external_id=external_id,
+                synced_at=now,
+            )
+            cur.execute(
+                """
+                SELECT id, project_id, recipient_identity_id, type, related_object_type, related_object_id, created_at, read_at
+                FROM canonical.notifications
+                WHERE id = %s
+                """,
+                (ref["entity_id"],),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            notif = Notification(
+                id=row["id"],
+                project_id=row["project_id"],
+                recipient_identity_id=row["recipient_identity_id"],
+                type=row["type"],
+                related_object_type=row["related_object_type"],
+                related_object_id=row["related_object_id"],
+                created_at=row["created_at"],
+                read_at=row["read_at"],
+            )
+            if (
+                notif.type == notification_type
+                and notif.related_object_type == related_object_type
+                and notif.related_object_id == related_object_id
+            ):
+                return notif, None
+
+            notif.type = notification_type
+            notif.related_object_type = related_object_type
+            notif.related_object_id = related_object_id
+            cur.execute(
+                """
+                UPDATE canonical.notifications
+                SET type = %s, related_object_type = %s, related_object_id = %s
+                WHERE id = %s
+                """,
+                (notif.type, notif.related_object_type, notif.related_object_id, notif.id),
+            )
+            return notif, CanonicalChange(
+                entity_type="Notification",
+                entity_id=notif.id,
+                operation=ChangeOperation.UPDATE,
+                revision=2,
+                capture_id=capture_id,
+                project_id=project_id,
+            )
+
+    def record_changes(self, changes: list[CanonicalChange]) -> None:
+        if not changes:
+            return
+        with self._cursor() as cur:
+            for ch in changes:
+                cur.execute(
+                    """
+                    INSERT INTO canonical.canonical_changes (
+                        change_id, project_id, entity_type, entity_id, operation, revision, capture_id, occurred_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (change_id) DO NOTHING
+                    """,
+                    (
+                        ch.change_id,
+                        ch.project_id,
+                        ch.entity_type,
+                        ch.entity_id,
+                        ch.operation.value,
+                        ch.revision,
+                        ch.capture_id,
+                        ch.occurred_at,
+                    ),
+                )
+
+    def should_skip_capture(
+        self, relative_path: str, content_sha256: str, *, force: bool = False
+    ) -> bool:
+        if force:
+            return False
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT content_sha256, status
+                FROM ingestor.capture_files
+                WHERE relative_path = %s
+                """,
+                (relative_path,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False
+            return row["status"] == "ingested" and row["content_sha256"] == content_sha256
+
+    def record_capture_file(
+        self,
+        *,
+        relative_path: str,
+        project_name: Optional[str],
+        source_name: Optional[str],
+        content_sha256: str,
+        capture_id: str,
+        status: str,
+        entity_counts: dict[str, int] | None = None,
+        warnings: list[str] | None = None,
+        error_message: Optional[str] = None,
+        normalizer_version: str = "1.0",
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO ingestor.capture_files (
+                    id, relative_path, project_name, source_name, content_sha256,
+                    capture_id, status, entity_counts, warnings, error_message,
+                    normalizer_version, ingested_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (relative_path) DO UPDATE
+                SET project_name = EXCLUDED.project_name,
+                    source_name = EXCLUDED.source_name,
+                    content_sha256 = EXCLUDED.content_sha256,
+                    capture_id = EXCLUDED.capture_id,
+                    status = EXCLUDED.status,
+                    entity_counts = EXCLUDED.entity_counts,
+                    warnings = EXCLUDED.warnings,
+                    error_message = EXCLUDED.error_message,
+                    normalizer_version = EXCLUDED.normalizer_version,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (
+                    str(uuid.uuid4()),
+                    relative_path,
+                    project_name,
+                    source_name,
+                    content_sha256,
+                    capture_id,
+                    status,
+                    self._wrap_json(entity_counts or {}),
+                    self._wrap_json(warnings or []),
+                    error_message,
+                    normalizer_version,
+                    now,
+                    now,
+                ),
+            )
+
+    def get_stats(self) -> dict[str, Any]:
+        with self._cursor() as cur:
+            counts: dict[str, int] = {}
+            table_map = {
+                "projects": "canonical.projects",
+                "conversations": "canonical.conversations",
+                "messages": "canonical.messages",
+                "identities": "canonical.platform_identities",
+                "mentions": "canonical.mentions",
+                "notifications": "canonical.notifications",
+                "externalReferences": "canonical.external_references",
+                "canonicalChanges": "canonical.canonical_changes",
+                "quarantinedCaptures": "ingestor.quarantined_captures",
+            }
+            for key, fq_table in table_map.items():
+                cur.execute(f"SELECT COUNT(*) AS cnt FROM {fq_table}")
+                row = cur.fetchone()
+                counts[key] = int(row["cnt"]) if row else 0
+
+            cur.execute(
+                """
+                SELECT status, COUNT(*) AS cnt
+                FROM ingestor.capture_files
+                GROUP BY status
+                """
+            )
+            by_status = {str(r["status"]): int(r["cnt"]) for r in cur.fetchall()}
+
+            cur.execute(
+                """
+                SELECT project_id, COUNT(*) AS cnt
+                FROM canonical.conversations
+                GROUP BY project_id
+                """
+            )
+            convs_by_project = {str(r["project_id"]): int(r["cnt"]) for r in cur.fetchall()}
+
+            cur.execute(
+                """
+                SELECT relative_path, project_name, status, content_sha256, entity_counts, updated_at
+                FROM ingestor.capture_files
+                ORDER BY updated_at DESC
+                LIMIT 10
+                """
+            )
+            recent = [
+                {
+                    "relativePath": r["relative_path"],
+                    "project": r["project_name"],
+                    "status": r["status"],
+                    "sha256": r["content_sha256"],
+                    "entityCounts": r["entity_counts"],
+                    "updatedAt": (
+                        r["updated_at"].isoformat()
+                        if hasattr(r["updated_at"], "isoformat")
+                        else str(r["updated_at"])
+                    ),
+                }
+                for r in cur.fetchall()
+            ]
+            return {
+                "counts": counts,
+                "captureFilesByStatus": by_status,
+                "conversationsByProject": convs_by_project,
+                "recentCaptureFiles": recent,
+            }

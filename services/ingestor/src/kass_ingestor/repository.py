@@ -17,6 +17,16 @@ from kass_contracts import CanonicalChange, ChangeOperation
 
 
 class CanonicalRepository(Protocol):
+    def upsert_connection(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        account_identity_id: str,
+        project_id: str = "Default",
+    ) -> PlatformConnection: ...
+
     def upsert_conversation(
         self,
         *,
@@ -25,7 +35,10 @@ class CanonicalRepository(Protocol):
         external_id: str,
         subject: Optional[str],
         capture_id: str,
+        project_id: str = "Default",
     ) -> tuple[Conversation, Optional[CanonicalChange]]: ...
+
+    def upsert_participant(self, conversation_id: str, platform_identity_id: str) -> None: ...
 
     def upsert_identity(
         self,
@@ -38,6 +51,7 @@ class CanonicalRepository(Protocol):
         vanity_name: Optional[str] = None,
         profile_url: Optional[str] = None,
         username: Optional[str] = None,
+        project_id: str = "Default",
     ) -> PlatformIdentity: ...
 
     def upsert_message(
@@ -51,6 +65,9 @@ class CanonicalRepository(Protocol):
         message_type: str,
         content: str,
         capture_id: str,
+        created_at: Optional[datetime] = None,
+        relative_timestamp: Optional[str] = None,
+        project_id: str = "Default",
     ) -> tuple[Message, Optional[CanonicalChange]]: ...
 
     def upsert_mention(
@@ -64,6 +81,8 @@ class CanonicalRepository(Protocol):
         mention_text: str,
         is_explicit_link: bool,
         capture_id: str,
+        created_at: Optional[datetime] = None,
+        project_id: str = "Default",
     ) -> tuple[Mention, Optional[CanonicalChange]]: ...
 
     def upsert_notification(
@@ -77,14 +96,26 @@ class CanonicalRepository(Protocol):
         related_object_type: Optional[str],
         related_object_id: Optional[str],
         capture_id: str,
+        created_at: Optional[datetime] = None,
+        project_id: str = "Default",
     ) -> tuple[Notification, Optional[CanonicalChange]]: ...
+
+    def quarantine(
+        self,
+        capture_id: str,
+        reason: str,
+        *,
+        platform_id: str = "unknown",
+        source_path: Optional[str] = None,
+        project_id: str = "Default",
+    ) -> None: ...
 
 
 class InMemoryCanonicalRepository:
-    """In-memory canonical store enforcing ExternalReference uniqueness and idempotency."""
+    """In-memory canonical store enforcing ExternalReference uniqueness per project."""
 
     def __init__(self) -> None:
-        self.external_refs: dict[tuple[str, str, str, str], ExternalReference] = {}
+        self.external_refs: dict[tuple[str, str, str, str, str], ExternalReference] = {}
         self.connections: dict[str, PlatformConnection] = {}
         self.conversations: dict[str, Conversation] = {}
         self.participants: set[tuple[str, str]] = set()
@@ -94,7 +125,15 @@ class InMemoryCanonicalRepository:
         self.notifications: dict[str, Notification] = {}
         self.quarantined_captures: list[tuple[str, str]] = []
 
-    def quarantine(self, capture_id: str, reason: str) -> None:
+    def quarantine(
+        self,
+        capture_id: str,
+        reason: str,
+        *,
+        platform_id: str = "unknown",
+        source_path: Optional[str] = None,
+        project_id: str = "Default",
+    ) -> None:
         self.quarantined_captures.append((capture_id, reason))
 
     def upsert_connection(
@@ -104,8 +143,9 @@ class InMemoryCanonicalRepository:
         external_namespace: str,
         external_id: str,
         account_identity_id: str,
+        project_id: str = "Default",
     ) -> PlatformConnection:
-        key = (platform_id, "connection", external_namespace, external_id)
+        key = (project_id, platform_id, "connection", external_namespace, external_id)
         now = datetime.now(timezone.utc)
         existing_ref = self.external_refs.get(key)
         if existing_ref is None:
@@ -113,6 +153,7 @@ class InMemoryCanonicalRepository:
                 platform_id=platform_id,
                 account_identity_id=account_identity_id,
                 credential_ref="",
+                project_id=project_id,
             )
             self.connections[conn.id] = conn
             self.external_refs[key] = ExternalReference(
@@ -122,6 +163,7 @@ class InMemoryCanonicalRepository:
                 external_type="connection",
                 external_namespace=external_namespace,
                 external_id=external_id,
+                project_id=project_id,
                 last_synced_at=now,
             )
             return conn
@@ -136,8 +178,9 @@ class InMemoryCanonicalRepository:
         external_id: str,
         subject: Optional[str],
         capture_id: str,
+        project_id: str = "Default",
     ) -> tuple[Conversation, Optional[CanonicalChange]]:
-        key = (platform_id, "conversation", external_namespace, external_id)
+        key = (project_id, platform_id, "conversation", external_namespace, external_id)
         now = datetime.now(timezone.utc)
         existing_ref = self.external_refs.get(key)
 
@@ -147,6 +190,7 @@ class InMemoryCanonicalRepository:
                 subject=subject,
                 created_at=now,
                 updated_at=now,
+                project_id=project_id,
             )
             self.conversations[conv.id] = conv
             self.external_refs[key] = ExternalReference(
@@ -156,6 +200,7 @@ class InMemoryCanonicalRepository:
                 external_type="conversation",
                 external_namespace=external_namespace,
                 external_id=external_id,
+                project_id=project_id,
                 last_synced_at=now,
             )
             change = CanonicalChange(
@@ -164,6 +209,7 @@ class InMemoryCanonicalRepository:
                 operation=ChangeOperation.CREATE,
                 revision=conv.revision,
                 capture_id=capture_id,
+                project_id=project_id,
             )
             return conv, change
 
@@ -181,6 +227,7 @@ class InMemoryCanonicalRepository:
             operation=ChangeOperation.UPDATE,
             revision=conv.revision,
             capture_id=capture_id,
+            project_id=project_id,
         )
         return conv, change
 
@@ -198,8 +245,9 @@ class InMemoryCanonicalRepository:
         vanity_name: Optional[str] = None,
         profile_url: Optional[str] = None,
         username: Optional[str] = None,
+        project_id: str = "Default",
     ) -> PlatformIdentity:
-        key = (platform_id, "identity", external_namespace, external_id)
+        key = (project_id, platform_id, "identity", external_namespace, external_id)
         now = datetime.now(timezone.utc)
         existing_ref = self.external_refs.get(key)
 
@@ -212,6 +260,7 @@ class InMemoryCanonicalRepository:
                 display_name=display_name,
                 profile_url=profile_url,
                 identity_type=identity_type,
+                project_id=project_id,
             )
             self.identities[identity.id] = identity
             self.external_refs[key] = ExternalReference(
@@ -221,6 +270,7 @@ class InMemoryCanonicalRepository:
                 external_type="identity",
                 external_namespace=external_namespace,
                 external_id=external_id,
+                project_id=project_id,
                 last_synced_at=now,
             )
             return identity
@@ -248,9 +298,13 @@ class InMemoryCanonicalRepository:
         message_type: str,
         content: str,
         capture_id: str,
+        created_at: Optional[datetime] = None,
+        relative_timestamp: Optional[str] = None,
+        project_id: str = "Default",
     ) -> tuple[Message, Optional[CanonicalChange]]:
-        key = (platform_id, "message", external_namespace, external_id)
+        key = (project_id, platform_id, "message", external_namespace, external_id)
         now = datetime.now(timezone.utc)
+        effective_created_at = created_at or now
         existing_ref = self.external_refs.get(key)
 
         if existing_ref is None:
@@ -259,8 +313,9 @@ class InMemoryCanonicalRepository:
                 content=content,
                 conversation_id=conversation_id,
                 author_identity_id=author_identity_id,
-                created_at=now,
+                created_at=effective_created_at,
                 updated_at=now,
+                project_id=project_id,
             )
             self.messages[msg.id] = msg
             self.external_refs[key] = ExternalReference(
@@ -270,6 +325,7 @@ class InMemoryCanonicalRepository:
                 external_type="message",
                 external_namespace=external_namespace,
                 external_id=external_id,
+                project_id=project_id,
                 last_synced_at=now,
             )
             change = CanonicalChange(
@@ -278,6 +334,7 @@ class InMemoryCanonicalRepository:
                 operation=ChangeOperation.CREATE,
                 revision=msg.revision,
                 capture_id=capture_id,
+                project_id=project_id,
             )
             return msg, change
 
@@ -301,6 +358,7 @@ class InMemoryCanonicalRepository:
             operation=ChangeOperation.UPDATE,
             revision=msg.revision,
             capture_id=capture_id,
+            project_id=project_id,
         )
         return msg, change
 
@@ -315,9 +373,12 @@ class InMemoryCanonicalRepository:
         mention_text: str,
         is_explicit_link: bool,
         capture_id: str,
+        created_at: Optional[datetime] = None,
+        project_id: str = "Default",
     ) -> tuple[Mention, Optional[CanonicalChange]]:
-        key = (platform_id, "mention", external_namespace, external_id)
+        key = (project_id, platform_id, "mention", external_namespace, external_id)
         now = datetime.now(timezone.utc)
+        effective_created_at = created_at or now
         existing_ref = self.external_refs.get(key)
 
         if existing_ref is None:
@@ -326,7 +387,8 @@ class InMemoryCanonicalRepository:
                 mentioned_identity_id=mentioned_identity_id,
                 mention_text=mention_text,
                 is_explicit_link=is_explicit_link,
-                created_at=now,
+                created_at=effective_created_at,
+                project_id=project_id,
             )
             self.mentions[mention.id] = mention
             self.external_refs[key] = ExternalReference(
@@ -336,6 +398,7 @@ class InMemoryCanonicalRepository:
                 external_type="mention",
                 external_namespace=external_namespace,
                 external_id=external_id,
+                project_id=project_id,
                 last_synced_at=now,
             )
             change = CanonicalChange(
@@ -344,6 +407,7 @@ class InMemoryCanonicalRepository:
                 operation=ChangeOperation.CREATE,
                 revision=1,
                 capture_id=capture_id,
+                project_id=project_id,
             )
             return mention, change
 
@@ -363,6 +427,7 @@ class InMemoryCanonicalRepository:
             operation=ChangeOperation.UPDATE,
             revision=2,
             capture_id=capture_id,
+            project_id=project_id,
         )
         return mention, change
 
@@ -377,9 +442,12 @@ class InMemoryCanonicalRepository:
         related_object_type: Optional[str],
         related_object_id: Optional[str],
         capture_id: str,
+        created_at: Optional[datetime] = None,
+        project_id: str = "Default",
     ) -> tuple[Notification, Optional[CanonicalChange]]:
-        key = (platform_id, "notification", external_namespace, external_id)
+        key = (project_id, platform_id, "notification", external_namespace, external_id)
         now = datetime.now(timezone.utc)
+        effective_created_at = created_at or now
         existing_ref = self.external_refs.get(key)
 
         if existing_ref is None:
@@ -388,7 +456,8 @@ class InMemoryCanonicalRepository:
                 type=notification_type,
                 related_object_type=related_object_type,
                 related_object_id=related_object_id,
-                created_at=now,
+                created_at=effective_created_at,
+                project_id=project_id,
             )
             self.notifications[notif.id] = notif
             self.external_refs[key] = ExternalReference(
@@ -398,6 +467,7 @@ class InMemoryCanonicalRepository:
                 external_type="notification",
                 external_namespace=external_namespace,
                 external_id=external_id,
+                project_id=project_id,
                 last_synced_at=now,
             )
             change = CanonicalChange(
@@ -406,6 +476,7 @@ class InMemoryCanonicalRepository:
                 operation=ChangeOperation.CREATE,
                 revision=1,
                 capture_id=capture_id,
+                project_id=project_id,
             )
             return notif, change
 
@@ -427,5 +498,6 @@ class InMemoryCanonicalRepository:
             operation=ChangeOperation.UPDATE,
             revision=2,
             capture_id=capture_id,
+            project_id=project_id,
         )
         return notif, change

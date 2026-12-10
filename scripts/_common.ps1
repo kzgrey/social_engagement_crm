@@ -198,3 +198,46 @@ function Test-DockerImageExists {
     $ErrorActionPreference = $prevPref
   }
 }
+
+$ComposeFile = [System.IO.Path]::Combine($RepoRoot, 'infra', 'docker-compose.yml')
+$ComposeProjectName = 'kass-crm'
+
+function Get-StackConfig {
+  param(
+    [string]$EnvFile = ''
+  )
+
+  $base = Get-ServerDockerConfig -EnvFile $EnvFile
+  $infraEnvFile = [System.IO.Path]::Combine($RepoRoot, 'infra', '.env')
+  $infraVars = Import-EnvFile -Path $infraEnvFile
+  $receiverVars = Import-EnvFile -Path $base.EnvFile
+
+  function Resolve-Val([string]$Key, [string]$DefaultVal) {
+    $envItem = Get-Item -Path "Env:$Key" -ErrorAction SilentlyContinue
+    if ($envItem -and -not [string]::IsNullOrWhiteSpace($envItem.Value)) {
+      return $envItem.Value
+    }
+    if ($infraVars.ContainsKey($Key) -and -not [string]::IsNullOrWhiteSpace($infraVars[$Key])) {
+      return $infraVars[$Key]
+    }
+    if ($receiverVars.ContainsKey($Key) -and -not [string]::IsNullOrWhiteSpace($receiverVars[$Key])) {
+      return $receiverVars[$Key]
+    }
+    return $DefaultVal
+  }
+
+  return [PSCustomObject]@{
+    ServerConfig          = $base
+    BindHost              = $base.BindHost
+    Port                  = $base.Port
+    ProjectRepositoryPath = $base.ProjectRepositoryPath
+    CaptureApiKey         = $base.CaptureApiKey
+    PostgresUser          = Resolve-Val 'POSTGRES_USER' 'kass'
+    PostgresPassword      = Resolve-Val 'POSTGRES_PASSWORD' 'kass'
+    PostgresDb            = Resolve-Val 'POSTGRES_DB' 'kass_crm'
+    PostgresPort          = Resolve-Val 'POSTGRES_PORT' '5432'
+    IngestorPort          = Resolve-Val 'INGESTOR_PORT' '8791'
+    IngestPollInterval    = Resolve-Val 'INGEST_POLL_INTERVAL_SECONDS' '5.0'
+    BackupDir             = Resolve-Val 'DB_BACKUP_DIR' (Join-Path $RepoRoot 'backups')
+  }
+}

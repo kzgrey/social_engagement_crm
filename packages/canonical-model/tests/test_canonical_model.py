@@ -24,7 +24,18 @@ class CanonicalModelTestCase(unittest.TestCase):
             external_namespace="global",
             external_id="12345",
         )
-        self.assertEqual(ref.uniqueness_key(), ("linkedin", "urn:li:msg", "global", "12345"))
+        self.assertEqual(ref.uniqueness_key(), ("Default", "linkedin", "urn:li:msg", "global", "12345"))
+
+        ref_kevin = ExternalReference(
+            entity_type="Message",
+            entity_id="msg-2",
+            platform_id="linkedin",
+            external_type="urn:li:msg",
+            external_namespace="global",
+            external_id="12345",
+            project_id="Kevin",
+        )
+        self.assertNotEqual(ref.uniqueness_key(), ref_kevin.uniqueness_key())
 
     def test_external_reference_requires_non_empty_namespace(self) -> None:
         with self.assertRaises(ValueError):

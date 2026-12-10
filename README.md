@@ -18,18 +18,28 @@ Synchronization Pipeline microservices for collecting social and media interacti
 
 ## Quick Start
 
-### 1. Collector Capture Receiver (Node.js / Docker)
+### 1. Push-Button Full Stack (Postgres + Capture Receiver + Ingestor)
 
-```bash
-cd services/collector/receiver
-npm start
+Deploy PostgreSQL (`infra/db/*.sql`), the Capture Receiver (`:8787`), and the continuous Ingestor worker (`:8791`) in one command (uses `PROJECT_REPOSITORY_PATH` from `services/collector/receiver/.env`):
+
+```powershell
+.\scripts\deploy.ps1
 ```
 
-Or via Docker (`scripts/README.md`):
+Or on Linux/macOS/WSL:
 
 ```bash
-./scripts/start.sh
+./scripts/deploy.sh
 ```
+
+Database operations:
+
+```powershell
+.\scripts\psql.ps1        # Open interactive psql prompt
+.\scripts\db-backup.ps1   # Save timestamped .sql backup to .\backups\
+```
+
+*(For receiver-only standalone mode, run `npm start` in `services/collector/receiver` or `./scripts/start.sh` / `.\scripts\start.ps1`.)*
 
 ### 2. Load the Chrome Extension
 

@@ -6,15 +6,15 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kass}
       POSTGRES_DB: ${POSTGRES_DB:-kass_crm}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kass} -d ${POSTGRES_DB:-kass_crm}"]
-      interval: 10s
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
   collector-receiver:
     build:
@@ -26,9 +26,18 @@ services:
       PROJECT_REPOSITORY_PATH: /data
       CAPTURE_API_KEY: ${CAPTURE_API_KEY:-}
     ports:
-      - "127.0.0.1:${PORT:-8787}:${PORT:-8787}"
+      - "${HOST:-127.0.0.1}:${PORT:-8787}:${PORT:-8787}"
     volumes:
       - ${PROJECT_REPOSITORY_PATH:-/tmp/kass-dom-captures}:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||'8787')+'/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   ingestor:
     build:
@@ -39,15 +48,26 @@ services:
         condition: service_healthy
     environment:
       HOST: 0.0.0.0
-      PORT: 8791
+      PORT: ${INGESTOR_PORT:-8791}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-kass}:${POSTGRES_PASSWORD:-kass}@postgres:5432/${POSTGRES_DB:-kass_crm}
       RAW_CAPTURE_DIR: /data
+      INGEST_POLL_INTERVAL_SECONDS: ${INGEST_POLL_INTERVAL_SECONDS:-5.0}
     ports:
-      - "127.0.0.1:8791:8791"
+      - "127.0.0.1:${INGESTOR_PORT:-8791}:${INGESTOR_PORT:-8791}"
     volumes:
       - ${PROJECT_REPOSITORY_PATH:-/tmp/kass-dom-captures}:/data:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8791') + '/health')\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
 
   enricher:
+    profiles: ["scaffold"]
     build:
       context: ..
       dockerfile: services/enricher/Dockerfile
@@ -62,6 +82,7 @@ services:
       - "127.0.0.1:8792:8792"
 
   publisher:
+    profiles: ["scaffold"]
     build:
       context: ..
       dockerfile: services/publisher/Dockerfile

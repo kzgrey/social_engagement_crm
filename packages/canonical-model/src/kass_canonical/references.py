@@ -11,7 +11,7 @@ def _utc_now() -> datetime:
 
 @dataclass
 class ExternalReference:
-    """Maps a source-native identifier to a canonical internal entity."""
+    """Maps a source-native identifier to a canonical internal entity, isolated per project."""
 
     entity_type: str
     entity_id: str
@@ -19,11 +19,13 @@ class ExternalReference:
     external_type: str
     external_namespace: str
     external_id: str
+    project_id: str = "Default"
     last_synced_at: datetime = field(default_factory=_utc_now)
     deleted_at: Optional[datetime] = None
 
     def __post_init__(self) -> None:
         for attr in (
+            "project_id",
             "entity_type",
             "entity_id",
             "platform_id",
@@ -35,9 +37,10 @@ class ExternalReference:
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"ExternalReference.{attr} must be a non-empty string")
 
-    def uniqueness_key(self) -> tuple[str, str, str, str]:
-        """Enforced uniqueness tuple from ARCHITECTURE.md Section 6.1."""
+    def uniqueness_key(self) -> tuple[str, str, str, str, str]:
+        """Project-segregated uniqueness tuple."""
         return (
+            self.project_id,
             self.platform_id,
             self.external_type,
             self.external_namespace,

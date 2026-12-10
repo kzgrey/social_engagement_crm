@@ -17,5 +17,9 @@ dependencies = [
   "psycopg[binary]>=3.2",
 ]
 
+[project.scripts]
+kass-ingestor = "kass_ingestor.__main__:main"
+kass-ingest-dir = "kass_ingestor.batch_ingestor:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/kass_ingestor"]
