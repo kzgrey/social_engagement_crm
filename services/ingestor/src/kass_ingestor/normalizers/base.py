@@ -83,6 +83,7 @@ class NormalizedMessage:
     activity_id: Optional[str] = None
     update_urn: Optional[str] = None
     thread_urn: Optional[str] = None
+    created_at: Optional[str] = None
     relative_timestamp: Optional[str] = None
     attachments: tuple[NormalizedAttachment, ...] = ()
     mentions: tuple[NormalizedMention, ...] = ()

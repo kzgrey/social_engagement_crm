@@ -311,6 +311,88 @@ class IngestorTestCase(unittest.TestCase):
             self.assertEqual(len(batch_results[0][1].conversations), 1)
             self.assertEqual(len(batch_results[1][1].conversations[0].messages), 2)
 
+    def test_msg_event_urn_decoding_and_native_acoaa_ids(self) -> None:
+        html_with_urn = """<!DOCTYPE html>
+<html data-kass-capture-scope="linkedin-conversation" data-thread-id="active-thread">
+<head><meta charset="utf-8"><title>Justin Mescher</title></head>
+<body>
+  <div class="msg-thread">
+    <a class="msg-entity-lockup__entity-title" href="https://www.linkedin.com/in/ACoAAAB_QRwBRT8IOfW1_jnfee2RX-bjFZoslh0">Justin Mescher</a>
+    <ul class="msg-s-message-list">
+      <li class="msg-s-message-list__event">
+        <time class="msg-s-message-list__time-heading">MAY 21</time>
+        <div class="msg-s-event-listitem" data-event-urn="urn:li:msg_message:(urn:li:fsd_profile:ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY,2-MTc3OTM5MjMzMDMxNmIzMjExNi0xMDAmNGRlNDEyMjQtMDMzZi00N2RiLWI4MWMtNzkyYThkNmMyYTA1XzEwMA==)">
+          <div class="msg-s-message-group__meta">
+            <a class="msg-s-message-group__profile-link" href="https://www.linkedin.com/in/ACoAAAB_QRwBRT8IOfW1_jnfee2RX-bjFZoslh0">
+              <span class="msg-s-message-group__name">Justin Mescher</span>
+            </a>
+            <time class="msg-s-message-group__timestamp">12:38 PM</time>
+          </div>
+          <p class="msg-s-event-listitem__body">Hello!</p>
+        </div>
+      </li>
+    </ul>
+  </div>
+</body>
+</html>
+"""
+        capture = RawCapture(
+            capture_id="cap-urn-1",
+            platform_id="linkedin",
+            platform_connection_id="conn-ext",
+            resource_type="conversation",
+            payload_format="captured-html",
+            payload_version="1.0",
+            payload={
+                "html": html_with_urn,
+                "conversation": {
+                    "externalId": "active-thread",
+                    "namespace": "linkedin:thread",
+                    "subject": "Justin Mescher",
+                    "participants": [
+                        {
+                            "externalId": "ACoAAAB_QRwBRT8IOfW1_jnfee2RX-bjFZoslh0",
+                            "namespace": "linkedin:vanity",
+                            "vanityName": "ACoAAAB_QRwBRT8IOfW1_jnfee2RX-bjFZoslh0",
+                            "displayName": "Justin Mescher",
+                            "identityType": "person",
+                        }
+                    ],
+                    "messages": [
+                        {
+                            "externalId": "urn:li:msg_message:(urn:li:fsd_profile:ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY,2-MTc3OTM5MjMzMDMxNmIzMjExNi0xMDAmNGRlNDEyMjQtMDMzZi00N2RiLWI4MWMtNzkyYThkNmMyYTA1XzEwMA==)",
+                            "namespace": "linkedin:urn",
+                            "type": "direct_message",
+                            "content": "Hello!",
+                            "authorExternalId": "ACoAAAB_QRwBRT8IOfW1_jnfee2RX-bjFZoslh0",
+                            "authorNamespace": "linkedin:vanity",
+                            "authorDisplayName": "Justin Mescher",
+                            "relativeTimestamp": "MAY 21 MAY 21",
+                        }
+                    ],
+                },
+            },
+        )
+        bundle = LinkedInNormalizer().normalize(capture)
+        self.assertEqual(len(bundle.connections), 1)
+        self.assertEqual(
+            bundle.connections[0].viewer_profile_id,
+            "ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY",
+        )
+        self.assertEqual(
+            bundle.conversations[0].external_id,
+            "4de41224-033f-47db-b81c-792a8d6c2a05",
+        )
+        justin = next(
+            i for i in bundle.identities if i.external_id == "ACoAAAB_QRwBRT8IOfW1_jnfee2RX-bjFZoslh0"
+        )
+        self.assertEqual(justin.external_namespace, "linkedin:id")
+        self.assertIsNone(justin.vanity_name)
+        self.assertEqual(bundle.people[0].name, "Justin Mescher")
+        msg = bundle.conversations[0].messages[0]
+        self.assertEqual(msg.relative_timestamp, "MAY 21 12:38 PM")
+        self.assertEqual(msg.created_at, "2026-05-21T19:38:50.316000+00:00")
+
     def test_malformed_or_unsupported_capture_is_quarantined(self) -> None:
         repo = InMemoryCanonicalRepository()
         service = IngestorService(repo)

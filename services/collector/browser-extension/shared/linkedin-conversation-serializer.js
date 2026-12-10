@@ -61,6 +61,41 @@ export function serializeActiveLinkedInConversation() {
     return String(el.innerText ?? el.textContent ?? '').trim();
   }
 
+  function isNativeMemberId(segment) {
+    return /^ACoAA[A-Za-z0-9_-]{10,}$/.test(String(segment || ''));
+  }
+
+  function decodeLinkedInMessageUrn(urn) {
+    if (typeof urn !== 'string' || !urn) return null;
+    const match = /urn:li:msg_message:\(urn:li:fsd_profile:([^,)]+),2-([^)]+)\)/.exec(urn);
+    if (!match) return null;
+    const viewerProfileId = match[1];
+    const token = match[2];
+    let decoded = '';
+    try {
+      const padded = token + '='.repeat((4 - (token.length % 4)) % 4);
+      decoded = typeof atob === 'function' ? atob(padded) : '';
+    } catch {
+      decoded = '';
+    }
+    let createdAt = null;
+    let threadId = '';
+    if (decoded) {
+      const epochMatch = /^(\d{13})/.exec(decoded);
+      if (epochMatch) {
+        const ms = Number(epochMatch[1]);
+        if (Number.isFinite(ms) && ms > 1e12 && ms < 1e13) {
+          createdAt = new Date(ms).toISOString();
+        }
+      }
+      const threadMatch = /&([^_]+)/.exec(decoded);
+      if (threadMatch) {
+        threadId = threadMatch[1];
+      }
+    }
+    return { viewerProfileId, createdAt, threadId };
+  }
+
   function extractLinkedInProfileInfo(anchorEl) {
     if (!anchorEl) return null;
     const href =
@@ -84,15 +119,21 @@ export function serializeActiveLinkedInConversation() {
         ? anchorEl.getAttribute('data-entity-urn') || anchorEl.getAttribute('data-urn') || ''
         : '';
 
+    const rawSlug = companyMatch ? companyMatch[1] : inMatch[1];
+    const isNativeId = !companyMatch && isNativeMemberId(rawSlug);
+
     return {
       identityType: companyMatch ? 'organization' : 'person',
-      vanityName: companyMatch ? companyMatch[1] : inMatch[1],
-      externalId: urnAttr || (companyMatch ? companyMatch[1] : inMatch[1]),
+      nativeProfileId: isNativeId ? rawSlug : null,
+      vanityName: isNativeId ? null : rawSlug,
+      externalId: urnAttr || rawSlug,
       namespace: urnAttr
         ? 'linkedin:urn'
         : companyMatch
           ? 'linkedin:company'
-          : 'linkedin:vanity',
+          : isNativeId
+            ? 'linkedin:id'
+            : 'linkedin:vanity',
       entityUrn: urnAttr || null,
       displayName: getText(anchorEl) || null,
       profileUrl,
@@ -149,8 +190,9 @@ export function serializeActiveLinkedInConversation() {
         activeThread.getAttribute('data-entity-urn') ||
         ''
       : '';
-  const threadId = containerUrn || urlThreadId || 'active-thread';
-  const threadNamespace = containerUrn ? 'linkedin:urn' : 'linkedin:thread';
+  let threadId = containerUrn || urlThreadId || 'active-thread';
+  let threadNamespace = containerUrn ? 'linkedin:urn' : 'linkedin:thread';
+  let viewerProfileId = null;
 
   const headerTitleEl =
     typeof activeThread.querySelector === 'function'
@@ -266,17 +308,32 @@ export function serializeActiveLinkedInConversation() {
           item.querySelector?.('[data-urn]')?.getAttribute('data-urn') ||
           ''
         : '';
+    const decodedUrn = decodeLinkedInMessageUrn(msgUrn);
+    if (decodedUrn) {
+      if (!viewerProfileId && decodedUrn.viewerProfileId) {
+        viewerProfileId = decodedUrn.viewerProfileId;
+      }
+      if (threadId === 'active-thread' && decodedUrn.threadId) {
+        threadId = decodedUrn.threadId;
+      }
+    }
     const msgExternalId = msgUrn || `${threadId}#msg-${idx + 1}`;
     const msgNamespace = msgUrn ? 'linkedin:urn' : `linkedin:thread-dom:${threadId}`;
 
     const timeEl =
       typeof item.querySelector === 'function'
-        ? item.querySelector('time.msg-s-message-group__timestamp, time')
+        ? item.querySelector('time.msg-s-message-group__timestamp') ||
+          item.querySelector('time:not(.msg-s-message-list__time-heading)')
         : null;
     const isoAttr =
       timeEl && typeof timeEl.getAttribute === 'function' ? timeEl.getAttribute('datetime') || '' : '';
-    const timeLabel = getText(timeEl);
-    const relativeTimestamp = [currentDateHeading, timeLabel].filter(Boolean).join(' ').trim() || null;
+    const timeLabel = timeEl ? getText(timeEl) : '';
+    const timeParts = [];
+    if (currentDateHeading) timeParts.push(currentDateHeading);
+    if (timeLabel && timeLabel.toLowerCase() !== currentDateHeading.toLowerCase()) {
+      timeParts.push(timeLabel);
+    }
+    const relativeTimestamp = timeParts.join(' ').trim() || null;
 
     const bodyAnchors =
       bodyEl && typeof bodyEl.querySelectorAll === 'function'
@@ -309,13 +366,23 @@ export function serializeActiveLinkedInConversation() {
       authorExternalId: currentSender ? currentSender.externalId : null,
       authorNamespace: currentSender ? currentSender.namespace : 'linkedin:id',
       authorDisplayName: currentSender ? currentSender.displayName : null,
-      createdAt: isoAttr || null,
+      createdAt: isoAttr || decodedUrn?.createdAt || null,
       relativeTimestamp,
       mentions,
     });
   }
 
-  const scopedBodyHtml = activeThread.outerHTML || '';
+  let scopedBodyHtml = activeThread.outerHTML || '';
+  if (typeof activeThread.cloneNode === 'function') {
+    const clone = activeThread.cloneNode(true);
+    if (typeof clone.querySelectorAll === 'function') {
+      const forms = clone.querySelectorAll('form.msg-form');
+      for (let i = 0; i < forms.length; i += 1) {
+        forms[i].remove();
+      }
+    }
+    scopedBodyHtml = clone.outerHTML || scopedBodyHtml;
+  }
   const scopedHtml = [
     '<!DOCTYPE html>',
     `<html data-kass-capture-scope="linkedin-conversation" data-thread-id="${escapeAttr(threadId)}" data-source-url="${escapeAttr(window.location.href)}">`,
@@ -348,9 +415,10 @@ export function serializeActiveLinkedInConversation() {
     conversation: {
       externalId: threadId,
       namespace: threadNamespace,
-      hasNativeId: Boolean(containerUrn || urlThreadId),
+      hasNativeId: Boolean(containerUrn || urlThreadId || threadId !== 'active-thread'),
       subject: conversationTitle || null,
       threadUrn: containerUrn || null,
+      viewerProfileId,
       participants: Array.from(participantMap.values()),
       messages,
     },

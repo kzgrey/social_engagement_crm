@@ -382,15 +382,21 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
         const msg1 = {
           innerText: 'Jane Doe\nHi Zack, inviting you to keynote at Acme Corp!',
           getAttribute: (name) =>
-            name === 'data-event-urn' ? 'urn:li:msg_event:thread-77:msg-1' : '',
+            name === 'data-event-urn'
+              ? 'urn:li:msg_message:(urn:li:fsd_profile:ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY,2-MTc3OTM5MjMzMDMxNmIzMjExNi0xMDAmNGRlNDEyMjQtMDMzZi00N2RiLWI4MWMtNzkyYThkNmMyYTA1XzEwMA==)'
+              : '',
           contains: () => false,
           querySelector: (sel) => {
+            if (sel.includes('msg-s-message-list__time-heading')) {
+              return { innerText: 'MAY 21' };
+            }
             if (sel.includes('msg-s-message-group__name')) return { innerText: 'Jane Doe' };
             if (sel.includes('msg-s-message-group__meta')) {
               return {
-                href: 'https://www.linkedin.com/in/janedoe',
+                href: 'https://www.linkedin.com/in/ACoAAAB_QRwBRT8IOfW1_jnfee2RX-bjFZoslh0',
                 innerText: 'Jane Doe',
-                getAttribute: (n) => (n === 'href' ? '/in/janedoe' : ''),
+                getAttribute: (n) =>
+                  n === 'href' ? 'https://www.linkedin.com/in/ACoAAAB_QRwBRT8IOfW1_jnfee2RX-bjFZoslh0' : '',
               };
             }
             if (sel.includes('msg-s-event-listitem__body')) {
@@ -399,10 +405,10 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
                 querySelectorAll: () => [mentionAnchor],
               };
             }
-            if (sel.includes('time')) {
+            if (sel === 'time.msg-s-message-group__timestamp') {
               return {
-                innerText: '10:15 AM',
-                getAttribute: (n) => (n === 'datetime' ? '2026-12-09T18:15:00Z' : ''),
+                innerText: '12:38 PM',
+                getAttribute: () => '',
               };
             }
             return null;
@@ -410,18 +416,18 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
         };
         const titleEl = { innerText: 'Jane Doe' };
         const headerAnchor = {
-          href: 'https://www.linkedin.com/in/janedoe',
+          href: 'https://www.linkedin.com/in/ACoAAAB_QRwBRT8IOfW1_jnfee2RX-bjFZoslh0',
           innerText: 'Jane Doe',
-          getAttribute: (n) => (n === 'href' ? '/in/janedoe' : ''),
+          getAttribute: (n) =>
+            n === 'href' ? 'https://www.linkedin.com/in/ACoAAAB_QRwBRT8IOfW1_jnfee2RX-bjFZoslh0' : '',
           closest: (sel) => (sel.includes('msg-thread__topcard') ? {} : null),
         };
         const activeThreadEl = {
-          outerHTML: '<div class="msg-thread" data-urn="urn:li:msg_conversation:thread-77"><h2>Jane Doe</h2><div class="msg-s-event-listitem">Hi Zack, inviting you to keynote at Acme Corp!</div></div>',
+          outerHTML: '<div class="msg-thread"><h2>Jane Doe</h2><div class="msg-s-event-listitem">Hi Zack, inviting you to keynote at Acme Corp!</div></div>',
           innerText: 'Jane Doe\nHi Zack, inviting you to keynote at Acme Corp!',
           closest: () => null,
           getBoundingClientRect: () => ({ width: 600, height: 800 }),
-          getAttribute: (name) =>
-            name === 'data-urn' ? 'urn:li:msg_conversation:thread-77' : '',
+          getAttribute: () => '',
           querySelector: (sel) => {
             if (sel.includes('msg-s-message-list')) return {};
             if (sel.includes('msg-entity-lockup__entity-title')) return titleEl;
@@ -440,10 +446,10 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
       const { activeThreadEl } = makeThreadDom();
       globalThis.window = {
         location: {
-          href: 'https://www.linkedin.com/messaging/thread/thread-77/',
+          href: 'https://www.linkedin.com/preload/?_bprMode=vanilla',
           origin: 'https://www.linkedin.com',
           hostname: 'www.linkedin.com',
-          pathname: '/messaging/thread/thread-77/',
+          pathname: '/preload/',
         },
         innerWidth: 1280,
         innerHeight: 800,
@@ -493,8 +499,20 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
         await fs.readFile(path.join(path.dirname(convRes.result.filePath), '0001.capture.json'), 'utf8')
       );
       assert.equal(convMeta.captureScope, 'linkedin-conversation');
-      assert.equal(convMeta.conversation.externalId, 'urn:li:msg_conversation:thread-77');
+      assert.equal(convMeta.conversation.externalId, '4de41224-033f-47db-b81c-792a8d6c2a05');
+      assert.equal(convMeta.conversation.hasNativeId, true);
+      assert.equal(
+        convMeta.conversation.viewerProfileId,
+        'ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY'
+      );
+      assert.equal(convMeta.conversation.participants[0].namespace, 'linkedin:id');
+      assert.equal(convMeta.conversation.participants[0].vanityName, null);
       assert.equal(convMeta.conversation.messages.length, 1);
+      assert.equal(convMeta.conversation.messages[0].relativeTimestamp, 'MAY 21 12:38 PM');
+      assert.equal(
+        convMeta.conversation.messages[0].createdAt,
+        '2026-05-21T19:38:50.316Z'
+      );
       assert.equal(convMeta.conversation.messages[0].mentions.length, 1);
     } finally {
       globalThis.window = origWindow;
