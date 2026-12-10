@@ -10,7 +10,7 @@ const MAX_PROJECT_HISTORY = 20;
 export const DEFAULT_SETTINGS = {
   endpointUrl: 'http://127.0.0.1:8787/capture',
   httpMethod: 'POST',
-  timeoutMs: 10000,
+  timeoutMs: 120000,
   apiKeyHeader: 'X-API-Key',
   apiKey: '',
   tag: '',
@@ -37,7 +37,7 @@ export function normalizeSettings(input = {}) {
   const httpMethod = input.httpMethod === 'PUT' ? 'PUT' : 'POST';
   const parsedTimeout = Number.parseInt(String(input.timeoutMs ?? DEFAULT_SETTINGS.timeoutMs), 10);
   const timeoutMs =
-    Number.isFinite(parsedTimeout) && parsedTimeout >= 500 && parsedTimeout <= 120000
+    Number.isFinite(parsedTimeout) && parsedTimeout >= 500 && parsedTimeout <= 600000
       ? parsedTimeout
       : DEFAULT_SETTINGS.timeoutMs;
   const apiKeyHeader =

@@ -63,3 +63,9 @@ Run the capture receiver & Chrome extension tests:
 npm --prefix services/collector/receiver test
 node --test services/collector/browser-extension/test/extension.test.js
 ```
+
+Dry-run the LinkedIn HTML normalizer against a captured `.html` file without writing to a database:
+
+```bash
+./scripts/inspect-capture.sh /path/to/0001.html
+```

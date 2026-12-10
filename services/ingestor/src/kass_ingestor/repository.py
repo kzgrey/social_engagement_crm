@@ -3,7 +3,16 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional, Protocol
 
-from kass_canonical import Conversation, ExternalReference, Message, PlatformIdentity
+from kass_canonical import (
+    Conversation,
+    ConversationParticipant,
+    ExternalReference,
+    Mention,
+    Message,
+    Notification,
+    PlatformConnection,
+    PlatformIdentity,
+)
 from kass_contracts import CanonicalChange, ChangeOperation
 
 
@@ -25,6 +34,10 @@ class CanonicalRepository(Protocol):
         external_namespace: str,
         external_id: str,
         display_name: Optional[str],
+        identity_type: str = "person",
+        vanity_name: Optional[str] = None,
+        profile_url: Optional[str] = None,
+        username: Optional[str] = None,
     ) -> PlatformIdentity: ...
 
     def upsert_message(
@@ -40,19 +53,80 @@ class CanonicalRepository(Protocol):
         capture_id: str,
     ) -> tuple[Message, Optional[CanonicalChange]]: ...
 
+    def upsert_mention(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        message_id: str,
+        mentioned_identity_id: Optional[str],
+        mention_text: str,
+        is_explicit_link: bool,
+        capture_id: str,
+    ) -> tuple[Mention, Optional[CanonicalChange]]: ...
+
+    def upsert_notification(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        recipient_identity_id: str,
+        notification_type: str,
+        related_object_type: Optional[str],
+        related_object_id: Optional[str],
+        capture_id: str,
+    ) -> tuple[Notification, Optional[CanonicalChange]]: ...
+
 
 class InMemoryCanonicalRepository:
     """In-memory canonical store enforcing ExternalReference uniqueness and idempotency."""
 
     def __init__(self) -> None:
         self.external_refs: dict[tuple[str, str, str, str], ExternalReference] = {}
+        self.connections: dict[str, PlatformConnection] = {}
         self.conversations: dict[str, Conversation] = {}
+        self.participants: set[tuple[str, str]] = set()
         self.identities: dict[str, PlatformIdentity] = {}
         self.messages: dict[str, Message] = {}
+        self.mentions: dict[str, Mention] = {}
+        self.notifications: dict[str, Notification] = {}
         self.quarantined_captures: list[tuple[str, str]] = []
 
     def quarantine(self, capture_id: str, reason: str) -> None:
         self.quarantined_captures.append((capture_id, reason))
+
+    def upsert_connection(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        account_identity_id: str,
+    ) -> PlatformConnection:
+        key = (platform_id, "connection", external_namespace, external_id)
+        now = datetime.now(timezone.utc)
+        existing_ref = self.external_refs.get(key)
+        if existing_ref is None:
+            conn = PlatformConnection(
+                platform_id=platform_id,
+                account_identity_id=account_identity_id,
+                credential_ref="",
+            )
+            self.connections[conn.id] = conn
+            self.external_refs[key] = ExternalReference(
+                entity_type="PlatformConnection",
+                entity_id=conn.id,
+                platform_id=platform_id,
+                external_type="connection",
+                external_namespace=external_namespace,
+                external_id=external_id,
+                last_synced_at=now,
+            )
+            return conn
+        existing_ref.last_synced_at = now
+        return self.connections[existing_ref.entity_id]
 
     def upsert_conversation(
         self,
@@ -110,6 +184,9 @@ class InMemoryCanonicalRepository:
         )
         return conv, change
 
+    def upsert_participant(self, conversation_id: str, platform_identity_id: str) -> None:
+        self.participants.add((conversation_id, platform_identity_id))
+
     def upsert_identity(
         self,
         *,
@@ -117,6 +194,10 @@ class InMemoryCanonicalRepository:
         external_namespace: str,
         external_id: str,
         display_name: Optional[str],
+        identity_type: str = "person",
+        vanity_name: Optional[str] = None,
+        profile_url: Optional[str] = None,
+        username: Optional[str] = None,
     ) -> PlatformIdentity:
         key = (platform_id, "identity", external_namespace, external_id)
         now = datetime.now(timezone.utc)
@@ -126,7 +207,11 @@ class InMemoryCanonicalRepository:
             identity = PlatformIdentity(
                 platform_id=platform_id,
                 person_id=None,
+                username=username,
+                vanity_name=vanity_name,
                 display_name=display_name,
+                profile_url=profile_url,
+                identity_type=identity_type,
             )
             self.identities[identity.id] = identity
             self.external_refs[key] = ExternalReference(
@@ -144,6 +229,12 @@ class InMemoryCanonicalRepository:
         identity = self.identities[existing_ref.entity_id]
         if display_name is not None and identity.display_name != display_name:
             identity.display_name = display_name
+        if vanity_name is not None and identity.vanity_name != vanity_name:
+            identity.vanity_name = vanity_name
+        if profile_url is not None and identity.profile_url != profile_url:
+            identity.profile_url = profile_url
+        if identity.identity_type == "unknown" and identity_type != "unknown":
+            identity.identity_type = identity_type
         return identity
 
     def upsert_message(
@@ -212,3 +303,129 @@ class InMemoryCanonicalRepository:
             capture_id=capture_id,
         )
         return msg, change
+
+    def upsert_mention(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        message_id: str,
+        mentioned_identity_id: Optional[str],
+        mention_text: str,
+        is_explicit_link: bool,
+        capture_id: str,
+    ) -> tuple[Mention, Optional[CanonicalChange]]:
+        key = (platform_id, "mention", external_namespace, external_id)
+        now = datetime.now(timezone.utc)
+        existing_ref = self.external_refs.get(key)
+
+        if existing_ref is None:
+            mention = Mention(
+                message_id=message_id,
+                mentioned_identity_id=mentioned_identity_id,
+                mention_text=mention_text,
+                is_explicit_link=is_explicit_link,
+                created_at=now,
+            )
+            self.mentions[mention.id] = mention
+            self.external_refs[key] = ExternalReference(
+                entity_type="Mention",
+                entity_id=mention.id,
+                platform_id=platform_id,
+                external_type="mention",
+                external_namespace=external_namespace,
+                external_id=external_id,
+                last_synced_at=now,
+            )
+            change = CanonicalChange(
+                entity_type="Mention",
+                entity_id=mention.id,
+                operation=ChangeOperation.CREATE,
+                revision=1,
+                capture_id=capture_id,
+            )
+            return mention, change
+
+        existing_ref.last_synced_at = now
+        mention = self.mentions[existing_ref.entity_id]
+        if (
+            mention.mentioned_identity_id == mentioned_identity_id
+            and mention.mention_text == mention_text
+        ):
+            return mention, None
+
+        mention.mentioned_identity_id = mentioned_identity_id
+        mention.mention_text = mention_text
+        change = CanonicalChange(
+            entity_type="Mention",
+            entity_id=mention.id,
+            operation=ChangeOperation.UPDATE,
+            revision=2,
+            capture_id=capture_id,
+        )
+        return mention, change
+
+    def upsert_notification(
+        self,
+        *,
+        platform_id: str,
+        external_namespace: str,
+        external_id: str,
+        recipient_identity_id: str,
+        notification_type: str,
+        related_object_type: Optional[str],
+        related_object_id: Optional[str],
+        capture_id: str,
+    ) -> tuple[Notification, Optional[CanonicalChange]]:
+        key = (platform_id, "notification", external_namespace, external_id)
+        now = datetime.now(timezone.utc)
+        existing_ref = self.external_refs.get(key)
+
+        if existing_ref is None:
+            notif = Notification(
+                recipient_identity_id=recipient_identity_id,
+                type=notification_type,
+                related_object_type=related_object_type,
+                related_object_id=related_object_id,
+                created_at=now,
+            )
+            self.notifications[notif.id] = notif
+            self.external_refs[key] = ExternalReference(
+                entity_type="Notification",
+                entity_id=notif.id,
+                platform_id=platform_id,
+                external_type="notification",
+                external_namespace=external_namespace,
+                external_id=external_id,
+                last_synced_at=now,
+            )
+            change = CanonicalChange(
+                entity_type="Notification",
+                entity_id=notif.id,
+                operation=ChangeOperation.CREATE,
+                revision=1,
+                capture_id=capture_id,
+            )
+            return notif, change
+
+        existing_ref.last_synced_at = now
+        notif = self.notifications[existing_ref.entity_id]
+        if (
+            notif.type == notification_type
+            and notif.related_object_type == related_object_type
+            and notif.related_object_id == related_object_id
+        ):
+            return notif, None
+
+        notif.type = notification_type
+        notif.related_object_type = related_object_type
+        notif.related_object_id = related_object_id
+        change = CanonicalChange(
+            entity_type="Notification",
+            entity_id=notif.id,
+            operation=ChangeOperation.UPDATE,
+            revision=2,
+            capture_id=capture_id,
+        )
+        return notif, change

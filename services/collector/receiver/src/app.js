@@ -4,7 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 
-const DEFAULT_MAX_BODY_BYTES = 50 * 1024 * 1024; // 50 MiB
+const DEFAULT_MAX_BODY_BYTES = 500 * 1024 * 1024; // 500 MiB
+const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 
 const KNOWN_SOURCE_NAMES = new Map([
   ['linkedin.com', 'LinkedIn'],
@@ -482,7 +483,12 @@ export function createCaptureServer(options = {}) {
     process.env.PROJECT_REPOSITORY_PATH ||
     process.env.CAPTURE_DIR ||
     path.join(os.tmpdir(), 'kass-dom-captures');
-  const maxBodyBytes = options.maxBodyBytes || DEFAULT_MAX_BODY_BYTES;
+  const envMaxBodyBytes = Number.parseInt(process.env.MAX_CAPTURE_BODY_BYTES || '', 10);
+  const maxBodyBytes =
+    options.maxBodyBytes ||
+    (Number.isFinite(envMaxBodyBytes) && envMaxBodyBytes > 0
+      ? envMaxBodyBytes
+      : DEFAULT_MAX_BODY_BYTES);
   const apiKey = options.apiKey ?? process.env.CAPTURE_API_KEY ?? '';
   const logger = options.logger ?? console;
   const now = options.now ?? (() => new Date());
@@ -587,6 +593,8 @@ export function createCaptureServer(options = {}) {
       availableEndpoints: ['GET /health', 'POST /capture'],
     });
   });
+
+  server.requestTimeout = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
   return { server, repositoryPath, tmpDir: repositoryPath };
 }

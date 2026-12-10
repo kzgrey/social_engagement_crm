@@ -40,8 +40,10 @@ class PlatformIdentity:
     platform_id: str
     person_id: Optional[str] = None
     username: Optional[str] = None
+    vanity_name: Optional[str] = None
     display_name: Optional[str] = None
     profile_url: Optional[str] = None
+    identity_type: str = "person"
     id: str = field(default_factory=_new_id)
 
 
@@ -78,6 +80,8 @@ class Message:
 class Mention:
     message_id: str
     mentioned_identity_id: Optional[str] = None
+    mention_text: Optional[str] = None
+    is_explicit_link: bool = True
     created_at: datetime = field(default_factory=_utc_now)
     id: str = field(default_factory=_new_id)
 

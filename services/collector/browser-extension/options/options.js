@@ -45,8 +45,8 @@ function validateCustomField(el) {
     el.setCustomValidity(check.valid ? '' : check.error);
   } else if (el === timeoutMsInput) {
     const num = Number.parseInt(el.value.trim(), 10);
-    const valid = Number.isFinite(num) && num >= 500 && num <= 120000;
-    el.setCustomValidity(valid ? '' : 'Enter a number between 500 and 120000.');
+    const valid = Number.isFinite(num) && num >= 500 && num <= 600000;
+    el.setCustomValidity(valid ? '' : 'Enter a number between 500 and 600000.');
   }
 }
 

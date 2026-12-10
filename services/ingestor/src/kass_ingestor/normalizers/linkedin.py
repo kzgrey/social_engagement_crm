@@ -1,25 +1,674 @@
 from __future__ import annotations
 
+from html.parser import HTMLParser
+import json
+import re
+from typing import Any, Optional
+from urllib.parse import urlparse
+
 from kass_contracts import RawCapture
-from kass_ingestor.normalizers.base import NormalizedConversation, NormalizedMessage
+from kass_ingestor.normalizers.base import (
+    NormalizedAttachment,
+    NormalizedBundle,
+    NormalizedConnection,
+    NormalizedConversation,
+    NormalizedIdentity,
+    NormalizedMention,
+    NormalizedMessage,
+    NormalizedNotification,
+    NormalizedPerson,
+    NormalizedPlatformMetadata,
+)
+
+
+_IN_PROFILE_RE = re.compile(r"/in/([^/?#]+)", re.IGNORECASE)
+_COMPANY_RE = re.compile(r"/company/([^/?#]+)", re.IGNORECASE)
+_URN_ID_RE = re.compile(r"urn:li:[A-Za-z0-9_]+:([A-Za-z0-9_-]+)")
+_RECORD_REF_RE = re.compile(r"^\$(?:L|@)?([A-Za-z0-9_:-]+)$")
+
+
+class _ComoHtmlExtractor(HTMLParser):
+    """Extracts meta[name='como-t'], __como_rehydration__ scripts, and embedded iframe/template HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.como_t_values: list[str] = []
+        self.rehydration_scripts: list[str] = []
+        self.embedded_html_blocks: list[str] = []
+        self.has_toasts_title: bool = False
+
+        self._in_script = False
+        self._script_chunks: list[str] = []
+
+        self._template_depth = 0
+        self._template_chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        tag_lower = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if attr_map.get("data-testid") == "toasts-title":
+            self.has_toasts_title = True
+
+        if tag_lower == "meta" and attr_map.get("name", "").lower() == "como-t":
+            content = attr_map.get("content", "").strip()
+            if content:
+                self.como_t_values.append(content)
+            elif attr_map:
+                self.como_t_values.append(json.dumps(attr_map))
+
+        if tag_lower == "iframe" and attr_map.get("srcdoc"):
+            self.embedded_html_blocks.append(attr_map["srcdoc"])
+
+        if tag_lower == "template" and (
+            "data-kass-frame-id" in attr_map or self._template_depth > 0
+        ):
+            if self._template_depth == 0:
+                self._template_chunks = []
+            else:
+                self._template_chunks.append(self.get_starttag_text() or f"<{tag}>")
+            self._template_depth += 1
+            return
+
+        if self._template_depth > 0:
+            self._template_chunks.append(self.get_starttag_text() or f"<{tag}>")
+
+        if tag_lower == "script" and self._template_depth == 0:
+            self._in_script = True
+            self._script_chunks = []
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_lower = tag.lower()
+        if self._template_depth > 0:
+            if tag_lower == "template":
+                self._template_depth -= 1
+                if self._template_depth == 0:
+                    self.embedded_html_blocks.append("".join(self._template_chunks))
+                    self._template_chunks = []
+                    return
+            self._template_chunks.append(f"</{tag}>")
+            return
+
+        if tag_lower == "script" and self._in_script:
+            self._in_script = False
+            script_text = "".join(self._script_chunks)
+            self._script_chunks = []
+            if "__como_rehydration__" in script_text:
+                self.rehydration_scripts.append(script_text)
+
+    def handle_data(self, data: str) -> None:
+        if self._template_depth > 0:
+            self._template_chunks.append(data)
+        elif self._in_script:
+            self._script_chunks.append(data)
+
+
+def _extract_balanced_call_args(text: str, open_paren_idx: int) -> tuple[str, int] | None:
+    depth = 0
+    in_quote: Optional[str] = None
+    escaped = False
+    for idx in range(open_paren_idx, len(text)):
+        ch = text[idx]
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren_idx + 1 : idx], idx + 1
+    return None
+
+
+def _split_top_level_args(arg_str: str) -> list[str]:
+    args: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_quote: Optional[str] = None
+    escaped = False
+    for ch in arg_str:
+        if in_quote is not None:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+        elif ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            item = "".join(cur).strip()
+            if item:
+                args.append(item)
+            cur = []
+            continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _try_parse_json_or_rsc_chunk(raw: str, record_table: dict[str, Any]) -> Any:
+    raw = raw.strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        # Handle single-quoted JS string literal wrapping JSON/RSC lines
+        if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+            inner = raw[1:-1].replace("\\'", "'").replace("\\\\", "\\")
+            return _decode_string_payload(inner, record_table)
+        return None
+    return _expand_embedded_strings(parsed, record_table)
+
+
+def _decode_string_payload(text: str, record_table: dict[str, Any]) -> Any:
+    stripped = text.strip()
+    if stripped.startswith(("[", "{")):
+        try:
+            return _expand_embedded_strings(json.loads(stripped), record_table)
+        except json.JSONDecodeError:
+            pass
+
+    # Check for RSC line-indexed chunks like "1a:[\"$\",\"div\",null,{...}]\n1b:..."
+    decoded_lines: list[Any] = []
+    for line in text.splitlines():
+        line_match = re.match(r"^([A-Za-z0-9_:-]+):(.*)$", line.strip())
+        if not line_match:
+            continue
+        rec_id, payload_part = line_match.group(1), line_match.group(2).strip()
+        if payload_part.startswith(("[", "{", '"')):
+            try:
+                val = json.loads(payload_part)
+                record_table[rec_id] = val
+                decoded_lines.append(val)
+            except json.JSONDecodeError:
+                continue
+    return decoded_lines if decoded_lines else text
+
+
+def _expand_embedded_strings(value: Any, record_table: dict[str, Any]) -> Any:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(("[", "{")) or re.match(r"^[A-Za-z0-9_:-]+:[\[{\"']", stripped):
+            return _decode_string_payload(value, record_table)
+        return value
+    if isinstance(value, list):
+        return [_expand_embedded_strings(item, record_table) for item in value]
+    if isinstance(value, dict):
+        rec_id = value.get("$id") or value.get("id")
+        expanded = {k: _expand_embedded_strings(v, record_table) for k, v in value.items()}
+        if isinstance(rec_id, str) and rec_id.startswith("$"):
+            record_table[rec_id.lstrip("$")] = expanded
+        return expanded
+    return value
+
+
+def _extract_rehydration_payloads(scripts: list[str]) -> tuple[list[Any], dict[str, Any]]:
+    payloads: list[Any] = []
+    record_table: dict[str, Any] = {}
+    push_re = re.compile(r"__como_rehydration__[^;\n]*?\.push\s*\(", re.DOTALL)
+
+    for script in scripts:
+        pos = 0
+        while True:
+            match = push_re.search(script, pos)
+            if not match:
+                break
+            open_idx = match.end() - 1
+            extracted = _extract_balanced_call_args(script, open_idx)
+            if extracted is None:
+                pos = match.end()
+                continue
+            args_text, next_pos = extracted
+            pos = next_pos
+            for arg in _split_top_level_args(args_text):
+                parsed = _try_parse_json_or_rsc_chunk(arg, record_table)
+                if parsed is not None:
+                    payloads.append(parsed)
+    return payloads, record_table
+
+
+def _resolve_ref(value: Any, record_table: dict[str, Any], seen: set[str] | None = None) -> Any:
+    if isinstance(value, str):
+        match = _RECORD_REF_RE.match(value)
+        if match:
+            ref_id = match.group(1)
+            if ref_id in record_table:
+                visited = seen if seen is not None else set()
+                if ref_id not in visited:
+                    visited.add(ref_id)
+                    return _resolve_ref(record_table[ref_id], record_table, visited)
+    return value
+
+
+def _is_como_element(node: Any) -> bool:
+    return (
+        isinstance(node, list)
+        and len(node) >= 4
+        and node[0] == "$"
+        and isinstance(node[3], dict)
+    )
+
+
+def _get_view_names(props: dict[str, Any]) -> list[str]:
+    specs = props.get("viewTrackingSpecs")
+    names: list[str] = []
+    if isinstance(specs, dict):
+        vn = specs.get("viewName")
+        if isinstance(vn, str) and vn:
+            names.append(vn)
+    elif isinstance(specs, list):
+        for item in specs:
+            if isinstance(item, dict):
+                vn = item.get("viewName")
+                if isinstance(vn, str) and vn:
+                    names.append(vn)
+    return names
+
+
+def _walk_como_elements(
+    node: Any, record_table: dict[str, Any], visited_ids: set[int] | None = None
+):
+    if visited_ids is None:
+        visited_ids = set()
+    node = _resolve_ref(node, record_table)
+    if isinstance(node, (list, dict)):
+        obj_id = id(node)
+        if obj_id in visited_ids:
+            return
+        visited_ids.add(obj_id)
+
+    if _is_como_element(node):
+        yield node
+        props = node[3]
+        for v in props.values():
+            yield from _walk_como_elements(v, record_table, visited_ids)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_como_elements(item, record_table, visited_ids)
+    elif isinstance(node, dict):
+        for v in node.values():
+            yield from _walk_como_elements(v, record_table, visited_ids)
+
+
+def _find_first_prop(
+    node: Any, prop_names: tuple[str, ...], record_table: dict[str, Any], visited: set[int] | None = None
+) -> Any:
+    if visited is None:
+        visited = set()
+    node = _resolve_ref(node, record_table)
+    if isinstance(node, (list, dict)):
+        obj_id = id(node)
+        if obj_id in visited:
+            return None
+        visited.add(obj_id)
+
+    if isinstance(node, dict):
+        for name in prop_names:
+            if name in node and node[name] not in (None, ""):
+                return _resolve_ref(node[name], record_table)
+        for val in node.values():
+            found = _find_first_prop(val, prop_names, record_table, visited)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_first_prop(item, prop_names, record_table, visited)
+            if found is not None:
+                return found
+    return None
+
+
+def _get_nested_path(node: Any, path_parts: tuple[str, ...], record_table: dict[str, Any]) -> Any:
+    cur = _resolve_ref(node, record_table)
+    for part in path_parts:
+        if isinstance(cur, dict) and part in cur:
+            cur = _resolve_ref(cur[part], record_table)
+        else:
+            return None
+    return cur
+
+
+def _find_nested_path(
+    node: Any, path_parts: tuple[str, ...], record_table: dict[str, Any], visited: set[int] | None = None
+) -> Any:
+    if visited is None:
+        visited = set()
+    node = _resolve_ref(node, record_table)
+    if isinstance(node, (list, dict)):
+        obj_id = id(node)
+        if obj_id in visited:
+            return None
+        visited.add(obj_id)
+
+    direct = _get_nested_path(node, path_parts, record_table)
+    if direct not in (None, ""):
+        return direct
+    if isinstance(node, dict):
+        for val in node.values():
+            found = _find_nested_path(val, path_parts, record_table, visited)
+            if found not in (None, ""):
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_nested_path(item, path_parts, record_table, visited)
+            if found not in (None, ""):
+                return found
+    return None
+
+
+def _extract_text_ordered(node: Any, record_table: dict[str, Any], visited: set[int] | None = None) -> str:
+    if visited is None:
+        visited = set()
+    node = _resolve_ref(node, record_table)
+    if node is None or isinstance(node, bool):
+        return ""
+    if isinstance(node, (int, float)):
+        return str(node)
+    if isinstance(node, str):
+        return "" if _RECORD_REF_RE.match(node) else node
+    if isinstance(node, (list, dict)):
+        obj_id = id(node)
+        if obj_id in visited:
+            return ""
+        visited.add(obj_id)
+
+    if _is_como_element(node):
+        comp_type = node[1]
+        props = node[3]
+        if isinstance(comp_type, str) and comp_type.lower() == "br":
+            return "\n"
+        text_props = props.get("textProps")
+        if isinstance(text_props, dict) and "children" in text_props:
+            return _extract_text_ordered(text_props["children"], record_table, visited)
+        if "children" in props:
+            return _extract_text_ordered(props["children"], record_table, visited)
+        if isinstance(props.get("text"), str):
+            return props["text"]
+        return ""
+
+    if isinstance(node, list):
+        return "".join(_extract_text_ordered(item, record_table, visited) for item in node)
+    if isinstance(node, dict):
+        if "textProps" in node and isinstance(node["textProps"], dict):
+            return _extract_text_ordered(node["textProps"].get("children"), record_table, visited)
+        if "children" in node:
+            return _extract_text_ordered(node["children"], record_table, visited)
+        if isinstance(node.get("text"), str):
+            return node["text"]
+    return ""
+
+
+def _parse_como_t(como_t_values: list[str]) -> NormalizedPlatformMetadata:
+    app_urn: Optional[str] = None
+    app_id: Optional[str] = None
+    service_name: Optional[str] = None
+
+    for raw in como_t_values:
+        parsed_obj: Any = None
+        if raw.startswith("{"):
+            try:
+                parsed_obj = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed_obj = None
+        if isinstance(parsed_obj, dict):
+            app_urn = app_urn or _as_opt_str(parsed_obj.get("applicationUrn"))
+            app_id = app_id or _as_opt_str(parsed_obj.get("appId"))
+            service_name = service_name or _as_opt_str(parsed_obj.get("serviceName"))
+            continue
+
+        for key_name, attr in (
+            ("applicationUrn", "applicationUrn"),
+            ("appId", "appId"),
+            ("serviceName", "serviceName"),
+        ):
+            m = re.search(rf"{key_name}\s*[:=]\s*[\"']?([^;,\s\"']+)", raw)
+            if m:
+                if attr == "applicationUrn" and not app_urn:
+                    app_urn = m.group(1)
+                elif attr == "appId" and not app_id:
+                    app_id = m.group(1)
+                elif attr == "serviceName" and not service_name:
+                    service_name = m.group(1)
+
+    return NormalizedPlatformMetadata(
+        platform_id="linkedin",
+        application_urn=app_urn,
+        app_id=app_id,
+        service_name=service_name,
+    )
+
+
+def _as_opt_str(value: Any) -> Optional[str]:
+    if value is None or isinstance(value, (dict, list, bool)):
+        return None
+    s = str(value).strip()
+    return s if s else None
+
+
+def _classify_identity(
+    *,
+    url: Optional[str],
+    entity_urn: Optional[str],
+    action_type: Optional[str],
+) -> tuple[str, Optional[str]]:
+    vanity: Optional[str] = None
+    identity_type = "unknown"
+
+    if url:
+        m_company = _COMPANY_RE.search(url)
+        m_person = _IN_PROFILE_RE.search(url)
+        if m_company:
+            identity_type = "organization"
+            vanity = m_company.group(1)
+        elif m_person:
+            identity_type = "person"
+            vanity = m_person.group(1)
+
+    if entity_urn:
+        lowered = entity_urn.lower()
+        if "company" in lowered or "organization" in lowered:
+            identity_type = "organization"
+        elif "profile" in lowered or "member" in lowered or "person" in lowered:
+            if identity_type == "unknown":
+                identity_type = "person"
+
+    if action_type and "company" in action_type.lower():
+        identity_type = "organization"
+
+    return identity_type, vanity
+
+
+def _extract_identity_from_subtree(
+    subtree: Any,
+    record_table: dict[str, Any],
+    fallback_display_name: Optional[str] = None,
+) -> Optional[NormalizedIdentity]:
+    profile_id = _as_opt_str(
+        _find_first_prop(
+            subtree,
+            ("vieweeProfileId", "viewerProfileId", "currentUserNonIterableProfileId", "companyId"),
+            record_table,
+        )
+    )
+    vanity_prop = _as_opt_str(_find_first_prop(subtree, ("vanityName",), record_table))
+    entity_urn = _as_opt_str(_find_first_prop(subtree, ("entityUrn",), record_table))
+    url = _as_opt_str(_find_first_prop(subtree, ("url", "href", "navigationUrl"), record_table))
+    action_type = _as_opt_str(_find_nested_path(subtree, ("tracking", "actionType"), record_table))
+    action_label = _as_opt_str(_find_first_prop(subtree, ("actionLabel",), record_table))
+    image_url = _as_opt_str(
+        _find_first_prop(subtree, ("src", "imageUrl"), record_table)
+    )
+    display_name = _as_opt_str(
+        _find_first_prop(subtree, ("displayName", "name", "actorName"), record_table)
+    ) or _as_opt_str(fallback_display_name)
+    if not display_name and action_label:
+        display_name = action_label
+
+    identity_type, url_vanity = _classify_identity(
+        url=url, entity_urn=entity_urn, action_type=action_type
+    )
+    vanity_name = vanity_prop or url_vanity
+
+    if not profile_id and entity_urn:
+        urn_match = _URN_ID_RE.search(entity_urn)
+        if urn_match and identity_type == "organization":
+            profile_id = urn_match.group(1)
+
+    if profile_id:
+        ext_ns = "linkedin:id"
+        ext_id = profile_id
+    elif entity_urn:
+        ext_ns = "linkedin:urn"
+        ext_id = entity_urn
+    elif vanity_name:
+        ext_ns = "linkedin:company" if identity_type == "organization" else "linkedin:vanity"
+        ext_id = vanity_name
+    else:
+        return None
+
+    return NormalizedIdentity(
+        external_id=ext_id,
+        external_namespace=ext_ns,
+        identity_type=identity_type,
+        native_profile_id=profile_id,
+        entity_urn=entity_urn,
+        vanity_name=vanity_name,
+        display_name=display_name,
+        profile_url=url,
+        image_url=image_url,
+    )
+
+
+def _find_view_nodes(
+    root: Any, target_view_names: set[str], record_table: dict[str, Any]
+) -> list[tuple[str, list[Any]]]:
+    matches: list[tuple[str, list[Any]]] = []
+    for elem in _walk_como_elements(root, record_table):
+        for vn in _get_view_names(elem[3]):
+            if vn in target_view_names:
+                matches.append((vn, elem))
+    return matches
+
+
+def _extract_mentions_from_commentary(
+    commentary_elem: list[Any],
+    message_external_id: str,
+    record_table: dict[str, Any],
+) -> tuple[list[NormalizedMention], list[NormalizedIdentity]]:
+    mentions: list[NormalizedMention] = []
+    identities: list[NormalizedIdentity] = []
+    seen_mentions: set[tuple[str, str]] = set()
+
+    for elem in _walk_como_elements(commentary_elem, record_table):
+        key = elem[2]
+        if not isinstance(key, str) or not key.startswith("text-attr-"):
+            continue
+        props = elem[3]
+        action = props.get("action")
+        if not isinstance(action, dict):
+            continue
+
+        action_type = _as_opt_str(_find_nested_path(action, ("tracking", "actionType"), record_table))
+        action_label = _as_opt_str(action.get("actionLabel"))
+        target_url = _as_opt_str(_find_first_prop(action, ("url", "href", "navigationUrl"), record_table))
+        target_identity = _extract_identity_from_subtree(
+            action, record_table, fallback_display_name=action_label
+        )
+
+        is_linked_entity = False
+        if target_identity is not None and target_identity.identity_type in ("person", "organization"):
+            is_linked_entity = True
+        elif action_type and action_type.lower() in ("viewcompany", "viewprofile"):
+            is_linked_entity = True
+        elif target_url and (_COMPANY_RE.search(target_url) or _IN_PROFILE_RE.search(target_url)):
+            is_linked_entity = True
+
+        if not is_linked_entity:
+            continue
+
+        mention_text = _extract_text_ordered(elem, record_table).strip() or (action_label or "")
+        if not mention_text:
+            continue
+
+        if target_identity is not None:
+            identities.append(target_identity)
+
+        target_id = target_identity.external_id if target_identity else (target_url or mention_text)
+        mention_ext_id = f"{message_external_id}:{key}:{target_id}"
+        dedup_key = (message_external_id, mention_ext_id)
+        if dedup_key in seen_mentions:
+            continue
+        seen_mentions.add(dedup_key)
+
+        mentions.append(
+            NormalizedMention(
+                external_id=mention_ext_id,
+                external_namespace="linkedin:mention",
+                message_external_id=message_external_id,
+                mention_text=mention_text,
+                is_explicit_link=True,
+                action_type=action_type,
+                target_identity_external_id=target_identity.external_id if target_identity else None,
+                target_identity_namespace=target_identity.external_namespace if target_identity else None,
+                target_url=target_url,
+            )
+        )
+
+    return mentions, identities
 
 
 class LinkedInNormalizer:
-    """Translates LinkedIn RawCapture payloads into normalized conversation records."""
+    """Translates LinkedIn RawCapture payloads (HTML or structured JSON) into canonical bundles."""
 
     platform_id = "linkedin"
 
-    def normalize(self, capture: RawCapture) -> list[NormalizedConversation]:
+    def normalize(self, capture: RawCapture) -> NormalizedBundle:
         if capture.platform_id != self.platform_id:
             raise ValueError(f"Unsupported platform '{capture.platform_id}' for LinkedInNormalizer")
 
         payload = capture.payload
-        raw_conversations = payload.get("conversations")
-        if not isinstance(raw_conversations, list):
-            raise ValueError("LinkedIn capture payload must include a 'conversations' list")
+        if isinstance(payload.get("conversations"), list) or isinstance(
+            payload.get("notifications"), list
+        ):
+            return self._normalize_structured_payload(payload)
 
-        results: list[NormalizedConversation] = []
-        for conv in raw_conversations:
+        html = payload.get("html")
+        if isinstance(html, str) and html.strip():
+            frame_htmls = [
+                f["html"]
+                for f in (payload.get("frames") or [])
+                if isinstance(f, dict) and isinstance(f.get("html"), str)
+            ]
+            return self._normalize_como_html(html, extra_html_blocks=frame_htmls)
+
+        raise ValueError(
+            "LinkedIn capture payload must include 'conversations'/'notifications' or 'html'"
+        )
+
+    def _normalize_structured_payload(self, payload: dict[str, Any]) -> NormalizedBundle:
+        conversations: list[NormalizedConversation] = []
+        identities: dict[tuple[str, str], NormalizedIdentity] = {}
+        all_mentions: list[NormalizedMention] = []
+
+        for conv in payload.get("conversations") or []:
             if not isinstance(conv, dict) or not conv.get("externalId"):
                 raise ValueError("Each LinkedIn conversation requires a non-empty 'externalId'")
 
@@ -28,34 +677,414 @@ class LinkedInNormalizer:
                 raise ValueError("Conversation 'messages' must be a list")
 
             messages: list[NormalizedMessage] = []
+            participants: list[str] = []
             for msg in raw_messages:
                 if not isinstance(msg, dict) or not msg.get("externalId") or "content" not in msg:
                     raise ValueError("Each LinkedIn message requires 'externalId' and 'content'")
+                msg_ext_id = str(msg["externalId"])
+                author_ext_id = (
+                    str(msg["authorExternalId"]) if msg.get("authorExternalId") else None
+                )
+                author_ns = str(msg.get("authorNamespace") or "linkedin:id")
+                author_name = (
+                    str(msg["authorDisplayName"]) if msg.get("authorDisplayName") else None
+                )
+                if author_ext_id:
+                    identities.setdefault(
+                        (author_ns, author_ext_id),
+                        NormalizedIdentity(
+                            external_id=author_ext_id,
+                            external_namespace=author_ns,
+                            display_name=author_name,
+                        ),
+                    )
+                    if author_ext_id not in participants:
+                        participants.append(author_ext_id)
+
+                msg_mentions: list[NormalizedMention] = []
+                for raw_m in msg.get("mentions") or []:
+                    if not isinstance(raw_m, dict) or not raw_m.get("mentionText"):
+                        continue
+                    target_id = _as_opt_str(raw_m.get("targetIdentityExternalId"))
+                    target_ns = _as_opt_str(raw_m.get("targetIdentityNamespace")) or "linkedin:id"
+                    mention = NormalizedMention(
+                        external_id=str(
+                            raw_m.get("externalId") or f"{msg_ext_id}:{raw_m['mentionText']}"
+                        ),
+                        external_namespace=str(raw_m.get("namespace") or "linkedin:mention"),
+                        message_external_id=msg_ext_id,
+                        mention_text=str(raw_m["mentionText"]),
+                        is_explicit_link=bool(raw_m.get("isExplicitLink", True)),
+                        action_type=_as_opt_str(raw_m.get("actionType")),
+                        target_identity_external_id=target_id,
+                        target_identity_namespace=target_ns if target_id else None,
+                        target_url=_as_opt_str(raw_m.get("targetUrl")),
+                    )
+                    msg_mentions.append(mention)
+                    all_mentions.append(mention)
+
                 messages.append(
                     NormalizedMessage(
-                        external_id=str(msg["externalId"]),
+                        external_id=msg_ext_id,
                         external_namespace=str(msg.get("namespace") or "linkedin:thread"),
                         content=str(msg["content"]),
                         message_type=str(msg.get("type") or "direct_message"),
-                        author_external_id=(
-                            str(msg["authorExternalId"]) if msg.get("authorExternalId") else None
-                        ),
-                        author_display_name=(
-                            str(msg["authorDisplayName"]) if msg.get("authorDisplayName") else None
-                        ),
+                        conversation_external_id=str(conv["externalId"]),
+                        author_external_id=author_ext_id,
+                        author_namespace=author_ns,
+                        author_display_name=author_name,
                         parent_external_id=(
                             str(msg["parentExternalId"]) if msg.get("parentExternalId") else None
                         ),
+                        mentions=tuple(msg_mentions),
                     )
                 )
 
-            results.append(
+            conversations.append(
                 NormalizedConversation(
                     external_id=str(conv["externalId"]),
                     external_namespace=str(conv.get("namespace") or "linkedin:global"),
                     subject=conv.get("subject"),
+                    participant_external_ids=tuple(participants),
                     messages=tuple(messages),
                 )
             )
 
-        return results
+        notifications: list[NormalizedNotification] = []
+        for raw_notif in payload.get("notifications") or []:
+            if not isinstance(raw_notif, dict) or not raw_notif.get("externalId"):
+                raise ValueError("Each LinkedIn notification requires a non-empty 'externalId'")
+            recipient_id = _as_opt_str(raw_notif.get("recipientExternalId"))
+            if not recipient_id:
+                raise ValueError("Each LinkedIn notification requires 'recipientExternalId'")
+            recipient_ns = _as_opt_str(raw_notif.get("recipientNamespace")) or "linkedin:id"
+            identities.setdefault(
+                (recipient_ns, recipient_id),
+                NormalizedIdentity(
+                    external_id=recipient_id,
+                    external_namespace=recipient_ns,
+                ),
+            )
+            notifications.append(
+                NormalizedNotification(
+                    external_id=str(raw_notif["externalId"]),
+                    external_namespace=str(raw_notif.get("namespace") or "linkedin:notification"),
+                    recipient_external_id=recipient_id,
+                    recipient_namespace=recipient_ns,
+                    notification_type=str(raw_notif.get("type") or "generic"),
+                    related_object_type=_as_opt_str(raw_notif.get("relatedObjectType")),
+                    related_object_external_id=_as_opt_str(raw_notif.get("relatedObjectExternalId")),
+                    read_at=_as_opt_str(raw_notif.get("readAt")),
+                    actor_external_id=_as_opt_str(raw_notif.get("actorExternalId")),
+                )
+            )
+
+        return NormalizedBundle(
+            platform=NormalizedPlatformMetadata(platform_id="linkedin"),
+            identities=tuple(identities.values()),
+            conversations=tuple(conversations),
+            mentions=tuple(all_mentions),
+            notifications=tuple(notifications),
+        )
+
+    def _normalize_como_html(
+        self, html: str, *, extra_html_blocks: list[str] | None = None
+    ) -> NormalizedBundle:
+        como_t_values: list[str] = []
+        scripts: list[str] = []
+        has_toasts_title = False
+
+        queue: list[str] = [html, *(extra_html_blocks or [])]
+        while queue:
+            block = queue.pop(0)
+            parser = _ComoHtmlExtractor()
+            parser.feed(block)
+            parser.close()
+            como_t_values.extend(parser.como_t_values)
+            scripts.extend(parser.rehydration_scripts)
+            if parser.has_toasts_title:
+                has_toasts_title = True
+            queue.extend(parser.embedded_html_blocks)
+
+        platform = _parse_como_t(como_t_values)
+        payloads, record_table = _extract_rehydration_payloads(scripts)
+
+        identities: dict[tuple[str, str], NormalizedIdentity] = {}
+        people: dict[tuple[str, str], NormalizedPerson] = {}
+        connections: dict[str, NormalizedConnection] = {}
+        conversations: list[NormalizedConversation] = []
+        seen_conv_keys: set[str] = set()
+        all_mentions: list[NormalizedMention] = []
+        warnings: list[str] = []
+
+        def register_identity(identity: Optional[NormalizedIdentity]) -> Optional[NormalizedIdentity]:
+            if identity is None:
+                return None
+            key = (identity.external_namespace, identity.external_id)
+            existing = identities.get(key)
+            if existing is None:
+                identities[key] = identity
+                chosen = identity
+            else:
+                chosen = NormalizedIdentity(
+                    external_id=existing.external_id,
+                    external_namespace=existing.external_namespace,
+                    identity_type=(
+                        existing.identity_type
+                        if existing.identity_type != "unknown"
+                        else identity.identity_type
+                    ),
+                    native_profile_id=existing.native_profile_id or identity.native_profile_id,
+                    entity_urn=existing.entity_urn or identity.entity_urn,
+                    vanity_name=existing.vanity_name or identity.vanity_name,
+                    display_name=existing.display_name or identity.display_name,
+                    profile_url=existing.profile_url or identity.profile_url,
+                    image_url=existing.image_url or identity.image_url,
+                    description=existing.description or identity.description,
+                )
+                identities[key] = chosen
+
+            # Only propose a Person candidate when explicit personal native ID + display name exist
+            if (
+                chosen.identity_type == "person"
+                and chosen.native_profile_id
+                and chosen.display_name
+            ):
+                people.setdefault(
+                    key,
+                    NormalizedPerson(
+                        name=chosen.display_name,
+                        identity_external_id=chosen.external_id,
+                        identity_namespace=chosen.external_namespace,
+                    ),
+                )
+            return chosen
+
+        # Track whether notification/event nav chrome was seen (must NOT fabricate entities)
+        saw_notification_chrome = has_toasts_title
+        saw_event_nav = False
+
+        for root in payloads:
+            # 1) PlatformConnection & self-profile identities
+            for vn, elem in _find_view_nodes(
+                root, {"identity-module", "identity-self-profile"}, record_table
+            ):
+                viewer_id = _as_opt_str(_find_first_prop(elem, ("viewerProfileId",), record_table))
+                non_iter_id = _as_opt_str(
+                    _find_first_prop(elem, ("currentUserNonIterableProfileId",), record_table)
+                )
+                self_identity = register_identity(
+                    _extract_identity_from_subtree(elem, record_table)
+                )
+                conn_id = viewer_id or non_iter_id
+                if conn_id and conn_id not in connections:
+                    connections[conn_id] = NormalizedConnection(
+                        platform_id="linkedin",
+                        external_id=conn_id,
+                        external_namespace="linkedin:connection",
+                        viewer_profile_id=viewer_id,
+                        current_user_non_iterable_profile_id=non_iter_id,
+                        account_identity_external_id=(
+                            self_identity.external_id if self_identity else conn_id
+                        ),
+                    )
+
+            # 2) Secondary/standalone identities in feed headers
+            for _, elem in _find_view_nodes(
+                root, {"feed-header-actor-image", "feed-header-text"}, record_table
+            ):
+                register_identity(_extract_identity_from_subtree(elem, record_table))
+
+            # 3) Check nav/badge indicators without fabricating records
+            for vn, _ in _find_view_nodes(
+                root,
+                {"navigation-notifications", "BADGE_NOTIFICATIONS", "nav-more-events"},
+                record_table,
+            ):
+                if vn in ("navigation-notifications", "BADGE_NOTIFICATIONS"):
+                    saw_notification_chrome = True
+                elif vn == "nav-more-events":
+                    saw_event_nav = True
+
+            # 4) Public feed discussions -> Conversation + Message + Mentions + Author Participant
+            for _, update_elem in _find_view_nodes(root, {"feed-full-update"}, record_table):
+                raw_thread_urn = _find_first_prop(update_elem, ("threadUrn",), record_table)
+                thread_urn = _as_opt_str(raw_thread_urn)
+                nested_activity_id = _as_opt_str(
+                    _find_nested_path(
+                        update_elem,
+                        ("threadUrn", "threadUrnActivityThreadUrn", "activityUrn", "activityId"),
+                        record_table,
+                    )
+                )
+                activity_id = nested_activity_id or _as_opt_str(
+                    _find_first_prop(update_elem, ("activityId",), record_table)
+                )
+                activity_urn = _as_opt_str(
+                    _find_first_prop(update_elem, ("activityUrn",), record_table)
+                )
+                root_urn = _as_opt_str(
+                    _find_first_prop(update_elem, ("rootUrn",), record_table)
+                )
+                post_slug_url = _as_opt_str(
+                    _find_first_prop(update_elem, ("postSlugUrl",), record_table)
+                )
+                update_urn = _as_opt_str(
+                    _find_first_prop(update_elem, ("updateUrn",), record_table)
+                )
+
+                conv_external_id = thread_urn or activity_id or root_urn or post_slug_url or update_urn
+                msg_external_id = root_urn or update_urn or activity_urn or activity_id or post_slug_url or thread_urn
+
+                # Author from feed-actor (plus image & sub-description)
+                actor_nodes = _find_view_nodes(
+                    update_elem,
+                    {"feed-actor", "feed-actor-image", "feed-actor-sub-description"},
+                    record_table,
+                )
+                author_identity: Optional[NormalizedIdentity] = None
+                relative_ts: Optional[str] = None
+                actor_desc: Optional[str] = None
+
+                merged_actor_text: Optional[str] = None
+                for vn, a_elem in actor_nodes:
+                    text_val = _extract_text_ordered(a_elem, record_table).strip()
+                    if vn == "feed-actor" and text_val and not merged_actor_text:
+                        merged_actor_text = text_val
+                    elif vn == "feed-actor-sub-description" and text_val:
+                        actor_desc = text_val
+                        ts_match = re.search(
+                            r"\b(\d+\s*(?:m|h|d|w|mo|yr|min|hr|day|wk)s?\b|now|just now)\b",
+                            text_val,
+                            re.IGNORECASE,
+                        )
+                        if ts_match:
+                            relative_ts = ts_match.group(1)
+
+                for _, a_elem in actor_nodes:
+                    candidate = _extract_identity_from_subtree(
+                        a_elem, record_table, fallback_display_name=merged_actor_text
+                    )
+                    if candidate is not None:
+                        if actor_desc and not candidate.description:
+                            candidate = NormalizedIdentity(
+                                external_id=candidate.external_id,
+                                external_namespace=candidate.external_namespace,
+                                identity_type=candidate.identity_type,
+                                native_profile_id=candidate.native_profile_id,
+                                entity_urn=candidate.entity_urn,
+                                vanity_name=candidate.vanity_name,
+                                display_name=candidate.display_name,
+                                profile_url=candidate.profile_url,
+                                image_url=candidate.image_url,
+                                description=actor_desc,
+                            )
+                        author_identity = register_identity(candidate)
+                        break
+
+                commentary_nodes = _find_view_nodes(
+                    update_elem, {"feed-commentary"}, record_table
+                )
+                commentary_texts: list[str] = []
+                msg_mentions: list[NormalizedMention] = []
+                for _, c_elem in commentary_nodes:
+                    txt = _extract_text_ordered(c_elem, record_table).strip()
+                    if txt:
+                        commentary_texts.append(txt)
+                    if msg_external_id:
+                        extracted_mentions, mention_identities = _extract_mentions_from_commentary(
+                            c_elem, msg_external_id, record_table
+                        )
+                        for m_id in mention_identities:
+                            register_identity(m_id)
+                        msg_mentions.extend(extracted_mentions)
+                        all_mentions.extend(extracted_mentions)
+
+                attachments: list[NormalizedAttachment] = []
+                for vn, att_elem in _find_view_nodes(
+                    update_elem, {"feed-article", "feed-article-image"}, record_table
+                ):
+                    att_title = _extract_text_ordered(att_elem, record_table).strip() or _as_opt_str(
+                        _find_first_prop(att_elem, ("title",), record_table)
+                    )
+                    att_url = _as_opt_str(_find_first_prop(att_elem, ("url", "href"), record_table))
+                    att_img = _as_opt_str(_find_first_prop(att_elem, ("src", "imageUrl"), record_table))
+                    if att_title or att_url or att_img:
+                        attachments.append(
+                            NormalizedAttachment(
+                                kind=vn,
+                                title=att_title,
+                                url=att_url,
+                                image_url=att_img,
+                            )
+                        )
+
+                body_text = "\n\n".join(commentary_texts).strip()
+                if not conv_external_id or (not body_text and not attachments):
+                    continue
+                if conv_external_id in seen_conv_keys:
+                    continue
+                seen_conv_keys.add(conv_external_id)
+
+                assert msg_external_id is not None
+                msg = NormalizedMessage(
+                    external_id=msg_external_id,
+                    external_namespace="linkedin:post",
+                    content=body_text,
+                    message_type="feed_post",
+                    conversation_external_id=conv_external_id,
+                    author_external_id=author_identity.external_id if author_identity else None,
+                    author_namespace=(
+                        author_identity.external_namespace if author_identity else "linkedin:id"
+                    ),
+                    author_display_name=author_identity.display_name if author_identity else None,
+                    root_urn=root_urn,
+                    post_slug_url=post_slug_url,
+                    activity_urn=activity_urn,
+                    activity_id=activity_id,
+                    update_urn=update_urn,
+                    thread_urn=thread_urn,
+                    relative_timestamp=relative_ts,
+                    attachments=tuple(attachments),
+                    mentions=tuple(msg_mentions),
+                )
+
+                subject_preview = (body_text.splitlines()[0][:80] if body_text else None) or post_slug_url
+                participants = (
+                    (author_identity.external_id,) if author_identity is not None else ()
+                )
+                conversations.append(
+                    NormalizedConversation(
+                        external_id=conv_external_id,
+                        external_namespace="linkedin:thread",
+                        subject=subject_preview,
+                        thread_urn=thread_urn,
+                        activity_id=activity_id,
+                        root_urn=root_urn,
+                        post_slug_url=post_slug_url,
+                        participant_external_ids=participants,
+                        messages=(msg,),
+                    )
+                )
+
+        if not scripts:
+            warnings.append("No __como_rehydration__ script blocks found in HTML.")
+        if saw_notification_chrome:
+            warnings.append(
+                "Observed notification badge/navigation chrome only; no Notification records created."
+            )
+        if saw_event_nav:
+            warnings.append(
+                "Observed nav-more-events navigation control only; no Event records created."
+            )
+
+        return NormalizedBundle(
+            platform=platform,
+            connections=tuple(connections.values()),
+            identities=tuple(identities.values()),
+            people=tuple(people.values()),
+            conversations=tuple(conversations),
+            mentions=tuple(all_mentions),
+            notifications=(),
+            warnings=tuple(warnings),
+        )

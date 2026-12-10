@@ -14,6 +14,7 @@ Both Bash (`.sh`) and PowerShell (`.ps1`) versions are provided:
 - `./scripts/logs.sh` / `.\scripts\logs.ps1` — Stream container logs (pass `--no-follow` / `-NoFollow` to print and exit).
 - `./scripts/remove.sh` / `.\scripts\remove.ps1` — Stop and remove the container (pass `--rmi` / `-RemoveImage` to also remove the image; host data is preserved).
 - `python3 scripts/generate_schema_diagram.py` / `./scripts/generate-schema-diagram.sh` — Parse `infra/db/*.sql` and render a Graphviz ER diagram PNG to `documentation/schema-diagram.png` (requires Graphviz `dot`; pass `--help` for `--input`, `--output`, and `--dot-out`).
+- `./scripts/inspect-capture.sh` / `.\scripts\inspect-capture.ps1` — Dry-run `LinkedInNormalizer` against a captured `.html` file (and auto-detected `.frames.json` sidecar) and print extracted canonical entities without writing to a database.
 
 Pass `--help` (Bash) or `-Help` (PowerShell) to any script for all supported options.
 

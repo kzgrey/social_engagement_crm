@@ -83,8 +83,8 @@ For the initial LinkedIn desktop workflow:
 
 1. Chrome runs with an authenticated client session.
 2. Browser automation navigates through the relevant conversations, messages, notifications, or other accessible content.
-3. A Chrome extension captures the relevant platform-native data and transmits it to the receiving system.
-4. The receiving system durably accepts the capture and acknowledges receipt.
+3. A Chrome extension captures the relevant platform-native data across the top document and loaded embedded `<iframe>` documents (`allFrames: true`) and transmits it to the receiving system (default client timeout `120000` ms, max `600000` ms).
+4. The receiving system durably accepts the capture (up to `500 MiB` default `DEFAULT_MAX_BODY_BYTES`, writing an inlined `.html` file alongside `_frame-<id>.html` and `.frames.json` sidecar files when iframes are present) and acknowledges receipt.
 
 Browser automation and the Chrome extension are cooperating parts of the Collector. Other platforms may use supported APIs, webhooks, or other authorized collection mechanisms instead of browser automation.
 
@@ -123,6 +123,16 @@ Its responsibilities are to:
 A logical record or event describing a successfully committed canonical mutation. Suggested fields are `changeId`, `entityType`, `entityId`, `operation`, `revision`, `captureId`, and `occurredAt`. Operations can include creation, update, and confirmed source deletion. A capture can produce zero or more changes; an unchanged record should not produce a new mutation merely because it was captured again.
 
 This contract describes changes to persisted canonical data, not the raw-to-canonical conversion code itself. Downstream components can retrieve the canonical entity by ID rather than requiring a full entity payload in every change event.
+
+For LinkedIn HTML captures, `LinkedInNormalizer` (`services/ingestor/src/kass_ingestor/normalizers/linkedin.py`) parses both structured JSON payloads and captured HTML documents (including `meta[name="como-t"]`, serialized React/Como components inside `window.__como_rehydration__.push(...)` matched by `props.viewTrackingSpecs.viewName`, and inlined/sidecar iframes). A dry-run CLI (`python3 -m kass_ingestor.cli` / `scripts/inspect-capture.sh`) extracts and prints the normalized entities from a captured `.html` file without writing to the database.
+
+Current LinkedIn HTML extraction rules and verified coverage:
+
+- **Platform & Connection:** `meta[name="como-t"]` provides platform application metadata; `identity-module` and `identity-self-profile` (`viewerProfileId`, `currentUserNonIterableProfileId`) identify the active `PlatformConnection`.
+- **PlatformIdentity & Person:** `identity-self-profile`, `feed-actor*`, `feed-header-*`, and mention navigation payloads distinguish personal (`/in/`) from organization (`/company/`) identities and keep native profile IDs, URNs, and vanity names separate; `Person` candidates are never created for organizations or merged solely on matching display names.
+- **Public discussions (`feed-full-update`):** Mapped to `Conversation` (`threadUrn`, `activityId`, `rootUrn`, `postSlugUrl`), `Message` (`feed-commentary`, `feed-article*`, relative timestamps preserved as relative), and author `ConversationParticipant` (`feed-actor` only, excluding header reaction actors or mentions).
+- **Mentions (`feed-commentary` → `text-attr-*`):** Emitted only when an explicit entity navigation/action target (e.g., `action.tracking.actionType = "viewCompany"` or `/in/` / `/company/` target) is present, never from plain styling or generic hyperlinks alone.
+- **Unverified in initial public feed sample:** Private direct-message threads/participants (`navigation-messaging` is navigation only), individual `Notification` records (`navigation-notifications`, `BADGE_NOTIFICATIONS`, and `[data-testid="toasts-title"]` are chrome/counts only), and `Event` records (`nav-more-events` is navigation only). Do not fabricate missing entities from UI controls or counts.
 
 ### 4.3 Enricher — Enrichment
 
@@ -374,14 +384,14 @@ A suggested first vertical slice:
 
 ## 11. Resume here: current decisions and open work
 
-The architectural vocabulary, microservices directory structure, shared contract packages, and initial stage service scaffolds are established. In the current repository, the Collector Chrome extension and Node.js capture receiver POC are implemented, along with Python boundary contracts and core in-memory pipeline scaffolds/tests for `ingestor`, `enricher`, and `publisher`; full PostgreSQL persistence, Playwright browser automation, LLM enrichment adapters, and live Monday.com integration remain to be wired.
+The architectural vocabulary, microservices directory structure, shared contract packages, and initial stage service scaffolds are established. In the current repository, the Collector Chrome extension (with all-frames iframe capture) and Node.js capture receiver POC (500 MiB default body limit, inlined + sidecar frame persistence) are implemented, along with Python boundary contracts, the `LinkedInNormalizer` (`__como_rehydration__` + `como-t` HTML extraction and structured JSON), a dry-run capture inspection CLI (`kass_ingestor.cli`), and core in-memory pipeline scaffolds/tests for `ingestor`, `enricher`, and `publisher`. Full PostgreSQL persistence, Playwright browser automation, LLM enrichment adapters, and live Monday.com integration remain to be wired.
 
 **Agreed direction:** Four-stage Synchronization Pipeline (Collector, Ingestor, Enricher, Publisher) structured as microservices under `services/` with shared Python `packages/`; Python 3.12+ (`uv`, FastAPI, SQLAlchemy/PostgreSQL, Playwright) for backend pipeline services alongside the Manifest V3 Chrome extension and Node.js capture receiver; platform-independent canonical schema; preservation of native IDs; separate Person and PlatformIdentity; idempotent ingestion; platform-specific SyncCheckpoint; multiple intentions per Conversation; separate source and enriched data; Monday.com as the staff-facing destination and intended intention configuration authority.
 
 **Immediate next steps:**
 
 1. Inspect the client's existing Monday.com boards and intention-related configuration before selecting final mappings or creating new boards.
-2. Inspect real LinkedIn captures to establish available native IDs, object types, relationships, pagination or traversal behavior, and the actual checkpoint strategy.
+2. Capture and inspect real LinkedIn Messaging, Notification, and Event HTML views using `scripts/inspect-capture.sh` to verify private-message, notification, and event `__como_rehydration__` node names (the initial public-feed sample only contained skeleton/navigation chrome for those views).
 3. Wire `services/collector/receiver` to emit durable `RawCapture` envelopes into `services/ingestor` backed by PostgreSQL (`infra/db/001_initial_schema.sql`) and prove end-to-end deduplication before expanding AI enrichment or publishing functionality.
 
 **Open design questions and dependencies:**

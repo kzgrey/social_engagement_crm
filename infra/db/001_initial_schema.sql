@@ -31,9 +31,18 @@ CREATE TABLE IF NOT EXISTS canonical.platform_identities (
     id TEXT PRIMARY KEY,
     platform_id TEXT NOT NULL REFERENCES canonical.platforms(id),
     person_id TEXT REFERENCES canonical.people(id),
+    identity_type TEXT NOT NULL DEFAULT 'person',
     username TEXT,
+    vanity_name TEXT,
     display_name TEXT,
     profile_url TEXT
+);
+
+CREATE TABLE IF NOT EXISTS canonical.platform_connections (
+    id TEXT PRIMARY KEY,
+    platform_id TEXT NOT NULL REFERENCES canonical.platforms(id),
+    account_identity_id TEXT NOT NULL REFERENCES canonical.platform_identities(id),
+    credential_ref TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS canonical.conversations (
@@ -43,6 +52,12 @@ CREATE TABLE IF NOT EXISTS canonical.conversations (
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS canonical.conversation_participants (
+    conversation_id TEXT NOT NULL REFERENCES canonical.conversations(id),
+    platform_identity_id TEXT NOT NULL REFERENCES canonical.platform_identities(id),
+    PRIMARY KEY (conversation_id, platform_identity_id)
 );
 
 CREATE TABLE IF NOT EXISTS canonical.messages (
@@ -55,6 +70,25 @@ CREATE TABLE IF NOT EXISTS canonical.messages (
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS canonical.mentions (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL REFERENCES canonical.messages(id),
+    mentioned_identity_id TEXT REFERENCES canonical.platform_identities(id),
+    mention_text TEXT,
+    is_explicit_link BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS canonical.notifications (
+    id TEXT PRIMARY KEY,
+    recipient_identity_id TEXT NOT NULL REFERENCES canonical.platform_identities(id),
+    type TEXT NOT NULL,
+    related_object_type TEXT,
+    related_object_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    read_at TIMESTAMPTZ
 );
 
 CREATE TABLE IF NOT EXISTS canonical.external_references (

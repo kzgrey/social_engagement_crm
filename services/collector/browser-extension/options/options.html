@@ -61,7 +61,7 @@
             Request timeout (ms) <span class="required-mark" aria-hidden="true">*</span>
           </label>
           <span id="timeout-ms-hint" class="hint">
-            Between 500 and 120000 milliseconds (default: 10000).
+            Between 500 and 600000 milliseconds (default: 120000).
           </span>
           <input
             type="text"
@@ -72,10 +72,10 @@
             pattern="\d{3,6}"
             aria-describedby="timeout-ms-hint"
             data-error="timeout-ms-error"
-            placeholder="10000"
+            placeholder="120000"
           >
           <div id="timeout-ms-error" class="error-msg">
-            <span role="img" aria-label="Error">⚠</span> Enter a timeout in milliseconds between 500 and 120000.
+            <span role="img" aria-label="Error">⚠</span> Enter a timeout in milliseconds between 500 and 600000.
           </div>
         </div>
       </fieldset>

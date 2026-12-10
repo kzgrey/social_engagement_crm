@@ -41,7 +41,7 @@ class IngestorService:
             )
 
         try:
-            normalized_conversations = normalizer.normalize(capture)
+            bundle = normalizer.normalize(capture)
         except ValueError as exc:
             reason = str(exc)
             self.repository.quarantine(capture.capture_id, reason)
@@ -53,7 +53,42 @@ class IngestorService:
             )
 
         changes: list[CanonicalChange] = []
-        for norm_conv in normalized_conversations:
+        identity_map: dict[tuple[str, str], str] = {}
+        identity_by_ext_id: dict[str, str] = {}
+
+        for norm_id in bundle.identities:
+            persisted_id = self.repository.upsert_identity(
+                platform_id=capture.platform_id,
+                external_namespace=norm_id.external_namespace,
+                external_id=norm_id.external_id,
+                display_name=norm_id.display_name,
+                identity_type=norm_id.identity_type,
+                vanity_name=norm_id.vanity_name,
+                profile_url=norm_id.profile_url,
+                username=norm_id.native_profile_id,
+            )
+            identity_map[(norm_id.external_namespace, norm_id.external_id)] = persisted_id.id
+            identity_by_ext_id[norm_id.external_id] = persisted_id.id
+
+        for norm_conn in bundle.connections:
+            acct_id = norm_conn.account_identity_external_id or norm_conn.external_id
+            acct_internal_id = identity_by_ext_id.get(acct_id)
+            if acct_internal_id is None:
+                acct_internal_id = self.repository.upsert_identity(
+                    platform_id=capture.platform_id,
+                    external_namespace="linkedin:id",
+                    external_id=acct_id,
+                    display_name=None,
+                ).id
+                identity_by_ext_id[acct_id] = acct_internal_id
+            self.repository.upsert_connection(
+                platform_id=capture.platform_id,
+                external_namespace=norm_conn.external_namespace,
+                external_id=norm_conn.external_id,
+                account_identity_id=acct_internal_id,
+            )
+
+        for norm_conv in bundle.conversations:
             conv, conv_change = self.repository.upsert_conversation(
                 platform_id=capture.platform_id,
                 external_namespace=norm_conv.external_namespace,
@@ -64,18 +99,27 @@ class IngestorService:
             if conv_change is not None:
                 changes.append(conv_change)
 
+            for participant_ext_id in norm_conv.participant_external_ids:
+                p_id = identity_by_ext_id.get(participant_ext_id)
+                if p_id is not None:
+                    self.repository.upsert_participant(conv.id, p_id)
+
             for norm_msg in norm_conv.messages:
                 author_id = None
                 if norm_msg.author_external_id:
-                    identity = self.repository.upsert_identity(
-                        platform_id=capture.platform_id,
-                        external_namespace="linkedin:global",
-                        external_id=norm_msg.author_external_id,
-                        display_name=norm_msg.author_display_name,
-                    )
-                    author_id = identity.id
+                    author_id = identity_map.get(
+                        (norm_msg.author_namespace, norm_msg.author_external_id)
+                    ) or identity_by_ext_id.get(norm_msg.author_external_id)
+                    if author_id is None:
+                        author_id = self.repository.upsert_identity(
+                            platform_id=capture.platform_id,
+                            external_namespace=norm_msg.author_namespace,
+                            external_id=norm_msg.author_external_id,
+                            display_name=norm_msg.author_display_name,
+                        ).id
+                        identity_by_ext_id[norm_msg.author_external_id] = author_id
 
-                _, msg_change = self.repository.upsert_message(
+                msg, msg_change = self.repository.upsert_message(
                     platform_id=capture.platform_id,
                     external_namespace=norm_msg.external_namespace,
                     external_id=norm_msg.external_id,
@@ -87,5 +131,49 @@ class IngestorService:
                 )
                 if msg_change is not None:
                     changes.append(msg_change)
+
+                for norm_mention in norm_msg.mentions:
+                    mentioned_id = None
+                    if norm_mention.target_identity_external_id:
+                        ns = norm_mention.target_identity_namespace or "linkedin:id"
+                        mentioned_id = identity_map.get(
+                            (ns, norm_mention.target_identity_external_id)
+                        ) or identity_by_ext_id.get(norm_mention.target_identity_external_id)
+                    _, mention_change = self.repository.upsert_mention(
+                        platform_id=capture.platform_id,
+                        external_namespace=norm_mention.external_namespace,
+                        external_id=norm_mention.external_id,
+                        message_id=msg.id,
+                        mentioned_identity_id=mentioned_id,
+                        mention_text=norm_mention.mention_text,
+                        is_explicit_link=norm_mention.is_explicit_link,
+                        capture_id=capture.capture_id,
+                    )
+                    if mention_change is not None:
+                        changes.append(mention_change)
+
+        for norm_notif in bundle.notifications:
+            recipient_id = identity_map.get(
+                (norm_notif.recipient_namespace, norm_notif.recipient_external_id)
+            ) or identity_by_ext_id.get(norm_notif.recipient_external_id)
+            if recipient_id is None:
+                recipient_id = self.repository.upsert_identity(
+                    platform_id=capture.platform_id,
+                    external_namespace=norm_notif.recipient_namespace,
+                    external_id=norm_notif.recipient_external_id,
+                    display_name=None,
+                ).id
+            _, notif_change = self.repository.upsert_notification(
+                platform_id=capture.platform_id,
+                external_namespace=norm_notif.external_namespace,
+                external_id=norm_notif.external_id,
+                recipient_identity_id=recipient_id,
+                notification_type=norm_notif.notification_type,
+                related_object_type=norm_notif.related_object_type,
+                related_object_id=norm_notif.related_object_external_id,
+                capture_id=capture.capture_id,
+            )
+            if notif_change is not None:
+                changes.append(notif_change)
 
         return IngestionResult(capture_id=capture.capture_id, changes=tuple(changes))
