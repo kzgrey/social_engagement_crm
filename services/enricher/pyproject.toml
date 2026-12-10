@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "kass-enricher"
 version = "0.1.0"
 description = "Synchronization Pipeline Stage 3: Intent classification, person resolution, event correlation, and reply drafting."
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
   "kass-contracts",
   "kass-canonical-model",

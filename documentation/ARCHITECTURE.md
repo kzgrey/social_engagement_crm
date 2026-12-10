@@ -61,14 +61,14 @@ Although the four stages describe a logical progression, they should not be impl
 
 | Component / Area | Repository Path | Technology Stack |
 |---|---|---|
-| **Shared boundary contracts** | `packages/contracts/` (`kass-contracts`) | Python 3.12+ (`uv` workspace, Pydantic-compatible contracts) |
-| **Canonical object model** | `packages/canonical-model/` (`kass-canonical-model`) | Python 3.12+ (`Entity`, `ExternalReference`, `SyncCheckpoint`, `PublishingReference`) |
+| **Shared boundary contracts** | `packages/contracts/` (`kass-contracts`) | Python 3.11+ (`uv` workspace, Pydantic-compatible contracts) |
+| **Canonical object model** | `packages/canonical-model/` (`kass-canonical-model`) | Python 3.11+ (`Entity`, `ExternalReference`, `SyncCheckpoint`, `PublishingReference`) |
 | **Collector — Extension** | `services/collector/browser-extension/` | Chrome Manifest V3 JavaScript |
 | **Collector — Capture Receiver** | `services/collector/receiver/` | Node.js (`>=20`, ESM) HTTP server + Docker |
-| **Collector — Automation & Platforms** | `services/collector/automation/` (`kass-collector-automation`) | Python 3.12+, Windows UI Automation (`uiautomation`), Win32 `SendInput`, stdlib `urllib` |
-| **Ingestor** | `services/ingestor/` (`kass-ingestor`) | Python 3.12+, FastAPI, SQLAlchemy 2.x, Alembic, PostgreSQL |
-| **Enricher** | `services/enricher/` (`kass-enricher`) | Python 3.12+, FastAPI, SQLAlchemy 2.x, `httpx`, AI/rule pipelines |
-| **Publisher** | `services/publisher/` (`kass-publisher`) | Python 3.12+, FastAPI, SQLAlchemy 2.x, `httpx` (Monday.com GraphQL & `Intent` sync) |
+| **Collector — Automation & Platforms** | `services/collector/automation/` (`kass-collector-automation`) | Python 3.11+, Windows UI Automation (`uiautomation`), Win32 `SendInput`, stdlib `urllib` |
+| **Ingestor** | `services/ingestor/` (`kass-ingestor`) | Python 3.11+, FastAPI, SQLAlchemy 2.x, Alembic, PostgreSQL |
+| **Enricher** | `services/enricher/` (`kass-enricher`) | Python 3.11+, FastAPI, SQLAlchemy 2.x, `httpx`, AI/rule pipelines |
+| **Publisher** | `services/publisher/` (`kass-publisher`) | Python 3.11+, FastAPI, SQLAlchemy 2.x, `httpx` (Monday.com GraphQL & `Intent` sync) |
 | **Infrastructure & Operations** | `infra/`, `scripts/` | Docker, Docker Compose, PostgreSQL 16 (per-stage schemas), Bash & PowerShell scripts |
 
 Note that `Configuration` (reading `Intent` definitions from Monday.com) is implemented within `services/publisher/` (`destinations/monday/`) rather than as a fifth microservice.
@@ -339,7 +339,7 @@ Implementation principles:
 7. **Version awareness:** Prevent older captures or stale enrichment results from blindly overwriting newer state. Where a source lacks reliable version metadata, define a platform-specific reconciliation policy.
 8. **Privacy and access:** Protect captured client communications and restrict access. Keep credentials outside payloads, logs, and source control. Establish retention and authorized collection rules before production use.
 
-The repository standardizes on **Python 3.12+** (`uv` workspace, FastAPI, SQLAlchemy/Alembic, Pydantic contracts, Playwright) for the backend pipeline services (`collector/automation`, `ingestor`, `enricher`, `publisher`), **PostgreSQL** (with separate schemas for `collector`, `canonical`, `enrichment`, and `publishing`), and **Chrome Manifest V3 / Node.js** for the initial Collector browser extension and capture receiver POC. Event delivery transport/queueing, capture retention periods, exact retry policies, and production deployment topology remain implementation decisions. The component names and responsibilities do not depend on those choices.
+The repository standardizes on **Python 3.11+** (`uv` workspace, FastAPI, SQLAlchemy/Alembic, Pydantic contracts, plus Windows UIA / Win32 native input for desktop Chrome automation) for the backend pipeline services (`collector/automation`, `ingestor`, `enricher`, `publisher`), **PostgreSQL** (with separate schemas for `collector`, `canonical`, `enrichment`, and `publishing`), and **Chrome Manifest V3 / Node.js** for the initial Collector browser extension and capture receiver POC. Event delivery transport/queueing, capture retention periods, exact retry policies, and production deployment topology remain implementation decisions. The component names and responsibilities do not depend on those choices.
 
 ## 10. Work-item methodology
 
@@ -388,7 +388,7 @@ A suggested first vertical slice:
 
 The architectural vocabulary, microservices directory structure, shared contract packages, and initial stage service scaffolds are established. In the current repository, the Collector Chrome extension (with all-frames iframe capture, scoped single-conversation capture, and silent `Ctrl+Shift+Y` `chrome.commands` shortcut), Node.js capture receiver POC (500 MiB default body limit, inlined + sidecar frame persistence, `GET /captures/latest` confirmation endpoint), and Windows native Collector walker (`services/collector/automation/` using UIA + humanized Win32 `SendInput` + `JsonFileCheckpointStore`) are implemented, along with Python boundary contracts, the `LinkedInNormalizer` (`__como_rehydration__` + `como-t` HTML extraction and structured JSON), a dry-run capture inspection CLI (`kass_ingestor.cli`), and core in-memory pipeline scaffolds/tests for `ingestor`, `enricher`, and `publisher`. Full PostgreSQL persistence, LLM enrichment adapters, and live Monday.com integration remain to be wired.
 
-**Agreed direction:** Four-stage Synchronization Pipeline (Collector, Ingestor, Enricher, Publisher) structured as microservices under `services/` with shared Python `packages/`; Python 3.12+ (`uv`, FastAPI, SQLAlchemy/PostgreSQL, plus Windows UIA / Win32 native input for real desktop Chrome automation) for backend pipeline services alongside the Manifest V3 Chrome extension and Node.js capture receiver; platform-independent canonical schema; preservation of native IDs; separate Person and PlatformIdentity; idempotent ingestion; platform-specific SyncCheckpoint; multiple intentions per Conversation; separate source and enriched data; Monday.com as the staff-facing destination and intended intention configuration authority.
+**Agreed direction:** Four-stage Synchronization Pipeline (Collector, Ingestor, Enricher, Publisher) structured as microservices under `services/` with shared Python `packages/`; Python 3.11+ (`uv`, FastAPI, SQLAlchemy/PostgreSQL, plus Windows UIA / Win32 native input for real desktop Chrome automation) for backend pipeline services alongside the Manifest V3 Chrome extension and Node.js capture receiver; platform-independent canonical schema; preservation of native IDs; separate Person and PlatformIdentity; idempotent ingestion; platform-specific SyncCheckpoint; multiple intentions per Conversation; separate source and enriched data; Monday.com as the staff-facing destination and intended intention configuration authority.
 
 **Immediate next steps:**
 

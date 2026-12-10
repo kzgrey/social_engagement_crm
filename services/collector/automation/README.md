@@ -60,7 +60,7 @@ LinkedIn Messaging loads an embedded `interop-iframe` that runs Google reCAPTCHA
 ### Prerequisites
 
 - **Google Chrome on Windows** (standard desktop installation—not Playwright's Chromium).
-- **Python 3.12+** installed natively on **Windows** (with `python` in your Windows `PATH`).
+- **Python 3.11+** installed natively on **Windows** (with `python` in your Windows `PATH`).
   > **Important:** Run `.\scripts\walk-linkedin-conversations.ps1` from **Windows PowerShell** on the Windows host, **not** inside WSL Linux. Windows UI Automation and Win32 `SendInput` must execute in the same Windows desktop session as `chrome.exe`.
 - **Docker Desktop / Node.js** running the Capture Receiver so `http://127.0.0.1:8787` is reachable from Windows PowerShell.
 
@@ -84,14 +84,13 @@ Confirm `http://127.0.0.1:8787/captures/latest` returns HTTP `200` (with `captur
 
 ### 3. Install Python Dependencies on Windows
 
-From the repository root in Windows PowerShell:
+Run the setup script from the repository root in Windows PowerShell (creates `.venv`, activates it, upgrades `pip`, and installs `packages\contracts`, `packages\canonical-model`, and `services\collector\automation`):
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -e .\packages\contracts -e .\packages\canonical-model -e .\services\collector\automation
+.\scripts\setup-collector-automation.ps1
 ```
+
+(Dot-source `. .\scripts\setup-collector-automation.ps1` if you also want `.venv` left active in your current shell; `.\scripts\walk-linkedin-conversations.ps1` automatically uses `.venv\Scripts\python.exe` if present.)
 
 > **Note:** On non-Windows hosts (`Linux`/`macOS`), `uiautomation` is automatically skipped by environment markers (`sys_platform == 'win32'`) while all pure-Python tests still run.
 

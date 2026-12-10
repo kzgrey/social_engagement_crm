@@ -2,7 +2,7 @@
 name = "social-engagement-crm"
 version = "0.1.0"
 description = "Kass Project — Synchronization Pipeline microservices workspace"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = []
 
 [tool.uv.workspace]
@@ -31,4 +31,4 @@ testpaths = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py311"

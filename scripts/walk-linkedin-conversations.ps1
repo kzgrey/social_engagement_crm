@@ -20,13 +20,27 @@ if ($env:PYTHONPATH) {
   $env:PYTHONPATH = $Joined
 }
 
-$pyCmd = Get-Command python -ErrorAction SilentlyContinue
-if (-not $pyCmd) {
-  $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue
-}
-if (-not $pyCmd) {
-  throw "Error: 'python' (or 'python3') not found on PATH."
+$VenvWinPython = Join-Path $RepoRoot '.venv\Scripts\python.exe'
+$VenvPosixPython = Join-Path $RepoRoot '.venv\bin\python'
+
+$pySource = $null
+if (Test-Path $VenvWinPython) {
+  $pySource = $VenvWinPython
+} elseif (Test-Path $VenvPosixPython) {
+  $pySource = $VenvPosixPython
+} else {
+  $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $pyCmd) {
+    $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue
+  }
+  if ($pyCmd) {
+    $pySource = $pyCmd.Source
+  }
 }
 
-& $pyCmd.Source -m kass_collector_automation.cli @CliArgs
+if (-not $pySource) {
+  throw "Error: Python not found. Run .\scripts\setup-collector-automation.ps1 or ensure 'python' is on PATH."
+}
+
+& $pySource -m kass_collector_automation.cli @CliArgs
 exit $LASTEXITCODE

@@ -43,6 +43,7 @@ Or via Docker (`scripts/README.md`):
 On Windows with standard Google Chrome open to LinkedIn Messaging, install dependencies and run the native OS mouse walker (see [services/collector/automation/README.md](services/collector/automation/README.md) for full Windows setup instructions):
 
 ```powershell
+.\scripts\setup-collector-automation.ps1
 .\scripts\walk-linkedin-conversations.ps1 --dry-run
 .\scripts\walk-linkedin-conversations.ps1 --max-conversations 10
 ```
