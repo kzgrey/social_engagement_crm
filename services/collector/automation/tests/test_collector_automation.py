@@ -23,6 +23,7 @@ from kass_collector_automation.receiver_client import CaptureReceipt
 from kass_collector_automation.windows_chrome_uia import (
     ConversationRow,
     MessagingSnapshot,
+    WindowsChromeMessagingUIA,
     clean_conversation_row_title,
 )
 from kass_contracts import RawCapture
@@ -309,6 +310,87 @@ class CollectorAutomationTestCase(unittest.TestCase):
         )
         with self.assertRaises(FailsafeAbortError):
             walker.run(log=lambda _: None)
+
+    def test_windows_chrome_uia_inspects_document_tree_without_walktree(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left = left
+                self.top = top
+                self.right = right
+                self.bottom = bottom
+
+        class _Node:
+            def __init__(
+                self,
+                *,
+                class_name: str = "Pane",
+                name: str = "",
+                control_type: str = "PaneControl",
+                rect: _Rect | None = None,
+                is_offscreen: bool = False,
+                children: list[_Node] | None = None,
+            ) -> None:
+                self.ClassName = class_name
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self.IsOffscreen = is_offscreen
+                self._children = list(children or [])
+
+            def GetChildren(self) -> list[_Node]:
+                return list(self._children)
+
+            def SetActive(self) -> None:
+                pass
+
+            def SetFocus(self) -> None:
+                pass
+
+        row_active = _Node(
+            name="Alice . Active conversation . Press return to go to conversation details",
+            control_type="GroupControl",
+            rect=_Rect(100, 200, 420, 280),
+        )
+        row_next = _Node(
+            name="Bob . Press return to go to conversation details",
+            control_type="GroupControl",
+            rect=_Rect(100, 285, 420, 365),
+        )
+        row_offscreen = _Node(
+            name="Offscreen . Press return to go to conversation details",
+            control_type="GroupControl",
+            rect=_Rect(100, 900, 420, 980),
+            is_offscreen=True,
+        )
+        doc = _Node(control_type="DocumentControl", children=[row_next, row_active, row_offscreen])
+        chrome_linkedin = _Node(
+            class_name="Chrome_WidgetWin_1",
+            name="Messaging | LinkedIn - Google Chrome",
+            children=[_Node(children=[doc])],
+        )
+        chrome_devtools = _Node(
+            class_name="Chrome_WidgetWin_1",
+            name="DevTools - LinkedIn - Google Chrome",
+            children=[],
+        )
+        chrome_other = _Node(
+            class_name="Chrome_WidgetWin_1",
+            name="New Tab - Google Chrome",
+            children=[],
+        )
+        desktop = _Node(children=[chrome_devtools, chrome_other, chrome_linkedin])
+
+        class _FakeAuto:
+            def GetRootControl(self) -> _Node:
+                return desktop
+
+        uia = WindowsChromeMessagingUIA(_auto=_FakeAuto())
+        self.assertEqual(uia.focus_chrome_window(), "Messaging | LinkedIn - Google Chrome")
+        snap = uia.inspect_messaging()
+        self.assertEqual(snap.window_title, "Messaging | LinkedIn - Google Chrome")
+        self.assertEqual([r.title for r in snap.rows], ["Alice", "Bob"])
+        self.assertEqual(snap.active_index, 0)
+        self.assertEqual(snap.list_rect, ScreenRect(100, 200, 420, 365))
 
 
 if __name__ == "__main__":

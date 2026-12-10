@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import re
 import sys
-from typing import Optional, Protocol
+from typing import Any, Iterator, Optional, Protocol
 
 from kass_collector_automation.mouse import ScreenRect
 
@@ -47,19 +48,60 @@ def clean_conversation_row_title(raw_name: str) -> str:
     return text.strip(" .")
 
 
+def _iter_controls(
+    root: Any,
+    *,
+    max_depth: Optional[int] = None,
+    max_nodes: Optional[int] = None,
+) -> Iterator[Any]:
+    """Breadth-first traversal of a UIA control tree using GetChildren()."""
+    queue: deque[tuple[Any, int]] = deque()
+    try:
+        initial_children = root.GetChildren() or ()
+    except Exception:
+        initial_children = ()
+    for child in initial_children:
+        queue.append((child, 1))
+
+    visited = 0
+    while queue:
+        ctrl, depth = queue.popleft()
+        visited += 1
+        if max_nodes is not None and visited > max_nodes:
+            break
+        yield ctrl
+        if max_depth is not None and depth >= max_depth:
+            continue
+        try:
+            children = ctrl.GetChildren() or ()
+        except Exception:
+            children = ()
+        for child in children:
+            queue.append((child, depth + 1))
+
+
 class WindowsChromeMessagingUIA:
     """Reads live Google Chrome LinkedIn Messaging layout using Windows UI Automation."""
 
-    def __init__(self, *, window_title_hint: str = "LinkedIn", max_walk_nodes: int = 3500) -> None:
-        if sys.platform != "win32":
-            raise RuntimeError("WindowsChromeMessagingUIA is only supported on Windows.")
-        try:
-            import uiautomation as auto  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError(
-                "Missing 'uiautomation' package. Install with: pip install uiautomation"
-            ) from exc
-        self._auto = auto
+    def __init__(
+        self,
+        *,
+        window_title_hint: str = "LinkedIn",
+        max_walk_nodes: int = 6000,
+        _auto: Any = None,
+    ) -> None:
+        if _auto is not None:
+            self._auto = _auto
+        else:
+            if sys.platform != "win32":
+                raise RuntimeError("WindowsChromeMessagingUIA is only supported on Windows.")
+            try:
+                import uiautomation as auto  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Missing 'uiautomation' package. Install with: pip install uiautomation"
+                ) from exc
+            self._auto = auto
         self.window_title_hint = window_title_hint.lower()
         self.max_walk_nodes = max_walk_nodes
 
@@ -100,30 +142,30 @@ class WindowsChromeMessagingUIA:
         win_title = str(win.Name or "Google Chrome")
 
         doc_root = None
-        for ctrl, depth in self._auto.WalkTree(win, getChildren=lambda c: c.GetChildren(), includeTop=False):
-            if depth > 6:
+        for ctrl in _iter_controls(win, max_depth=8, max_nodes=800):
+            try:
+                if getattr(ctrl, "ControlTypeName", None) == "DocumentControl":
+                    doc_root = ctrl
+                    break
+            except Exception:
                 continue
-            if ctrl.ControlTypeName == "DocumentControl":
-                doc_root = ctrl
-                break
 
         search_root = doc_root or win
         rows: list[ConversationRow] = []
         seen_rects: set[tuple[int, int, int, int]] = set()
-        visited = 0
 
-        for ctrl, _depth in self._auto.WalkTree(
-            search_root, getChildren=lambda c: c.GetChildren(), includeTop=False
-        ):
-            visited += 1
-            if visited > self.max_walk_nodes:
-                break
-
-            name = (ctrl.Name or "").strip()
+        for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
+            try:
+                name = (ctrl.Name or "").strip()
+            except Exception:
+                continue
             if not name or _DETAILS_MARKER.lower() not in name.lower():
                 continue
 
-            rect_obj = ctrl.BoundingRectangle
+            try:
+                rect_obj = ctrl.BoundingRectangle
+            except Exception:
+                continue
             if rect_obj is None:
                 continue
             rect = ScreenRect(
@@ -134,8 +176,11 @@ class WindowsChromeMessagingUIA:
             )
             if rect.width < 80 or rect.height < 30:
                 continue
-            if getattr(ctrl, "IsOffscreen", False):
-                continue
+            try:
+                if getattr(ctrl, "IsOffscreen", False):
+                    continue
+            except Exception:
+                pass
 
             rect_key = (rect.left, rect.top, rect.right, rect.bottom)
             if rect_key in seen_rects:
