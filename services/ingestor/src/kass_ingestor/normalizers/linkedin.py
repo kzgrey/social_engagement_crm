@@ -163,17 +163,58 @@ def _split_top_level_args(arg_str: str) -> list[str]:
     return args
 
 
+def _unescape_js_string(raw: str) -> str:
+    """Decode a single- or double-quoted JS string literal into a Python str."""
+    out: list[str] = []
+    i = 1
+    end = len(raw) - 1
+    simple = {
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "b": "\b",
+        "f": "\f",
+        "'": "'",
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+    }
+    while i < end:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < end:
+            nxt = raw[i + 1]
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+            if nxt == "u" and i + 5 < end:
+                try:
+                    out.append(chr(int(raw[i + 2 : i + 6], 16)))
+                    i += 6
+                    continue
+                except ValueError:
+                    pass
+            if nxt == "x" and i + 3 < end:
+                try:
+                    out.append(chr(int(raw[i + 2 : i + 4], 16)))
+                    i += 4
+                    continue
+                except ValueError:
+                    pass
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _try_parse_json_or_rsc_chunk(raw: str, record_table: dict[str, Any]) -> Any:
     raw = raw.strip()
     if not raw:
         return None
+    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        return _decode_string_payload(_unescape_js_string(raw), record_table)
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
-        # Handle single-quoted JS string literal wrapping JSON/RSC lines
-        if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
-            inner = raw[1:-1].replace("\\'", "'").replace("\\\\", "\\")
-            return _decode_string_payload(inner, record_table)
         return None
     return _expand_embedded_strings(parsed, record_table)
 
@@ -186,18 +227,26 @@ def _decode_string_payload(text: str, record_table: dict[str, Any]) -> Any:
         except json.JSONDecodeError:
             pass
 
-    # Check for RSC line-indexed chunks like "1a:[\"$\",\"div\",null,{...}]\n1b:..."
+    # Parse RSC line-indexed chunks like "1a:[\"$\",\"div\",null,{...}]" or "2:I[...]"
     decoded_lines: list[Any] = []
     for line in text.splitlines():
-        line_match = re.match(r"^([A-Za-z0-9_:-]+):(.*)$", line.strip())
+        line_match = re.match(r"^([A-Za-z0-9_:-]+):([A-Z]*)(.*)$", line.strip())
         if not line_match:
             continue
-        rec_id, payload_part = line_match.group(1), line_match.group(2).strip()
-        if payload_part.startswith(("[", "{", '"')):
+        rec_id, rec_tag, payload_part = (
+            line_match.group(1),
+            line_match.group(2),
+            line_match.group(3).strip(),
+        )
+        if not payload_part:
+            continue
+        if payload_part.startswith(("[", "{", '"')) or payload_part in ("true", "false", "null"):
             try:
                 val = json.loads(payload_part)
-                record_table[rec_id] = val
-                decoded_lines.append(val)
+                # Keep rendered component/data records (skip module import metadata tag "I")
+                if rec_tag != "I":
+                    record_table[rec_id] = val
+                    decoded_lines.append(val)
             except json.JSONDecodeError:
                 continue
     return decoded_lines if decoded_lines else text
@@ -206,7 +255,9 @@ def _decode_string_payload(text: str, record_table: dict[str, Any]) -> Any:
 def _expand_embedded_strings(value: Any, record_table: dict[str, Any]) -> Any:
     if isinstance(value, str):
         stripped = value.strip()
-        if stripped.startswith(("[", "{")) or re.match(r"^[A-Za-z0-9_:-]+:[\[{\"']", stripped):
+        if stripped.startswith(("[", "{")) or re.match(
+            r"^[A-Za-z0-9_:-]+:[A-Z]*[\[{\"']", stripped
+        ):
             return _decode_string_payload(value, record_table)
         return value
     if isinstance(value, list):
@@ -247,6 +298,27 @@ def _extract_rehydration_payloads(scripts: list[str]) -> tuple[list[Any], dict[s
 
 def _resolve_ref(value: Any, record_table: dict[str, Any], seen: set[str] | None = None) -> Any:
     if isinstance(value, str):
+        # Support property path refs like "$9c:props:children:props:viewTrackingSpecs"
+        if value.startswith("$") and ":" in value:
+            parts = value[1:].split(":")
+            root_id = parts[0].lstrip("L@")
+            if root_id in record_table:
+                visited = seen if seen is not None else set()
+                if value not in visited:
+                    visited.add(value)
+                    cur: Any = record_table[root_id]
+                    for part in parts[1:]:
+                        if part == "props" and _is_como_element(cur):
+                            cur = cur[3]
+                        elif isinstance(cur, dict) and part in cur:
+                            cur = cur[part]
+                        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+                            cur = cur[int(part)]
+                        else:
+                            cur = None
+                            break
+                    if cur is not None:
+                        return _resolve_ref(cur, record_table, visited)
         match = _RECORD_REF_RE.match(value)
         if match:
             ref_id = match.group(1)
@@ -297,6 +369,9 @@ def _walk_como_elements(
 
     if _is_como_element(node):
         yield node
+        comp_type = node[1]
+        if isinstance(comp_type, str) and _RECORD_REF_RE.match(comp_type):
+            yield from _walk_como_elements(comp_type, record_table, visited_ids)
         props = node[3]
         for v in props.values():
             yield from _walk_como_elements(v, record_table, visited_ids)
@@ -309,7 +384,12 @@ def _walk_como_elements(
 
 
 def _find_first_prop(
-    node: Any, prop_names: tuple[str, ...], record_table: dict[str, Any], visited: set[int] | None = None
+    node: Any,
+    prop_names: tuple[str, ...],
+    record_table: dict[str, Any],
+    visited: set[int] | None = None,
+    *,
+    scalar_only: bool = True,
 ) -> Any:
     if visited is None:
         visited = set()
@@ -323,14 +403,25 @@ def _find_first_prop(
     if isinstance(node, dict):
         for name in prop_names:
             if name in node and node[name] not in (None, ""):
-                return _resolve_ref(node[name], record_table)
+                val = _resolve_ref(node[name], record_table)
+                if not scalar_only or not isinstance(val, (dict, list, bool)):
+                    return val
+                nested = _find_first_prop(
+                    val, prop_names, record_table, visited, scalar_only=scalar_only
+                )
+                if nested is not None:
+                    return nested
         for val in node.values():
-            found = _find_first_prop(val, prop_names, record_table, visited)
+            found = _find_first_prop(
+                val, prop_names, record_table, visited, scalar_only=scalar_only
+            )
             if found is not None:
                 return found
     elif isinstance(node, list):
         for item in node:
-            found = _find_first_prop(item, prop_names, record_table, visited)
+            found = _find_first_prop(
+                item, prop_names, record_table, visited, scalar_only=scalar_only
+            )
             if found is not None:
                 return found
     return None
@@ -431,13 +522,16 @@ def _parse_como_t(como_t_values: list[str]) -> NormalizedPlatformMetadata:
         if isinstance(parsed_obj, dict):
             app_urn = app_urn or _as_opt_str(parsed_obj.get("applicationUrn"))
             app_id = app_id or _as_opt_str(parsed_obj.get("appId"))
-            service_name = service_name or _as_opt_str(parsed_obj.get("serviceName"))
+            service_name = service_name or _as_opt_str(
+                parsed_obj.get("serviceName") or parsed_obj.get("service")
+            )
             continue
 
         for key_name, attr in (
             ("applicationUrn", "applicationUrn"),
             ("appId", "appId"),
             ("serviceName", "serviceName"),
+            ("service", "serviceName"),
         ):
             m = re.search(rf"{key_name}\s*[:=]\s*[\"']?([^;,\s\"']+)", raw)
             if m:
@@ -496,6 +590,18 @@ def _classify_identity(
     return identity_type, vanity
 
 
+def _clean_action_label_name(label: Optional[str]) -> Optional[str]:
+    if not label:
+        return None
+    cleaned = label.strip()
+    cleaned = re.sub(r"^View\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^company:\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"[’']s?\s+(?:profile|company\s+page)$", "", cleaned, flags=re.IGNORECASE
+    )
+    return cleaned.strip() or label.strip()
+
+
 def _extract_identity_from_subtree(
     subtree: Any,
     record_table: dict[str, Any],
@@ -516,11 +622,11 @@ def _extract_identity_from_subtree(
     image_url = _as_opt_str(
         _find_first_prop(subtree, ("src", "imageUrl"), record_table)
     )
-    display_name = _as_opt_str(
+    explicit_name = _as_opt_str(
         _find_first_prop(subtree, ("displayName", "name", "actorName"), record_table)
-    ) or _as_opt_str(fallback_display_name)
-    if not display_name and action_label:
-        display_name = action_label
+    )
+    label_name = _clean_action_label_name(action_label)
+    display_name = explicit_name or label_name or _as_opt_str(fallback_display_name)
 
     identity_type, url_vanity = _classify_identity(
         url=url, entity_urn=entity_urn, action_type=action_type
@@ -611,7 +717,11 @@ def _extract_mentions_from_commentary(
         if target_identity is not None:
             identities.append(target_identity)
 
-        target_id = target_identity.external_id if target_identity else (target_url or mention_text)
+        target_id = (
+            target_identity.external_id
+            if target_identity
+            else (target_url or mention_text)
+        )
         mention_ext_id = f"{message_external_id}:{key}:{target_id}"
         dedup_key = (message_external_id, mention_ext_id)
         if dedup_key in seen_mentions:
@@ -863,8 +973,20 @@ class LinkedInNormalizer:
         # Track whether notification/event nav chrome was seen (must NOT fabricate entities)
         saw_notification_chrome = has_toasts_title
         saw_event_nav = False
+        discovered_viewer_id: Optional[str] = None
+        discovered_non_iter_id: Optional[str] = None
+        self_profile_identity: Optional[NormalizedIdentity] = None
 
         for root in payloads:
+            if discovered_viewer_id is None:
+                discovered_viewer_id = _as_opt_str(
+                    _find_first_prop(root, ("viewerProfileId",), record_table)
+                )
+            if discovered_non_iter_id is None:
+                discovered_non_iter_id = _as_opt_str(
+                    _find_first_prop(root, ("currentUserNonIterableProfileId",), record_table)
+                )
+
             # 1) PlatformConnection & self-profile identities
             for vn, elem in _find_view_nodes(
                 root, {"identity-module", "identity-self-profile"}, record_table
@@ -876,6 +998,8 @@ class LinkedInNormalizer:
                 self_identity = register_identity(
                     _extract_identity_from_subtree(elem, record_table)
                 )
+                if vn == "identity-self-profile" and self_identity is not None:
+                    self_profile_identity = self_identity
                 conn_id = viewer_id or non_iter_id
                 if conn_id and conn_id not in connections:
                     connections[conn_id] = NormalizedConnection(
@@ -987,6 +1111,7 @@ class LinkedInNormalizer:
                 )
                 commentary_texts: list[str] = []
                 msg_mentions: list[NormalizedMention] = []
+                seen_msg_mention_ids: set[str] = set()
                 for _, c_elem in commentary_nodes:
                     txt = _extract_text_ordered(c_elem, record_table).strip()
                     if txt:
@@ -997,8 +1122,12 @@ class LinkedInNormalizer:
                         )
                         for m_id in mention_identities:
                             register_identity(m_id)
-                        msg_mentions.extend(extracted_mentions)
-                        all_mentions.extend(extracted_mentions)
+                        for mention in extracted_mentions:
+                            if mention.external_id in seen_msg_mention_ids:
+                                continue
+                            seen_msg_mention_ids.add(mention.external_id)
+                            msg_mentions.append(mention)
+                            all_mentions.append(mention)
 
                 attachments: list[NormalizedAttachment] = []
                 for vn, att_elem in _find_view_nodes(
@@ -1066,6 +1195,23 @@ class LinkedInNormalizer:
                         messages=(msg,),
                     )
                 )
+
+        if not connections and (discovered_viewer_id or discovered_non_iter_id):
+            conn_id = discovered_viewer_id or discovered_non_iter_id
+            assert conn_id is not None
+            acct_id = (
+                self_profile_identity.external_id
+                if self_profile_identity is not None
+                else conn_id
+            )
+            connections[conn_id] = NormalizedConnection(
+                platform_id="linkedin",
+                external_id=conn_id,
+                external_namespace="linkedin:connection",
+                viewer_profile_id=discovered_viewer_id,
+                current_user_non_iterable_profile_id=discovered_non_iter_id,
+                account_identity_external_id=acct_id,
+            )
 
         if not scripts:
             warnings.append("No __como_rehydration__ script blocks found in HTML.")
