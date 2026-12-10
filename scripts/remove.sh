@@ -3,22 +3,23 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
-REMOVE_IMAGE=0
-CLI_CONTAINER_NAME=""
-CLI_IMAGE_NAME=""
+REMOVE_IMAGES=0
+REMOVE_VOLUMES=0
+CLI_ENV_FILE=""
 
 usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Stop and remove the DOM capture server Docker container.
-Host data in PROJECT_REPOSITORY_PATH is never deleted.
+Stop and remove all containers and networks for the Docker Compose deployment
+(${COMPOSE_PROJECT_NAME}).
+Host captures in PROJECT_REPOSITORY_PATH and the postgres_data volume are
+preserved by default (pass --volumes to also delete postgres_data).
 
 Options:
-  --rmi               Also remove the Docker image
-  --name <name>       Container name (default: kass-dom-capture-server)
-  --image <image:tag> Docker image name (default: kass-dom-capture-server:latest)
-  --env-file <path>   Path to .env file (default: services/collector/receiver/.env)
+  --rmi               Also remove locally built Compose images ('--rmi local')
+  --volumes           Also remove named Docker volumes (DELETES postgres_data!)
+  --env-file <path>   Path to receiver .env file (default: services/collector/receiver/.env)
   -h, --help          Show this help message
 EOF
 }
@@ -26,22 +27,16 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --rmi)
-      REMOVE_IMAGE=1
+      REMOVE_IMAGES=1
       shift
       ;;
-    --name)
-      [[ $# -lt 2 ]] && { echo "Error: --name requires a value" >&2; exit 1; }
-      CLI_CONTAINER_NAME="$2"
-      shift 2
-      ;;
-    --image)
-      [[ $# -lt 2 ]] && { echo "Error: --image requires a value" >&2; exit 1; }
-      CLI_IMAGE_NAME="$2"
-      shift 2
+    --volumes)
+      REMOVE_VOLUMES=1
+      shift
       ;;
     --env-file)
       [[ $# -lt 2 ]] && { echo "Error: --env-file requires a value" >&2; exit 1; }
-      ENV_FILE="$2"
+      CLI_ENV_FILE="$2"
       shift 2
       ;;
     -h|--help)
@@ -57,24 +52,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 require_docker
-init_config
-[[ -n "$CLI_CONTAINER_NAME" ]] && CONTAINER_NAME="$CLI_CONTAINER_NAME"
-[[ -n "$CLI_IMAGE_NAME" ]] && IMAGE_NAME="$CLI_IMAGE_NAME"
+load_stack_config "$CLI_ENV_FILE"
+export_stack_env 0
 
-if container_exists "$CONTAINER_NAME"; then
-  echo "Removing container '${CONTAINER_NAME}'..."
-  docker rm -f "$CONTAINER_NAME" >/dev/null
-  echo "Removed container '${CONTAINER_NAME}'."
-else
-  echo "Container '${CONTAINER_NAME}' does not exist."
-fi
+remove_legacy_standalone_container
 
-if [[ "$REMOVE_IMAGE" -eq 1 ]]; then
-  if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
-    echo "Removing image '${IMAGE_NAME}'..."
-    docker rmi "$IMAGE_NAME" >/dev/null
-    echo "Removed image '${IMAGE_NAME}'."
-  else
-    echo "Image '${IMAGE_NAME}' does not exist."
-  fi
-fi
+DOWN_ARGS=(-f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT_NAME" down)
+[[ "$REMOVE_IMAGES" -eq 1 ]] && DOWN_ARGS+=(--rmi local)
+[[ "$REMOVE_VOLUMES" -eq 1 ]] && DOWN_ARGS+=(--volumes)
+
+echo "Removing Compose stack '${COMPOSE_PROJECT_NAME}'..."
+docker compose "${DOWN_ARGS[@]}"
+echo "Compose stack '${COMPOSE_PROJECT_NAME}' removed."

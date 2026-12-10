@@ -3,76 +3,82 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
-CLI_CONTAINER_NAME=""
+CLI_ENV_FILE=""
+SERVICES=()
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [options]
+Usage: $(basename "$0") [options] [service...]
 
-Show status, port bindings, mount configuration, and health of the server container.
+Show container status, mounts, and health endpoints for the Docker Compose
+deployment (${COMPOSE_PROJECT_NAME}).
 
 Options:
-  --name <name>       Container name (default: kass-dom-capture-server)
-  --env-file <path>   Path to .env file (default: services/collector/receiver/.env)
+  --service <name>    Limit container listing to a specific Compose service (repeatable)
+  --env-file <path>   Path to receiver .env file (default: services/collector/receiver/.env)
   -h, --help          Show this help message
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --name)
-      [[ $# -lt 2 ]] && { echo "Error: --name requires a value" >&2; exit 1; }
-      CLI_CONTAINER_NAME="$2"
+    --service)
+      [[ $# -lt 2 ]] && { echo "Error: --service requires a value" >&2; exit 1; }
+      SERVICES+=("$2")
       shift 2
       ;;
     --env-file)
       [[ $# -lt 2 ]] && { echo "Error: --env-file requires a value" >&2; exit 1; }
-      ENV_FILE="$2"
+      CLI_ENV_FILE="$2"
       shift 2
       ;;
     -h|--help)
       usage
       exit 0
       ;;
-    *)
+    -*)
       echo "Error: Unknown option '$1'" >&2
       usage >&2
       exit 1
+      ;;
+    *)
+      SERVICES+=("$1")
+      shift
       ;;
   esac
 done
 
 require_docker
-init_config
-[[ -n "$CLI_CONTAINER_NAME" ]] && CONTAINER_NAME="$CLI_CONTAINER_NAME"
+load_stack_config "$CLI_ENV_FILE"
+export_stack_env 0
 
-if ! container_exists "$CONTAINER_NAME"; then
-  echo "Container '${CONTAINER_NAME}': not created"
+if ! compose_has_containers; then
+  echo "Compose stack '${COMPOSE_PROJECT_NAME}': not created (run ./scripts/start.sh)"
   exit 1
 fi
 
-STATE="$(docker inspect -f '{{.State.Status}}' "$CONTAINER_NAME")"
-HEALTH="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}n/a{{end}}' "$CONTAINER_NAME")"
-IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME")"
-MOUNTS="$(docker inspect -f '{{range .Mounts}}{{.Source}} -> {{.Destination}} ({{.Type}}){{"\n"}}{{end}}' "$CONTAINER_NAME")"
-PORTS="$(docker port "$CONTAINER_NAME" 2>/dev/null || true)"
+echo "Compose Stack : ${COMPOSE_PROJECT_NAME} (${COMPOSE_FILE})"
+echo "Captures Host : ${PROJECT_REPOSITORY_PATH}"
+echo ""
 
-echo "Container : ${CONTAINER_NAME}"
-echo "Image     : ${IMAGE}"
-echo "State     : ${STATE} (health: ${HEALTH})"
-if [[ -n "$PORTS" ]]; then
-  echo "Ports     :"
-  printf '  %s\n' "$PORTS"
+PS_ARGS=(-f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT_NAME" ps -a)
+if [[ ${#SERVICES[@]} -gt 0 ]]; then
+  PS_ARGS+=("${SERVICES[@]}")
 fi
-if [[ -n "$MOUNTS" ]]; then
-  echo "Mounts    :"
-  while IFS= read -r line; do
-    [[ -n "$line" ]] && echo "  $line"
-  done <<< "$MOUNTS"
-fi
+docker compose "${PS_ARGS[@]}"
 
-if [[ "$STATE" == "running" ]] && command -v curl >/dev/null 2>&1; then
-  echo "Health    :"
-  curl -fsS "http://${HOST}:${PORT}/health" 2>/dev/null || echo "  (unreachable on http://${HOST}:${PORT}/health)"
+if command -v curl >/dev/null 2>&1; then
+  echo ""
+  echo "Endpoint Checks:"
+  printf '  Capture Receiver (%s): ' "http://${HOST}:${PORT}/health"
+  curl -fsS "http://${HOST}:${PORT}/health" 2>/dev/null || printf '(unreachable)'
+  echo ""
+
+  printf '  Ingestor Health  (%s): ' "http://127.0.0.1:${INGESTOR_PORT}/health"
+  curl -fsS "http://127.0.0.1:${INGESTOR_PORT}/health" 2>/dev/null || printf '(unreachable)'
+  echo ""
+
+  printf '  Ingestor Stats   (%s): ' "http://127.0.0.1:${INGESTOR_PORT}/stats"
+  curl -fsS "http://127.0.0.1:${INGESTOR_PORT}/stats" 2>/dev/null || printf '(unreachable)'
   echo ""
 fi

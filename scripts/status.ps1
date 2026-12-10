@@ -1,8 +1,10 @@
 [CmdletBinding()]
 param(
-  [string]$Name = '',
+  [string[]]$Service = @(),
   [string]$EnvFile = '',
-  [switch]$Help
+  [switch]$Help,
+  [Parameter(ValueFromRemainingArguments = $true)]
+  [string[]]$Services
 )
 
 Set-StrictMode -Version Latest
@@ -12,69 +14,55 @@ $ErrorActionPreference = 'Stop'
 
 if ($Help) {
   Write-Output @"
-Usage: status.ps1 [options]
+Usage: .\scripts\status.ps1 [options] [service...]
 
-Show status, port bindings, mount configuration, and health of the server container.
+Show container status, mounts, and health endpoints for the Docker Compose
+deployment ($ComposeProjectName).
 
 Options:
-  -Name <name>        Container name (default: kass-dom-capture-server)
-  -EnvFile <path>     Path to .env file (default: services\collector\receiver\.env)
+  -Service <name[]>   Limit container listing to specific Compose service(s)
+  -EnvFile <path>     Path to receiver .env file (default: services\collector\receiver\.env)
   -Help               Show this help message
 "@
   exit 0
 }
 
 Assert-DockerAvailable
-$config = Get-ServerDockerConfig -EnvFile $EnvFile
-$containerName = if (-not [string]::IsNullOrWhiteSpace($Name)) { $Name } else { $config.ContainerName }
+$cfg = Get-StackConfig -EnvFile $EnvFile
+Set-StackEnvironment -Config $cfg | Out-Null
 
-if (-not (Test-DockerContainerExists -Name $containerName)) {
-  Write-Output "Container '${containerName}': not created"
+if (-not (Test-ComposeStackExists)) {
+  Write-Output "Compose stack '$ComposeProjectName': not created (run .\scripts\start.ps1)"
   exit 1
 }
 
-$state = (& docker inspect -f '{{.State.Status}}' $containerName).Trim()
-$health = (& docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}n/a{{end}}' $containerName).Trim()
-$image = (& docker inspect -f '{{.Config.Image}}' $containerName).Trim()
-$mounts = & docker inspect -f '{{range .Mounts}}{{.Source}} -> {{.Destination}} ({{.Type}}){{"\n"}}{{end}}' $containerName
+Write-Output "Compose Stack : $ComposeProjectName ($ComposeFile)"
+Write-Output "Captures Host : $($cfg.ProjectRepositoryPath)"
+Write-Output ''
 
-$prevPref = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-try {
-  $ports = & docker port $containerName 2>$null
-} finally {
-  $ErrorActionPreference = $prevPref
+$targetServices = @()
+if ($Service) { $targetServices += $Service }
+if ($Services) { $targetServices += $Services }
+
+$psArgs = @('-f', $ComposeFile, '-p', $ComposeProjectName, 'ps', '-a')
+if ($targetServices.Count -gt 0) {
+  $psArgs += $targetServices
 }
+& docker compose @psArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Output "Container : $containerName"
-Write-Output "Image     : $image"
-Write-Output "State     : $state (health: $health)"
-
-if ($ports) {
-  Write-Output 'Ports     :'
-  foreach ($line in $ports) {
-    if (-not [string]::IsNullOrWhiteSpace($line)) {
-      Write-Output "  $line"
-    }
-  }
-}
-
-if ($mounts) {
-  Write-Output 'Mounts    :'
-  foreach ($line in $mounts) {
-    if (-not [string]::IsNullOrWhiteSpace($line)) {
-      Write-Output "  $line"
-    }
-  }
-}
-
-if ($state -eq 'running') {
-  $healthUrl = "http://$($config.BindHost):$($config.Port)/health"
-  Write-Output 'Health    :'
+Write-Output ''
+Write-Output 'Endpoint Checks:'
+$endpoints = @(
+  @{ Label = 'Capture Receiver'; Url = "http://$($cfg.BindHost):$($cfg.Port)/health" },
+  @{ Label = 'Ingestor Health '; Url = "http://127.0.0.1:$($cfg.IngestorPort)/health" },
+  @{ Label = 'Ingestor Stats  '; Url = "http://127.0.0.1:$($cfg.IngestorPort)/stats" }
+)
+foreach ($ep in $endpoints) {
   try {
-    $response = Invoke-WebRequest -Uri $healthUrl -UseBasicParsing -TimeoutSec 5
-    Write-Output "  $($response.Content)"
+    $resp = Invoke-WebRequest -Uri $ep.Url -UseBasicParsing -TimeoutSec 5
+    Write-Output "  $($ep.Label) ($($ep.Url)): $($resp.Content)"
   } catch {
-    Write-Output "  (unreachable on $healthUrl)"
+    Write-Output "  $($ep.Label) ($($ep.Url)): (unreachable)"
   }
 }

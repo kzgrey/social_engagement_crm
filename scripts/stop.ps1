@@ -1,9 +1,8 @@
 [CmdletBinding()]
 param(
-  [Alias('Rm')]
+  [Alias('Rm', 'Down')]
   [switch]$Remove,
   [int]$Timeout = 10,
-  [string]$Name = '',
   [string]$EnvFile = '',
   [switch]$Help
 )
@@ -15,40 +14,37 @@ $ErrorActionPreference = 'Stop'
 
 if ($Help) {
   Write-Output @"
-Usage: stop.ps1 [options]
+Usage: .\scripts\stop.ps1 [options]
 
-Stop the running DOM capture server Docker container.
+Stop all running services in the Docker Compose deployment ($ComposeProjectName).
+Named volumes (postgres_data) and host captures are always preserved.
 
 Options:
-  -Remove, -Rm        Remove the container after stopping it
-  -Timeout <sec>      Seconds to wait before killing (default: 10)
-  -Name <name>        Container name (default: kass-dom-capture-server)
-  -EnvFile <path>     Path to .env file (default: services\collector\receiver\.env)
-  -Help               Show this help message
+  -Remove, -Rm, -Down  Stop and remove Compose containers and network ('docker compose down')
+  -Timeout <sec>       Seconds to wait before killing containers on stop (default: 10)
+  -EnvFile <path>      Path to receiver .env file (default: services\collector\receiver\.env)
+  -Help                Show this help message
 "@
   exit 0
 }
 
 Assert-DockerAvailable
-$config = Get-ServerDockerConfig -EnvFile $EnvFile
-$containerName = if (-not [string]::IsNullOrWhiteSpace($Name)) { $Name } else { $config.ContainerName }
+$cfg = Get-StackConfig -EnvFile $EnvFile
+Set-StackEnvironment -Config $cfg | Out-Null
 
-if (-not (Test-DockerContainerExists -Name $containerName)) {
-  Write-Output "Container '$containerName' does not exist."
+if (-not (Test-ComposeStackExists)) {
+  Write-Output "Compose stack '$ComposeProjectName' has no containers."
   exit 0
 }
 
-if (Test-DockerContainerRunning -Name $containerName) {
-  Write-Output "Stopping container '$containerName'..."
-  & docker stop -t "$Timeout" $containerName | Out-Null
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-  Write-Output "Stopped '$containerName'."
-} else {
-  Write-Output "Container '$containerName' is already stopped."
-}
-
 if ($Remove) {
-  & docker rm $containerName | Out-Null
+  Write-Output "Stopping and removing Compose stack '$ComposeProjectName' containers (preserving volumes and host data)..."
+  & docker compose -f $ComposeFile -p $ComposeProjectName down
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-  Write-Output "Removed '$containerName'."
+  Write-Output "Stopped and removed '$ComposeProjectName' containers."
+} else {
+  Write-Output "Stopping Compose stack '$ComposeProjectName'..."
+  & docker compose -f $ComposeFile -p $ComposeProjectName stop -t "$Timeout"
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  Write-Output "Stopped '$ComposeProjectName'."
 }

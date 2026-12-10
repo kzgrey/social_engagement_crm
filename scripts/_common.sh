@@ -135,7 +135,10 @@ container_running() {
 
 load_stack_config() {
   local env_file="${1:-}"
-  load_server_config "$env_file"
+  if [[ -n "$env_file" ]]; then
+    ENV_FILE="$env_file"
+  fi
+  init_config
   load_env_file "${REPO_ROOT}/infra/.env"
 
   [[ -n "$_OVERRIDE_POSTGRES_USER" ]] && POSTGRES_USER="$_OVERRIDE_POSTGRES_USER"
@@ -153,4 +156,66 @@ load_stack_config() {
   INGESTOR_PORT="${INGESTOR_PORT:-8791}"
   INGEST_POLL_INTERVAL_SECONDS="${INGEST_POLL_INTERVAL_SECONDS:-5.0}"
   DB_BACKUP_DIR="${DB_BACKUP_DIR:-${REPO_ROOT}/backups}"
+}
+
+export_stack_env() {
+  local resolve_data_dir="${1:-0}"
+  if [[ "$resolve_data_dir" -eq 1 ]]; then
+    PROJECT_REPOSITORY_PATH="$(resolve_host_path "$PROJECT_REPOSITORY_PATH")"
+  fi
+  export HOST PORT PROJECT_REPOSITORY_PATH CAPTURE_API_KEY
+  export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB POSTGRES_PORT INGESTOR_PORT INGEST_POLL_INTERVAL_SECONDS
+}
+
+remove_legacy_standalone_container() {
+  if container_exists "$CONTAINER_NAME"; then
+    local compose_label
+    compose_label="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+    if [[ "$compose_label" != "$COMPOSE_PROJECT_NAME" ]]; then
+      echo "Removing standalone container '$CONTAINER_NAME' before starting Compose stack..."
+      docker rm -f "$CONTAINER_NAME" >/dev/null
+    fi
+  fi
+}
+
+compose_has_containers() {
+  local ids
+  ids="$(docker compose -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT_NAME" ps -a -q | tr -d '[:space:]')"
+  [[ -n "$ids" ]]
+}
+
+trigger_ingest_scan() {
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Warning: 'curl' not found; skipping --scan request." >&2
+    return 0
+  fi
+  local health_url="http://127.0.0.1:${INGESTOR_PORT}/health"
+  local scan_url="http://127.0.0.1:${INGESTOR_PORT}/ingest/scan"
+  local i=0
+  while [[ "$i" -lt 15 ]]; do
+    if curl -fsS "$health_url" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  echo "Triggering immediate ingest scan..."
+  curl -fsS -X POST "$scan_url" || true
+  echo ""
+}
+
+print_stack_summary() {
+  echo ""
+  echo "Stack '${COMPOSE_PROJECT_NAME}' is running:"
+  echo "  Capture Receiver : http://${HOST}:${PORT}/health"
+  echo "  Ingestor Health  : http://127.0.0.1:${INGESTOR_PORT}/health"
+  echo "  Ingestor Stats   : http://127.0.0.1:${INGESTOR_PORT}/stats"
+  echo "  Postgres         : 127.0.0.1:${POSTGRES_PORT} (db=${POSTGRES_DB}, user=${POSTGRES_USER})"
+  echo "  Captures Folder  : ${PROJECT_REPOSITORY_PATH}"
+  echo ""
+  echo "Helpful commands:"
+  echo "  ./scripts/psql.sh        Open interactive psql session"
+  echo "  ./scripts/db-backup.sh   Back up Postgres database to host"
+  echo "  ./scripts/restart.sh     Restart all Compose services"
+  echo "  ./scripts/stop.sh        Stop all Compose services"
 }

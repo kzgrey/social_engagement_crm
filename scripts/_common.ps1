@@ -241,3 +241,93 @@ function Get-StackConfig {
     BackupDir             = Resolve-Val 'DB_BACKUP_DIR' (Join-Path $RepoRoot 'backups')
   }
 }
+
+function Set-StackEnvironment {
+  param(
+    [Parameter(Mandatory = $true)]
+    [pscustomobject]$Config,
+    [switch]$ResolveDataDir
+  )
+
+  $repoPath = $Config.ProjectRepositoryPath
+  if ($ResolveDataDir) {
+    $repoPath = Resolve-HostPath -Path $repoPath
+    $Config.ProjectRepositoryPath = $repoPath
+  }
+
+  $env:HOST = $Config.BindHost
+  $env:PORT = $Config.Port
+  $env:PROJECT_REPOSITORY_PATH = $repoPath
+  $env:CAPTURE_API_KEY = $Config.CaptureApiKey
+  $env:POSTGRES_USER = $Config.PostgresUser
+  $env:POSTGRES_PASSWORD = $Config.PostgresPassword
+  $env:POSTGRES_DB = $Config.PostgresDb
+  $env:POSTGRES_PORT = $Config.PostgresPort
+  $env:INGESTOR_PORT = $Config.IngestorPort
+  $env:INGEST_POLL_INTERVAL_SECONDS = $Config.IngestPollInterval
+  return $repoPath
+}
+
+function Remove-LegacyStandaloneContainer {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$ContainerName
+  )
+
+  if (Test-DockerContainerExists -Name $ContainerName) {
+    $composeLabel = & docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' $ContainerName 2>$null
+    if ($composeLabel -ne $ComposeProjectName) {
+      Write-Output "Removing standalone container '$ContainerName' before starting Compose stack..."
+      & docker rm -f $ContainerName | Out-Null
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+  }
+}
+
+function Test-ComposeStackExists {
+  $existingIds = (& docker compose -f $ComposeFile -p $ComposeProjectName ps -a -q)
+  return ($LASTEXITCODE -eq 0) -and (-not [string]::IsNullOrWhiteSpace(($existingIds -join '').Trim()))
+}
+
+function Invoke-IngestScan {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$IngestorPort
+  )
+
+  $healthUrl = "http://127.0.0.1:${IngestorPort}/health"
+  $scanUrl = "http://127.0.0.1:${IngestorPort}/ingest/scan"
+  for ($i = 0; $i -lt 15; $i++) {
+    try {
+      Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2 | Out-Null
+      break
+    } catch {
+      Start-Sleep -Seconds 1
+    }
+  }
+
+  Write-Output "Triggering immediate ingest scan at $scanUrl ..."
+  $scanResult = Invoke-RestMethod -Uri $scanUrl -Method Post
+  Write-Output ($scanResult | ConvertTo-Json -Depth 5)
+}
+
+function Write-StackSummary {
+  param(
+    [Parameter(Mandatory = $true)]
+    [pscustomobject]$Config
+  )
+
+  Write-Output ''
+  Write-Output "Stack '$ComposeProjectName' is running:"
+  Write-Output "  Capture Receiver : http://$($Config.BindHost):$($Config.Port)/health"
+  Write-Output "  Ingestor Health  : http://127.0.0.1:$($Config.IngestorPort)/health"
+  Write-Output "  Ingestor Stats   : http://127.0.0.1:$($Config.IngestorPort)/stats"
+  Write-Output "  Postgres         : 127.0.0.1:$($Config.PostgresPort) (db=$($Config.PostgresDb), user=$($Config.PostgresUser))"
+  Write-Output "  Captures Folder  : $($Config.ProjectRepositoryPath)"
+  Write-Output ''
+  Write-Output 'Helpful commands:'
+  Write-Output '  .\scripts\psql.ps1        Open interactive psql session'
+  Write-Output '  .\scripts\db-backup.ps1   Back up Postgres database to host'
+  Write-Output '  .\scripts\restart.ps1     Restart all Compose services'
+  Write-Output '  .\scripts\stop.ps1        Stop all Compose services'
+}

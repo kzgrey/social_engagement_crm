@@ -2,7 +2,10 @@
 param(
   [switch]$Recreate,
   [switch]$Build,
-  [string]$Name = '',
+  [switch]$NoBuild,
+  [switch]$Scan,
+  [int]$Timeout = 10,
+  [string]$DataDir = '',
   [string]$EnvFile = '',
   [switch]$Help
 )
@@ -14,41 +17,54 @@ $ErrorActionPreference = 'Stop'
 
 if ($Help) {
   Write-Output @"
-Usage: restart.ps1 [options]
+Usage: .\scripts\restart.ps1 [options]
 
-Restart the DOM capture server Docker container.
+Restart all services in the Docker Compose deployment ($ComposeProjectName).
 
 Options:
-  -Recreate           Recreate the container to apply .env or image changes
-  -Build              Rebuild the image and recreate the container
-  -Name <name>        Container name (default: kass-dom-capture-server)
-  -EnvFile <path>     Path to .env file (default: services\collector\receiver\.env)
+  -Recreate           Recreate Compose containers to apply .env or config changes
+  -Build              Rebuild images and recreate Compose containers
+  -NoBuild            Skip rebuilding images if containers must be created first
+  -Scan               Trigger an immediate POST /ingest/scan after restart
+  -Timeout <sec>      Seconds to wait when stopping containers during restart (default: 10)
+  -DataDir <path>     Override host PROJECT_REPOSITORY_PATH (used when recreating/starting)
+  -EnvFile <path>     Path to receiver .env file (default: services\collector\receiver\.env)
   -Help               Show this help message
 "@
   exit 0
 }
 
 Assert-DockerAvailable
-$config = Get-ServerDockerConfig -EnvFile $EnvFile
-$containerName = if (-not [string]::IsNullOrWhiteSpace($Name)) { $Name } else { $config.ContainerName }
+$cfg = Get-StackConfig -EnvFile $EnvFile
+if (-not [string]::IsNullOrWhiteSpace($DataDir)) { $cfg.ProjectRepositoryPath = $DataDir }
+Set-StackEnvironment -Config $cfg | Out-Null
 
-if ($Build -or $Recreate -or -not (Test-DockerContainerExists -Name $containerName)) {
+if ($Build -or $Recreate -or (-not (Test-ComposeStackExists))) {
   $startScript = Join-Path $ScriptDir 'start.ps1'
-  $startParams = @{
-    Recreate = $true
-    Name     = $containerName
+  $startParams = @{}
+  if ($Build -or $Recreate) {
+    $startParams.Recreate = $true
+    if ($Build) {
+      $startParams.Build = $true
+    } else {
+      $startParams.NoBuild = $true
+    }
+  } elseif ($NoBuild) {
+    $startParams.NoBuild = $true
   }
-  if ($Build) {
-    $startParams.Build = $true
-  }
-  if (-not [string]::IsNullOrWhiteSpace($EnvFile)) {
-    $startParams.EnvFile = $EnvFile
-  }
+  if ($Scan) { $startParams.Scan = $true }
+  if (-not [string]::IsNullOrWhiteSpace($DataDir)) { $startParams.DataDir = $DataDir }
+  if (-not [string]::IsNullOrWhiteSpace($EnvFile)) { $startParams.EnvFile = $EnvFile }
   & $startScript @startParams
   exit $LASTEXITCODE
 }
 
-Write-Output "Restarting container '$containerName'..."
-& docker restart $containerName | Out-Null
+Write-Output "Restarting Compose stack '$ComposeProjectName'..."
+& docker compose -f $ComposeFile -p $ComposeProjectName restart -t "$Timeout"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Output "Restarted '$containerName'."
+
+if ($Scan) {
+  Invoke-IngestScan -IngestorPort $cfg.IngestorPort
+}
+
+Write-StackSummary -Config $cfg

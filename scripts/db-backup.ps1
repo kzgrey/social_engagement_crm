@@ -41,7 +41,7 @@ $resolvedDir = (Resolve-Path -LiteralPath $targetDir).Path
 
 $pgContainerId = (& docker compose -f $ComposeFile -p $ComposeProjectName ps -q postgres).Trim()
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pgContainerId)) {
-  throw "Postgres container in Compose project '$ComposeProjectName' is not running. Start with .\scripts\deploy.ps1."
+  throw "Postgres container in Compose project '$ComposeProjectName' is not running. Start with .\scripts\start.ps1."
 }
 
 $stamp = Get-Date -Format 'yyyy-MM-dd_HHmmss'

@@ -14,22 +14,29 @@ Synchronization Pipeline microservices for collecting social and media interacti
 - `services/enricher/` — Python service for intent classification, person resolution, event correlation, and reply drafting.
 - `services/publisher/` — Python service for Monday.com publishing, `PublishingReference` reconciliation, and `Intent` config sync.
 - `infra/` — `docker-compose.yml` and PostgreSQL starter schema (`infra/db/001_initial_schema.sql`).
-- `scripts/` — Bash (`.sh`) and PowerShell (`.ps1`) scripts for managing the `collector/receiver` Docker container.
+- `scripts/` — Bash (`.sh`) and PowerShell (`.ps1`) scripts for managing the Docker Compose deployment (`start`, `restart`, `stop`, `psql`, `db-backup`) and CLI utilities.
 
 ## Quick Start
 
 ### 1. Push-Button Full Stack (Postgres + Capture Receiver + Ingestor)
 
-Deploy PostgreSQL (`infra/db/*.sql`), the Capture Receiver (`:8787`), and the continuous Ingestor worker (`:8791`) in one command (uses `PROJECT_REPOSITORY_PATH` from `services/collector/receiver/.env`):
+Build and start PostgreSQL (`infra/db/*.sql`), the Capture Receiver (`:8787`), and the continuous Ingestor worker (`:8791`) in one command (uses `PROJECT_REPOSITORY_PATH` from `services/collector/receiver/.env`):
 
 ```powershell
-.\scripts\deploy.ps1
+.\scripts\start.ps1
 ```
 
 Or on Linux/macOS/WSL:
 
 ```bash
-./scripts/deploy.sh
+./scripts/start.sh
+```
+
+Stop or restart the stack:
+
+```powershell
+.\scripts\restart.ps1          # Restart running Compose services (-Build to rebuild images)
+.\scripts\stop.ps1             # Stop Compose services (-Remove to also run docker compose down)
 ```
 
 Database operations:
@@ -39,7 +46,7 @@ Database operations:
 .\scripts\db-backup.ps1   # Save timestamped .sql backup to .\backups\
 ```
 
-*(For receiver-only standalone mode, run `npm start` in `services/collector/receiver` or `./scripts/start.sh` / `.\scripts\start.ps1`.)*
+*(For receiver-only standalone mode outside Docker, run `npm start` in `services/collector/receiver`.)*
 
 ### 2. Load the Chrome Extension
 

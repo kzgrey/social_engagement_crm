@@ -1,9 +1,11 @@
 [CmdletBinding()]
 param(
-  [string]$Tag = '',
   [switch]$NoCache,
+  [string[]]$Service = @(),
   [string]$EnvFile = '',
-  [switch]$Help
+  [switch]$Help,
+  [Parameter(ValueFromRemainingArguments = $true)]
+  [string[]]$Services
 )
 
 Set-StrictMode -Version Latest
@@ -13,34 +15,39 @@ $ErrorActionPreference = 'Stop'
 
 if ($Help) {
   Write-Output @"
-Usage: build.ps1 [options]
+Usage: .\scripts\build.ps1 [options] [service...]
 
-Build the Docker image for the DOM capture server.
+Build the Docker Compose images for $ComposeProjectName
+(default: all buildable active services: collector-receiver, ingestor).
 
 Options:
-  -Tag <image:tag>    Override the Docker image name/tag (default: kass-dom-capture-server:latest)
-  -NoCache            Build the image without using Docker layer cache
-  -EnvFile <path>     Path to .env file (default: services\collector\receiver\.env)
+  -NoCache            Build images without using Docker layer cache
+  -Service <name[]>   Limit build to specific Compose service(s)
+  -EnvFile <path>     Path to receiver .env file (default: services\collector\receiver\.env)
   -Help               Show this help message
 "@
   exit 0
 }
 
 Assert-DockerAvailable
-$config = Get-ServerDockerConfig -EnvFile $EnvFile
+$cfg = Get-StackConfig -EnvFile $EnvFile
+Set-StackEnvironment -Config $cfg | Out-Null
 
-$imageName = if (-not [string]::IsNullOrWhiteSpace($Tag)) { $Tag } else { $config.ImageName }
-$dockerfilePath = Join-Path $ServerDir 'Dockerfile'
+$targetServices = @()
+if ($Service) { $targetServices += $Service }
+if ($Services) { $targetServices += $Services }
 
-$buildArgs = @('build', '-f', $dockerfilePath, '-t', $imageName)
+$composeArgs = @('-f', $ComposeFile, '-p', $ComposeProjectName, 'build')
 if ($NoCache) {
-  $buildArgs += '--no-cache'
+  $composeArgs += '--no-cache'
 }
-$buildArgs += $ServerDir
+if ($targetServices.Count -gt 0) {
+  $composeArgs += $targetServices
+}
 
-Write-Output "Building Docker image '$imageName' from $ServerDir..."
-& docker @buildArgs
+Write-Output "Building Docker Compose images for '$ComposeProjectName'..."
+& docker compose @composeArgs
 if ($LASTEXITCODE -ne 0) {
   exit $LASTEXITCODE
 }
-Write-Output "Successfully built '$imageName'."
+Write-Output "Successfully built Compose images for '$ComposeProjectName'."

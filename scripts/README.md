@@ -1,21 +1,20 @@
-# Docker Management Scripts
+# Docker & Stack Management Scripts
 
-Scripts for building and managing a Docker container running `services/collector/receiver/` with a host bind mount for `PROJECT_REPOSITORY_PATH` (mapped to `/data` inside the container).
+Scripts for building, running, backing up, and inspecting the Docker Compose deployment (`infra/docker-compose.yml`: `postgres`, `collector-receiver`, and `ingestor`, mounting host `PROJECT_REPOSITORY_PATH` to `/data` inside containers) as well as running local CLI utilities.
 
 ## Scripts
 
 Both Bash (`.sh`) and PowerShell (`.ps1`) versions are provided:
 
-- `./scripts/deploy.sh` / `.\scripts\deploy.ps1` — Push-button Docker Compose deployment of `postgres`, `collector-receiver`, and `ingestor` (mounts `PROJECT_REPOSITORY_PATH` to `/data`, builds images, waits for healthy status, and removes any conflicting standalone capture container; supports `--down`/`-Down`, `--status`/`-Status`, `--logs`/`-Logs`, `--scan`/`-Scan`).
+- `./scripts/start.sh` / `.\scripts\start.ps1` — Build and start the full Docker Compose deployment (`postgres`, `collector-receiver`, and `ingestor`, mounting `PROJECT_REPOSITORY_PATH` to `/data`, waiting for healthy status, and removing any conflicting legacy standalone container; supports `--no-build`/`-NoBuild`, `--recreate`/`-Recreate`, `--scan`/`-Scan`, and `--data-dir`/`-DataDir`).
+- `./scripts/stop.sh` / `.\scripts\stop.ps1` — Stop all running Compose services (pass `--rm` / `--down` or `-Remove` / `-Down` to also run `docker compose down`, preserving `postgres_data` and host captures).
+- `./scripts/restart.sh` / `.\scripts\restart.ps1` — Restart all Compose services (pass `--recreate` / `-Recreate` or `--build` / `-Build` to apply `.env` or code/image updates).
 - `./scripts/db-backup.sh` / `.\scripts\db-backup.ps1` — Back up the running PostgreSQL database onto the host machine (default `<repo>/backups/*.sql`; supports `--format custom`/`-Format custom` for `.dump` and `--keep-last`/`-KeepLast`).
 - `./scripts/psql.sh` / `.\scripts\psql.ps1` — Open an interactive `psql` shell directly into the running PostgreSQL container (or run `-Command <sql>` / `-File <path.sql>`).
-- `./scripts/build.sh` / `.\scripts\build.ps1` — Build the standalone `kass-dom-capture-server:latest` image from `services/collector/receiver/Dockerfile`.
-- `./scripts/start.sh` / `.\scripts\start.ps1` — Create and start the container (builds the image automatically if missing).
-- `./scripts/stop.sh` / `.\scripts\stop.ps1` — Stop the running container (pass `--rm` / `-Remove` to also remove it).
-- `./scripts/restart.sh` / `.\scripts\restart.ps1` — Restart the container (pass `--recreate` / `-Recreate` or `--build` / `-Build` to apply `.env` or image updates).
-- `./scripts/status.sh` / `.\scripts\status.ps1` — Display container state, port bindings, host-to-container mount, and `/health` output.
-- `./scripts/logs.sh` / `.\scripts\logs.ps1` — Stream container logs (pass `--no-follow` / `-NoFollow` to print and exit).
-- `./scripts/remove.sh` / `.\scripts\remove.ps1` — Stop and remove the container (pass `--rmi` / `-RemoveImage` to also remove the image; host data is preserved).
+- `./scripts/build.sh` / `.\scripts\build.ps1` — Build the Docker Compose images for `kass-crm` (`collector-receiver`, `ingestor`; supports `--no-cache`/`-NoCache` and `--service`/`-Service`).
+- `./scripts/status.sh` / `.\scripts\status.ps1` — Display Compose stack container status (`docker compose ps -a`) and check live `/health` and `/stats` endpoints for `collector-receiver` and `ingestor`.
+- `./scripts/logs.sh` / `.\scripts\logs.ps1` — Stream Compose stack logs across all services or filtered by service (`postgres`, `collector-receiver`, `ingestor`; pass `--no-follow` / `-NoFollow` to print and exit).
+- `./scripts/remove.sh` / `.\scripts\remove.ps1` — Stop and remove all Compose containers and networks (`docker compose down`; pass `--rmi` / `-RemoveImage` to remove locally built images, or `--volumes` / `-Volumes` to also remove `postgres_data`; host captures are always preserved).
 - `python3 scripts/generate_schema_diagram.py` / `./scripts/generate-schema-diagram.sh` — Parse `infra/db/*.sql` and render a Graphviz ER diagram PNG to `documentation/schema-diagram.png` (requires Graphviz `dot`; pass `--help` for `--input`, `--output`, and `--dot-out`).
 - `./scripts/inspect-capture.sh` / `.\scripts\inspect-capture.ps1` — Dry-run `LinkedInNormalizer` against a captured `.html` file or batch directory (auto-loading `.frames.json` and `.capture.json` sidecars) and print extracted canonical entities without writing to a database.
 - `./scripts/inspect-monday.sh` / `.\scripts\inspect-monday.ps1` — Read-only Monday.com GraphQL inspector (`kass_publisher.destinations.monday.cli`): validates API credentials (`$MONDAY_API_TOKEN` or `services/publisher/.env`), lists workspaces/boards/columns/status labels, and inspects individual board items (`--board-id <ID>`).

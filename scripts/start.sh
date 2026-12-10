@@ -3,30 +3,31 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
-BUILD_FIRST=0
+BUILD_IMAGES=1
 RECREATE=0
+TRIGGER_SCAN=0
 CLI_HOST=""
 CLI_PORT=""
 CLI_DATA_DIR=""
-CLI_CONTAINER_NAME=""
-CLI_IMAGE_NAME=""
+CLI_ENV_FILE=""
 
 usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Create and start the Docker container running the DOM capture server,
-bind-mounting host PROJECT_REPOSITORY_PATH to ${CONTAINER_DATA_PATH} inside the container.
+Build (unless --no-build) and start the full Docker Compose deployment
+(PostgreSQL, Collector Capture Receiver, and PostgreSQL Ingestor),
+bind-mounting host PROJECT_REPOSITORY_PATH to ${CONTAINER_DATA_PATH}.
 
 Options:
-  --build               Build the Docker image before starting
-  --recreate, -f        Remove any existing container and create a fresh one
-  --host <host>         Host IP to bind port on (default from .env or 127.0.0.1)
-  --port <port>         Host and container port (default from .env or 8787)
-  --data-dir <path>     Host directory to mount (default: PROJECT_REPOSITORY_PATH)
-  --name <name>         Container name (default: kass-dom-capture-server)
-  --image <image:tag>   Docker image to run (default: kass-dom-capture-server:latest)
-  --env-file <path>     Path to .env file (default: services/collector/receiver/.env)
+  --build               Rebuild Docker images before starting (default)
+  --no-build            Skip rebuilding Docker images before starting
+  --recreate, -f        Force-recreate all Compose containers
+  --scan                Trigger POST /ingest/scan after services are healthy
+  --host <host>         Host IP to bind receiver port on (default from .env or 127.0.0.1)
+  --port <port>         Host and container receiver port (default from .env or 8787)
+  --data-dir <path>     Override host PROJECT_REPOSITORY_PATH for this run
+  --env-file <path>     Path to receiver .env file (default: services/collector/receiver/.env)
   -h, --help            Show this help message
 EOF
 }
@@ -34,11 +35,19 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --build)
-      BUILD_FIRST=1
+      BUILD_IMAGES=1
+      shift
+      ;;
+    --no-build)
+      BUILD_IMAGES=0
       shift
       ;;
     --recreate|-f)
       RECREATE=1
+      shift
+      ;;
+    --scan)
+      TRIGGER_SCAN=1
       shift
       ;;
     --host)
@@ -56,19 +65,9 @@ while [[ $# -gt 0 ]]; do
       CLI_DATA_DIR="$2"
       shift 2
       ;;
-    --name)
-      [[ $# -lt 2 ]] && { echo "Error: --name requires a value" >&2; exit 1; }
-      CLI_CONTAINER_NAME="$2"
-      shift 2
-      ;;
-    --image)
-      [[ $# -lt 2 ]] && { echo "Error: --image requires a value" >&2; exit 1; }
-      CLI_IMAGE_NAME="$2"
-      shift 2
-      ;;
     --env-file)
       [[ $# -lt 2 ]] && { echo "Error: --env-file requires a value" >&2; exit 1; }
-      ENV_FILE="$2"
+      CLI_ENV_FILE="$2"
       shift 2
       ;;
     -h|--help)
@@ -84,56 +83,24 @@ while [[ $# -gt 0 ]]; do
 done
 
 require_docker
-init_config
+load_stack_config "$CLI_ENV_FILE"
 
 [[ -n "$CLI_HOST" ]] && HOST="$CLI_HOST"
 [[ -n "$CLI_PORT" ]] && PORT="$CLI_PORT"
 [[ -n "$CLI_DATA_DIR" ]] && PROJECT_REPOSITORY_PATH="$CLI_DATA_DIR"
-[[ -n "$CLI_CONTAINER_NAME" ]] && CONTAINER_NAME="$CLI_CONTAINER_NAME"
-[[ -n "$CLI_IMAGE_NAME" ]] && IMAGE_NAME="$CLI_IMAGE_NAME"
 
-HOST_DATA_PATH="$(resolve_host_path "$PROJECT_REPOSITORY_PATH")"
+export_stack_env 1
+remove_legacy_standalone_container
 
-if [[ "$BUILD_FIRST" -eq 1 ]] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
-  "${SCRIPT_DIR}/build.sh" --tag "$IMAGE_NAME" --env-file "$ENV_FILE"
+ARGS=(-f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT_NAME" up -d --wait)
+[[ "$BUILD_IMAGES" -eq 1 ]] && ARGS+=(--build)
+[[ "$RECREATE" -eq 1 ]] && ARGS+=(--force-recreate)
+
+echo "Starting Compose stack '${COMPOSE_PROJECT_NAME}' (data: ${PROJECT_REPOSITORY_PATH})..."
+docker compose "${ARGS[@]}"
+
+if [[ "$TRIGGER_SCAN" -eq 1 ]]; then
+  trigger_ingest_scan
 fi
 
-if container_exists "$CONTAINER_NAME"; then
-  if container_running "$CONTAINER_NAME"; then
-    if [[ "$RECREATE" -eq 1 ]]; then
-      echo "Recreating running container '${CONTAINER_NAME}'..."
-      docker rm -f "$CONTAINER_NAME" >/dev/null
-    else
-      echo "Container '${CONTAINER_NAME}' is already running."
-      echo "Use --recreate to replace it with updated configuration, or run scripts/status.sh."
-      exit 0
-    fi
-  else
-    echo "Removing stopped container '${CONTAINER_NAME}' to apply current configuration..."
-    docker rm "$CONTAINER_NAME" >/dev/null
-  fi
-fi
-
-RUN_ARGS=(
-  -d
-  --init
-  --name "$CONTAINER_NAME"
-  --restart unless-stopped
-  -p "${HOST}:${PORT}:${PORT}"
-  -v "${HOST_DATA_PATH}:${CONTAINER_DATA_PATH}"
-  -e "HOST=0.0.0.0"
-  -e "PORT=${PORT}"
-  -e "PROJECT_REPOSITORY_PATH=${CONTAINER_DATA_PATH}"
-)
-
-if [[ -n "$CAPTURE_API_KEY" ]]; then
-  RUN_ARGS+=(-e "CAPTURE_API_KEY=${CAPTURE_API_KEY}")
-fi
-
-echo "Starting container '${CONTAINER_NAME}'..."
-CONTAINER_ID="$(docker run "${RUN_ARGS[@]}" "$IMAGE_NAME")"
-
-echo "Container started: ${CONTAINER_NAME} (${CONTAINER_ID:0:12})"
-echo "  Server URL : http://${HOST}:${PORT}"
-echo "  Health URL : http://${HOST}:${PORT}/health"
-echo "  Host Mount : ${HOST_DATA_PATH} -> ${CONTAINER_DATA_PATH}"
+print_stack_summary

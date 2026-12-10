@@ -44,7 +44,7 @@ RESOLVED_DIR="$(cd "$TARGET_DIR" && pwd)"
 
 PG_CONTAINER_ID="$(docker compose -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT_NAME" ps -q postgres | tr -d '[:space:]')"
 if [[ -z "$PG_CONTAINER_ID" ]]; then
-  echo "Error: Postgres container in Compose project '${COMPOSE_PROJECT_NAME}' is not running." >&2
+  echo "Error: Postgres container in Compose project '${COMPOSE_PROJECT_NAME}' is not running. Start with ./scripts/start.sh." >&2
   exit 1
 fi
 

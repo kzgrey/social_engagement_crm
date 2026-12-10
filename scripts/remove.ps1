@@ -2,8 +2,7 @@
 param(
   [Alias('Rmi')]
   [switch]$RemoveImage,
-  [string]$Name = '',
-  [string]$Image = '',
+  [switch]$Volumes,
   [string]$EnvFile = '',
   [switch]$Help
 )
@@ -15,42 +14,39 @@ $ErrorActionPreference = 'Stop'
 
 if ($Help) {
   Write-Output @"
-Usage: remove.ps1 [options]
+Usage: .\scripts\remove.ps1 [options]
 
-Stop and remove the DOM capture server Docker container.
-Host data in PROJECT_REPOSITORY_PATH is never deleted.
+Stop and remove all containers and networks for the Docker Compose deployment
+($ComposeProjectName).
+Host captures in PROJECT_REPOSITORY_PATH and the postgres_data volume are
+preserved by default (pass -Volumes to also delete postgres_data).
 
 Options:
-  -RemoveImage, -Rmi  Also remove the Docker image
-  -Name <name>        Container name (default: kass-dom-capture-server)
-  -Image <image:tag>  Docker image name (default: kass-dom-capture-server:latest)
-  -EnvFile <path>     Path to .env file (default: services\collector\receiver\.env)
+  -RemoveImage, -Rmi  Also remove locally built Compose images ('--rmi local')
+  -Volumes            Also remove named Docker volumes (DELETES postgres_data!)
+  -EnvFile <path>     Path to receiver .env file (default: services\collector\receiver\.env)
   -Help               Show this help message
 "@
   exit 0
 }
 
 Assert-DockerAvailable
-$config = Get-ServerDockerConfig -EnvFile $EnvFile
-$containerName = if (-not [string]::IsNullOrWhiteSpace($Name)) { $Name } else { $config.ContainerName }
-$imageName = if (-not [string]::IsNullOrWhiteSpace($Image)) { $Image } else { $config.ImageName }
+$cfg = Get-StackConfig -EnvFile $EnvFile
+Set-StackEnvironment -Config $cfg | Out-Null
 
-if (Test-DockerContainerExists -Name $containerName) {
-  Write-Output "Removing container '$containerName'..."
-  & docker rm -f $containerName | Out-Null
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-  Write-Output "Removed container '$containerName'."
-} else {
-  Write-Output "Container '$containerName' does not exist."
-}
+Remove-LegacyStandaloneContainer -ContainerName $cfg.ServerConfig.ContainerName
 
+$downArgs = @('-f', $ComposeFile, '-p', $ComposeProjectName, 'down')
 if ($RemoveImage) {
-  if (Test-DockerImageExists -ImageName $imageName) {
-    Write-Output "Removing image '$imageName'..."
-    & docker rmi $imageName | Out-Null
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Write-Output "Removed image '$imageName'."
-  } else {
-    Write-Output "Image '$imageName' does not exist."
-  }
+  $downArgs += @('--rmi', 'local')
 }
+if ($Volumes) {
+  $downArgs += '--volumes'
+}
+
+Write-Output "Removing Compose stack '$ComposeProjectName'..."
+& docker compose @downArgs
+if ($LASTEXITCODE -ne 0) {
+  exit $LASTEXITCODE
+}
+Write-Output "Compose stack '$ComposeProjectName' removed."

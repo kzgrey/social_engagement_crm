@@ -65,9 +65,9 @@ LinkedIn Messaging loads an embedded `interop-iframe` that runs Google reCAPTCHA
   > **Important:** Run `.\scripts\walk-linkedin-conversations.ps1` from **Windows PowerShell** on the Windows host, **not** inside WSL Linux. Windows UI Automation and Win32 `SendInput` must execute in the same Windows desktop session as `chrome.exe`.
 - **Docker Desktop / Node.js** running the Capture Receiver so `http://127.0.0.1:8787` is reachable from Windows PowerShell.
 
-### 1. Start (or Rebuild) the Capture Receiver
+### 1. Start (or Rebuild) the Stack & Capture Receiver
 
-From the repository root in Windows PowerShell (use `--build` if upgrading from an older image so `GET /captures/latest` is live):
+From the repository root in Windows PowerShell (use `-Build` if upgrading from an older image so `GET /captures/latest` is live):
 
 ```powershell
 .\scripts\restart.ps1 -Build
