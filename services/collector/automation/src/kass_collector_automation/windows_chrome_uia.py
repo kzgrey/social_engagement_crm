@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 import re
 import sys
+import time
 from typing import Any, Iterator, Optional, Protocol
 
 from kass_collector_automation.mouse import ScreenRect
@@ -34,6 +35,49 @@ class MessagingUIBackend(Protocol):
     def focus_chrome_window(self) -> str: ...
 
     def inspect_messaging(self) -> MessagingSnapshot: ...
+
+
+def _safe_rect(ctrl: Any) -> Optional[ScreenRect]:
+    try:
+        rect_obj = ctrl.BoundingRectangle
+    except Exception:
+        return None
+    if rect_obj is None:
+        return None
+    return ScreenRect(
+        left=int(rect_obj.left),
+        top=int(rect_obj.top),
+        right=int(rect_obj.right),
+        bottom=int(rect_obj.bottom),
+    )
+
+
+def _safe_name(ctrl: Any) -> str:
+    try:
+        return str(ctrl.Name or "").strip()
+    except Exception:
+        return ""
+
+
+def _safe_is_offscreen(ctrl: Any) -> bool:
+    try:
+        return bool(getattr(ctrl, "IsOffscreen", False))
+    except Exception:
+        return False
+
+
+def _collect_control_text(ctrl: Any, *, max_nodes: int = 120) -> str:
+    """Collect accessible Name text across a container control and its descendants."""
+    parts: list[str] = []
+    root_name = _safe_name(ctrl)
+    if root_name:
+        parts.append(root_name)
+
+    for child in _iter_controls(ctrl, max_nodes=max_nodes):
+        child_name = _safe_name(child)
+        if child_name and (not parts or parts[-1] != child_name):
+            parts.append(child_name)
+    return " ".join(parts).strip()
 
 
 def clean_conversation_row_title(raw_name: str) -> str:
@@ -137,66 +181,185 @@ class WindowsChromeMessagingUIA:
                 pass
         return str(win.Name or "Google Chrome")
 
-    def inspect_messaging(self) -> MessagingSnapshot:
-        win = self._find_chrome_window()
-        win_title = str(win.Name or "Google Chrome")
+    def _find_document_root(self, win: Any) -> Any:
+        # Chrome enables its renderer accessibility tree lazily on first UIA query.
+        # Probe briefly and allow up to ~1.5s if no DocumentControl appears immediately.
+        for attempt in range(4):
+            docs: list[Any] = []
+            for ctrl in _iter_controls(win, max_depth=8, max_nodes=1500):
+                try:
+                    if getattr(ctrl, "ControlTypeName", None) == "DocumentControl":
+                        docs.append(ctrl)
+                except Exception:
+                    continue
+            if docs:
+                for doc in docs:
+                    doc_name = _safe_name(doc).lower()
+                    if self.window_title_hint in doc_name or "messaging" in doc_name:
+                        return doc
+                # Pick the largest visible DocumentControl if none explicitly matched title
+                docs.sort(
+                    key=lambda d: (
+                        (_safe_rect(d).width * _safe_rect(d).height)
+                        if _safe_rect(d) is not None
+                        else 0
+                    ),
+                    reverse=True,
+                )
+                return docs[0]
+            if attempt < 3:
+                time.sleep(0.4)
+        return None
 
-        doc_root = None
-        for ctrl in _iter_controls(win, max_depth=8, max_nodes=800):
+    def _find_conversation_list(self, search_root: Any) -> Any:
+        if hasattr(search_root, "ListControl"):
             try:
-                if getattr(ctrl, "ControlTypeName", None) == "DocumentControl":
-                    doc_root = ctrl
-                    break
+                candidate = search_root.ListControl(searchDepth=25, Name="Conversation List")
+                if hasattr(candidate, "Exists") and candidate.Exists(
+                    maxSearchSeconds=1.2, searchIntervalSeconds=0.2
+                ):
+                    return candidate
             except Exception:
-                continue
-
-        search_root = doc_root or win
-        rows: list[ConversationRow] = []
-        seen_rects: set[tuple[int, int, int, int]] = set()
+                pass
 
         for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
             try:
-                name = (ctrl.Name or "").strip()
-            except Exception:
-                continue
-            if not name or _DETAILS_MARKER.lower() not in name.lower():
-                continue
-
-            try:
-                rect_obj = ctrl.BoundingRectangle
-            except Exception:
-                continue
-            if rect_obj is None:
-                continue
-            rect = ScreenRect(
-                left=int(rect_obj.left),
-                top=int(rect_obj.top),
-                right=int(rect_obj.right),
-                bottom=int(rect_obj.bottom),
-            )
-            if rect.width < 80 or rect.height < 30:
-                continue
-            try:
-                if getattr(ctrl, "IsOffscreen", False):
+                if getattr(ctrl, "ControlTypeName", None) != "ListControl":
                     continue
             except Exception:
-                pass
+                continue
+            if "conversation list" in _safe_name(ctrl).lower():
+                return ctrl
+        return None
+
+    def _rows_from_list_control(self, list_ctrl: Any) -> list[ConversationRow]:
+        rows: list[ConversationRow] = []
+        seen_rects: set[tuple[int, int, int, int]] = set()
+        try:
+            children = list_ctrl.GetChildren() or ()
+        except Exception:
+            children = ()
+
+        for child in children:
+            rect = _safe_rect(child)
+            if rect is None or rect.width < 80 or rect.height < 30:
+                continue
+            if _safe_is_offscreen(child):
+                continue
 
             rect_key = (rect.left, rect.top, rect.right, rect.bottom)
             if rect_key in seen_rects:
                 continue
-            seen_rects.add(rect_key)
 
-            is_active = _ACTIVE_MARKER.lower() in name.lower()
+            combined_text = _collect_control_text(child, max_nodes=120)
+            if not combined_text:
+                continue
+
+            seen_rects.add(rect_key)
+            is_active = _ACTIVE_MARKER.lower() in combined_text.lower()
             rows.append(
                 ConversationRow(
                     index=len(rows),
-                    title=clean_conversation_row_title(name),
+                    title=clean_conversation_row_title(combined_text),
                     is_active=is_active,
                     rect=rect,
-                    raw_name=name,
+                    raw_name=combined_text,
                 )
             )
+        return rows
+
+    def _rows_via_marker_fallback(self, search_root: Any) -> list[ConversationRow]:
+        rows: list[ConversationRow] = []
+        seen_rects: set[tuple[int, int, int, int]] = set()
+
+        for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
+            name = _safe_name(ctrl)
+            if not name or _DETAILS_MARKER.lower() not in name.lower():
+                continue
+
+            # Walk upward from visually-hidden 1x1px text leaf to find clickable row container
+            row_ctrl = ctrl
+            row_rect = _safe_rect(row_ctrl)
+            if row_rect is None or row_rect.width < 80 or row_rect.height < 30:
+                ancestor = ctrl
+                for _ in range(6):
+                    try:
+                        ancestor = ancestor.GetParentControl()
+                    except Exception:
+                        ancestor = None
+                    if ancestor is None:
+                        break
+                    a_rect = _safe_rect(ancestor)
+                    if (
+                        a_rect is not None
+                        and a_rect.width >= 150
+                        and 35 <= a_rect.height <= 260
+                    ):
+                        row_ctrl = ancestor
+                        row_rect = a_rect
+                        if getattr(ancestor, "ControlTypeName", None) == "ListItemControl":
+                            break
+
+            if row_rect is None or row_rect.width < 80 or row_rect.height < 30:
+                continue
+            if _safe_is_offscreen(row_ctrl):
+                continue
+
+            rect_key = (row_rect.left, row_rect.top, row_rect.right, row_rect.bottom)
+            if rect_key in seen_rects:
+                continue
+            seen_rects.add(rect_key)
+
+            combined_text = _collect_control_text(row_ctrl, max_nodes=120) or name
+            is_active = _ACTIVE_MARKER.lower() in combined_text.lower()
+            rows.append(
+                ConversationRow(
+                    index=len(rows),
+                    title=clean_conversation_row_title(combined_text),
+                    is_active=is_active,
+                    rect=row_rect,
+                    raw_name=combined_text,
+                )
+            )
+        return rows
+
+    def inspect_diagnostics(self) -> list[str]:
+        """Collect lightweight UIA tree diagnostics when row discovery returns 0 rows."""
+        lines: list[str] = []
+        win = self._find_chrome_window()
+        lines.append(f"Matched Chrome window: {_safe_name(win)} ({_safe_rect(win)})")
+        docs = [
+            f"{_safe_name(c) or '<unnamed>'} ({_safe_rect(c)})"
+            for c in _iter_controls(win, max_depth=8, max_nodes=1500)
+            if getattr(c, "ControlTypeName", None) == "DocumentControl"
+        ]
+        lines.append(f"DocumentControls found (depth<=8): {len(docs)} -> {docs[:5]}")
+        search_root = self._find_document_root(win) or win
+        lists = []
+        for c in _iter_controls(search_root, max_nodes=min(self.max_walk_nodes, 3000)):
+            if getattr(c, "ControlTypeName", None) == "ListControl":
+                try:
+                    n_children = len(c.GetChildren() or ())
+                except Exception:
+                    n_children = -1
+                lists.append(f"{_safe_name(c) or '<unnamed>'} (children={n_children})")
+        lines.append(f"ListControls sampled: {lists[:8]}")
+        return lines
+
+    def inspect_messaging(self) -> MessagingSnapshot:
+        win = self._find_chrome_window()
+        win_title = str(win.Name or "Google Chrome")
+
+        doc_root = self._find_document_root(win)
+        search_root = doc_root or win
+
+        rows: list[ConversationRow] = []
+        conv_list = self._find_conversation_list(search_root)
+        if conv_list is not None:
+            rows = self._rows_from_list_control(conv_list)
+
+        if not rows:
+            rows = self._rows_via_marker_fallback(search_root)
 
         rows.sort(key=lambda r: (r.rect.top, r.rect.left))
         rows = [

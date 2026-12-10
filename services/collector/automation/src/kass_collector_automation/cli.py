@@ -105,6 +105,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Next conversation to click: #{nxt.index} '{nxt.title[:70]}'")
         else:
             print("Active conversation not identified or at bottom of visible rows.")
+        if not snap.rows:
+            print("\nDiagnostics:")
+            for line in ui.inspect_diagnostics():
+                print(f"  {line}")
         return 0
 
     input_backend = Win32InputBackend(failsafe=True)

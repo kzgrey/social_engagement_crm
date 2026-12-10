@@ -336,9 +336,15 @@ class CollectorAutomationTestCase(unittest.TestCase):
                 self.BoundingRectangle = rect
                 self.IsOffscreen = is_offscreen
                 self._children = list(children or [])
+                self._parent: _Node | None = None
+                for ch in self._children:
+                    ch._parent = self
 
             def GetChildren(self) -> list[_Node]:
                 return list(self._children)
+
+            def GetParentControl(self) -> _Node | None:
+                return self._parent
 
             def SetActive(self) -> None:
                 pass
@@ -346,23 +352,50 @@ class CollectorAutomationTestCase(unittest.TestCase):
             def SetFocus(self) -> None:
                 pass
 
+        # Matches real Chrome UIA layout: ListControl("Conversation List") -> ListItemControl -> 1x1 visually-hidden spans
         row_active = _Node(
-            name="Alice . Active conversation . Press return to go to conversation details",
-            control_type="GroupControl",
+            control_type="ListItemControl",
             rect=_Rect(100, 200, 420, 280),
+            children=[
+                _Node(name="Alice", control_type="TextControl", rect=_Rect(150, 210, 250, 230)),
+                _Node(name=". Active conversation", control_type="TextControl", rect=_Rect(150, 230, 151, 231)),
+                _Node(
+                    name=". Press return to go to conversation details",
+                    control_type="TextControl",
+                    rect=_Rect(150, 231, 151, 232),
+                ),
+            ],
         )
         row_next = _Node(
-            name="Bob . Press return to go to conversation details",
-            control_type="GroupControl",
+            control_type="ListItemControl",
             rect=_Rect(100, 285, 420, 365),
+            children=[
+                _Node(name="Bob", control_type="TextControl", rect=_Rect(150, 295, 250, 315)),
+                _Node(
+                    name=". Press return to go to conversation details",
+                    control_type="TextControl",
+                    rect=_Rect(150, 315, 151, 316),
+                ),
+            ],
         )
+        row_empty_spacer = _Node(control_type="ListItemControl", rect=_Rect(100, 195, 420, 196))
         row_offscreen = _Node(
-            name="Offscreen . Press return to go to conversation details",
-            control_type="GroupControl",
+            control_type="ListItemControl",
             rect=_Rect(100, 900, 420, 980),
             is_offscreen=True,
+            children=[_Node(name="Offscreen", control_type="TextControl", rect=_Rect(150, 910, 250, 930))],
         )
-        doc = _Node(control_type="DocumentControl", children=[row_next, row_active, row_offscreen])
+        conv_list = _Node(
+            name="Conversation List",
+            control_type="ListControl",
+            children=[row_empty_spacer, row_next, row_active, row_offscreen],
+        )
+        doc = _Node(
+            name="Messaging | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(0, 80, 1400, 900),
+            children=[_Node(control_type="DocumentControl", children=[conv_list])],
+        )
         chrome_linkedin = _Node(
             class_name="Chrome_WidgetWin_1",
             name="Messaging | LinkedIn - Google Chrome",
@@ -391,6 +424,78 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertEqual([r.title for r in snap.rows], ["Alice", "Bob"])
         self.assertEqual(snap.active_index, 0)
         self.assertEqual(snap.list_rect, ScreenRect(100, 200, 420, 365))
+
+    def test_windows_chrome_uia_marker_parent_fallback_for_tiny_spans(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left = left
+                self.top = top
+                self.right = right
+                self.bottom = bottom
+
+        class _Node:
+            def __init__(
+                self,
+                *,
+                class_name: str = "Pane",
+                name: str = "",
+                control_type: str = "PaneControl",
+                rect: _Rect | None = None,
+                children: list[_Node] | None = None,
+            ) -> None:
+                self.ClassName = class_name
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self.IsOffscreen = False
+                self._children = list(children or [])
+                for ch in self._children:
+                    ch._parent = self
+                self._parent: _Node | None = None
+
+            def GetChildren(self) -> list[_Node]:
+                return list(self._children)
+
+            def GetParentControl(self) -> _Node | None:
+                return self._parent
+
+        span_active = _Node(name=". Active conversation", control_type="TextControl", rect=_Rect(140, 220, 141, 221))
+        span_details = _Node(
+            name=". Press return to go to conversation details",
+            control_type="TextControl",
+            rect=_Rect(140, 221, 141, 222),
+        )
+        card_div = _Node(
+            control_type="GroupControl",
+            rect=_Rect(100, 200, 400, 280),
+            children=[
+                _Node(name="Alice", control_type="TextControl", rect=_Rect(140, 210, 240, 230)),
+                span_active,
+                span_details,
+            ],
+        )
+        doc = _Node(
+            name="Messaging | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(0, 80, 1200, 900),
+            children=[card_div],
+        )
+        chrome = _Node(
+            class_name="Chrome_WidgetWin_1",
+            name="Messaging | LinkedIn - Google Chrome",
+            children=[doc],
+        )
+        desktop = _Node(children=[chrome])
+
+        class _FakeAuto:
+            def GetRootControl(self) -> _Node:
+                return desktop
+
+        snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_messaging()
+        self.assertEqual(len(snap.rows), 1)
+        self.assertEqual(snap.rows[0].title, "Alice")
+        self.assertTrue(snap.rows[0].is_active)
+        self.assertEqual(snap.rows[0].rect, ScreenRect(100, 200, 400, 280))
 
 
 if __name__ == "__main__":
