@@ -485,6 +485,82 @@ class EnricherTestCase(unittest.TestCase):
         self.assertIn("pi.identity_type = 'person'", ident_sql)
         self.assertIn("pi.person_id IS NULL", ident_sql)
 
+    def test_postgres_resolve_identity_avoids_untyped_null_params(self) -> None:
+        class _ResolveCursor:
+            def __init__(self, queries: list[tuple[str, object]]) -> None:
+                self._queries = queries
+                self._next_one = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+            def execute(self, sql: str, params=None) -> None:
+                self._queries.append((sql, params))
+                if "FROM canonical.platform_identities" in sql and "WHERE id = %s" in sql:
+                    self._next_one = {
+                        "id": "id-only-vanity",
+                        "project_id": "Default",
+                        "person_id": None,
+                        "username": None,
+                        "vanity_name": "jane-doe",
+                        "display_name": "Jane Doe",
+                        "profile_url": None,
+                    }
+                elif "COALESCE(MAX(revision), 0)" in sql:
+                    self._next_one = {"max_rev": 0}
+                else:
+                    self._next_one = None
+
+            def fetchone(self):
+                return self._next_one
+
+        class _ResolveConn:
+            def __init__(self) -> None:
+                self.queries: list[tuple[str, object]] = []
+
+            def cursor(self):
+                return _ResolveCursor(self.queries)
+
+            def commit(self) -> None:
+                return None
+
+            def rollback(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        conn = _ResolveConn()
+        repo = PostgresEnrichmentRepository(
+            "postgresql://kass:kass@localhost:5432/kass_crm",
+            connect_fn=lambda _dsn: conn,
+        )
+        ident = UnresolvedIdentity(
+            identity_id="id-only-vanity",
+            project_id="Default",
+            platform_id="linkedin",
+            vanity_name="jane-doe",
+            display_name="Jane Doe",
+            profile_url=None,
+        )
+        person, change = repo.resolve_identity_to_person(
+            ident, source=AssignmentSource.RULE, model_or_rule_version="person-resolver-v1"
+        )
+        self.assertEqual(person.name, "Jane Doe")
+        self.assertIsNotNone(change)
+        match_queries = [
+            (sql, params)
+            for sql, params in conn.queries
+            if "JOIN canonical.people p" in sql
+        ]
+        self.assertEqual(len(match_queries), 1)
+        sql, params = match_queries[0]
+        self.assertNotIn("%s IS NOT NULL", sql)
+        self.assertNotIn(None, params)
+
 
 if __name__ == "__main__":
     unittest.main()

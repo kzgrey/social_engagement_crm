@@ -279,28 +279,26 @@ class PostgresEnrichmentRepository:
             norm_vanity = _normalize_key(row["vanity_name"])
 
             if norm_profile or norm_vanity:
+                match_clauses: list[str] = []
+                match_params: list[Any] = [row["project_id"], identity.platform_id]
+                if norm_profile:
+                    match_clauses.append("LOWER(RTRIM(TRIM(other.profile_url), '/')) = %s")
+                    match_params.append(norm_profile)
+                if norm_vanity:
+                    match_clauses.append("LOWER(TRIM(other.vanity_name)) = %s")
+                    match_params.append(norm_vanity)
                 cur.execute(
-                    """
+                    f"""
                     SELECT p.id, p.project_id, p.name
                     FROM canonical.platform_identities other
                     JOIN canonical.people p ON p.id = other.person_id
                     WHERE other.project_id = %s
                       AND other.platform_id = %s
                       AND other.person_id IS NOT NULL
-                      AND (
-                           (%s IS NOT NULL AND LOWER(RTRIM(TRIM(other.profile_url), '/')) = %s)
-                        OR (%s IS NOT NULL AND LOWER(TRIM(other.vanity_name)) = %s)
-                      )
+                      AND ({" OR ".join(match_clauses)})
                     LIMIT 1
                     """,
-                    (
-                        row["project_id"],
-                        identity.platform_id,
-                        norm_profile,
-                        norm_profile,
-                        norm_vanity,
-                        norm_vanity,
-                    ),
+                    match_params,
                 )
                 matched_person = cur.fetchone()
 
