@@ -12,10 +12,17 @@ ENV_FILE=""
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/db-backup.sh [--format plain|custom] [--output-dir <path>] [--keep-last <n>] [-h|--help]
+Usage: ./scripts/db-backup.sh [--format plain|custom] [--output-dir <path>] [--keep-last <n>] [--env-file <path>] [-h|--help]
 
 Creates a timestamped PostgreSQL backup from the running Compose 'postgres'
 container onto the host machine via pg_dump + docker cp.
+
+Options:
+  --format <plain|custom>  'plain' writes .sql (default); 'custom' writes compressed .dump for pg_restore
+  --output-dir <path>      Host backup directory (default: $DB_BACKUP_DIR from .env/shell, or <repo>/backups)
+  --keep-last <n>          Optional retention count to prune older backups (0 = keep all)
+  --env-file <path>        Path to .env file (default: .env at repository root)
+  -h, --help               Show this help message
 EOF
 }
 
@@ -39,8 +46,7 @@ require_docker
 load_stack_config "$ENV_FILE"
 
 TARGET_DIR="${OUTPUT_DIR:-$DB_BACKUP_DIR}"
-mkdir -p "$TARGET_DIR"
-RESOLVED_DIR="$(cd "$TARGET_DIR" && pwd)"
+RESOLVED_DIR="$(resolve_host_path "$TARGET_DIR" "$REPO_ROOT")"
 
 PG_CONTAINER_ID="$(docker compose -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT_NAME" ps -q postgres | tr -d '[:space:]')"
 if [[ -z "$PG_CONTAINER_ID" ]]; then
@@ -56,15 +62,15 @@ HOST_FILE="${RESOLVED_DIR}/${FILENAME}"
 CONTAINER_TMP="/tmp/${FILENAME}"
 
 cleanup() {
-  docker exec -T "$PG_CONTAINER_ID" rm -f "$CONTAINER_TMP" >/dev/null 2>&1 || true
+  docker exec "$PG_CONTAINER_ID" rm -f "$CONTAINER_TMP" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
 echo "Backing up database '${POSTGRES_DB}' (${FORMAT}) -> ${HOST_FILE} ..."
 if [[ "$FORMAT" == "custom" ]]; then
-  docker exec -T "$PG_CONTAINER_ID" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges -Fc -f "$CONTAINER_TMP"
+  docker exec "$PG_CONTAINER_ID" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges -Fc -f "$CONTAINER_TMP"
 else
-  docker exec -T "$PG_CONTAINER_ID" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges --format=plain --clean --if-exists -f "$CONTAINER_TMP"
+  docker exec "$PG_CONTAINER_ID" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges --format=plain --clean --if-exists -f "$CONTAINER_TMP"
 fi
 docker cp "${PG_CONTAINER_ID}:${CONTAINER_TMP}" "$HOST_FILE"
 

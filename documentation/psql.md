@@ -285,7 +285,7 @@ LIMIT 25;
   .\scripts\db-backup.ps1
   ```
 
-Backups are written to `<repo>/backups/` (`.sql` by default, or `.dump` with `--format custom` / `-Format custom`).
+Backups are written to `$DB_BACKUP_DIR` (configured in the repo root `.env` or shell; defaults to `<repo>/backups/`, `.sql` by default or `.dump` with `--format custom` / `-Format custom`).
 
 ### Restore a plain `.sql` backup
 

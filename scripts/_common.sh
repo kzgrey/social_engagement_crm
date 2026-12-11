@@ -117,6 +117,7 @@ init_config() {
 
 resolve_host_path() {
   local p="$1"
+  local base_dir="${2:-$SERVER_DIR}"
   # Expand leading ~/
   if [[ "$p" == "~/"* ]]; then
     p="${HOME}/${p#\~/}"
@@ -124,9 +125,9 @@ resolve_host_path() {
     p="${HOME}"
   fi
 
-  # Convert relative path to absolute relative to SERVER_DIR
+  # Convert relative path to absolute relative to base_dir
   if [[ "$p" != /* ]]; then
-    p="${SERVER_DIR}/${p}"
+    p="${base_dir}/${p}"
   fi
 
   mkdir -p "$p"

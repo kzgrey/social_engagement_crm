@@ -137,7 +137,8 @@ function Get-ServerDockerConfig {
 function Resolve-HostPath {
   param(
     [Parameter(Mandatory = $true)]
-    [string]$Path
+    [string]$Path,
+    [string]$BaseDir = $ServerDir
   )
 
   $p = $Path
@@ -148,7 +149,7 @@ function Resolve-HostPath {
   }
 
   if (-not [System.IO.Path]::IsPathRooted($p)) {
-    $p = Join-Path $ServerDir $p
+    $p = Join-Path $BaseDir $p
   }
 
   if (-not (Test-Path -LiteralPath $p)) {

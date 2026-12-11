@@ -22,7 +22,7 @@ container onto the host filesystem using pg_dump + docker cp (preserving UTF-8/b
 
 Options:
   -Format <plain|custom>  'plain' writes .sql (default); 'custom' writes compressed .dump for pg_restore
-  -OutputDir <path>       Host backup directory (default: $env:DB_BACKUP_DIR or <repo>\backups)
+  -OutputDir <path>       Host backup directory (default: `$env:DB_BACKUP_DIR from .env/shell, or <repo>\backups)
   -KeepLast <n>           Optional retention count to prune older backups (0 = keep all)
   -EnvFile <path>         Path to .env file (default: .env at repository root)
   -Help                   Show this help message
@@ -34,10 +34,7 @@ Assert-DockerAvailable
 $cfg = Get-StackConfig -EnvFile $EnvFile
 
 $targetDir = if (-not [string]::IsNullOrWhiteSpace($OutputDir)) { $OutputDir } else { $cfg.BackupDir }
-if (-not (Test-Path -LiteralPath $targetDir)) {
-  New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
-}
-$resolvedDir = (Resolve-Path -LiteralPath $targetDir).Path
+$resolvedDir = Resolve-HostPath -Path $targetDir -BaseDir $RepoRoot
 
 $pgContainerId = (& docker compose -f $ComposeFile -p $ComposeProjectName ps -q postgres).Trim()
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pgContainerId)) {
@@ -51,7 +48,7 @@ $hostFile = Join-Path $resolvedDir $filename
 $containerTmp = "/tmp/$filename"
 
 $dumpArgs = @(
-  'exec', '-T', $pgContainerId,
+  'exec', $pgContainerId,
   'pg_dump', '-U', $cfg.PostgresUser, '-d', $cfg.PostgresDb,
   '--no-owner', '--no-privileges', '-f', $containerTmp
 )
@@ -72,7 +69,7 @@ try {
     throw "Failed to copy backup out of container to $hostFile."
   }
 } finally {
-  & docker exec -T $pgContainerId rm -f $containerTmp *> $null
+  & docker exec $pgContainerId rm -f $containerTmp *> $null
 }
 
 $sizeBytes = (Get-Item -LiteralPath $hostFile).Length
