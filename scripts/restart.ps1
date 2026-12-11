@@ -28,7 +28,7 @@ Options:
   -Scan               Trigger an immediate POST /ingest/scan after restart
   -Timeout <sec>      Seconds to wait when stopping containers during restart (default: 10)
   -DataDir <path>     Override host PROJECT_REPOSITORY_PATH (used when recreating/starting)
-  -EnvFile <path>     Path to receiver .env file (default: services\collector\receiver\.env)
+  -EnvFile <path>     Path to .env file (default: .env at repository root)
   -Help               Show this help message
 "@
   exit 0

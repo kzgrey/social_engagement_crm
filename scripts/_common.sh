@@ -4,7 +4,7 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SERVER_DIR="${REPO_ROOT}/services/collector/receiver"
-DEFAULT_ENV_FILE="${SERVER_DIR}/.env"
+DEFAULT_ENV_FILE="${REPO_ROOT}/.env"
 CONTAINER_DATA_PATH="/data"
 
 # Capture caller-provided env overrides before reading .env
@@ -20,6 +20,13 @@ _OVERRIDE_POSTGRES_DB="${POSTGRES_DB-}"
 _OVERRIDE_POSTGRES_PORT="${POSTGRES_PORT-}"
 _OVERRIDE_INGESTOR_PORT="${INGESTOR_PORT-}"
 _OVERRIDE_INGEST_POLL_INTERVAL_SECONDS="${INGEST_POLL_INTERVAL_SECONDS-}"
+_OVERRIDE_ENRICHER_PORT="${ENRICHER_PORT-}"
+_OVERRIDE_ENRICH_POLL_INTERVAL_SECONDS="${ENRICH_POLL_INTERVAL_SECONDS-}"
+_OVERRIDE_ENRICH_BATCH_SIZE="${ENRICH_BATCH_SIZE-}"
+_OVERRIDE_OPENAI_API_KEY="${OPENAI_API_KEY-}"
+_OVERRIDE_OPENAI_MODEL="${OPENAI_MODEL-}"
+_OVERRIDE_OPENAI_BASE_URL="${OPENAI_BASE_URL-}"
+_OVERRIDE_ENRICH_REPLY_TONE_GUIDE="${ENRICH_REPLY_TONE_GUIDE-}"
 _OVERRIDE_DB_BACKUP_DIR="${DB_BACKUP_DIR-}"
 
 COMPOSE_FILE="${REPO_ROOT}/infra/docker-compose.yml"
@@ -79,10 +86,18 @@ load_env_file() {
 }
 
 init_config() {
-  local env_file="${ENV_FILE:-$DEFAULT_ENV_FILE}"
-  ENV_FILE="$env_file"
-
-  load_env_file "$ENV_FILE"
+  local explicit_env="${ENV_FILE:-}"
+  if [[ -n "$explicit_env" ]]; then
+    ENV_FILE="$explicit_env"
+    load_env_file "$ENV_FILE"
+  else
+    ENV_FILE="$DEFAULT_ENV_FILE"
+    load_env_file "${SERVER_DIR}/.env"
+    load_env_file "${REPO_ROOT}/services/enricher/.env"
+    load_env_file "${REPO_ROOT}/services/publisher/.env"
+    load_env_file "${REPO_ROOT}/infra/.env"
+    load_env_file "$DEFAULT_ENV_FILE"
+  fi
 
   # Re-apply explicit environment overrides if they were set by the caller
   [[ -n "$_OVERRIDE_HOST" ]] && HOST="$_OVERRIDE_HOST"
@@ -139,7 +154,6 @@ load_stack_config() {
     ENV_FILE="$env_file"
   fi
   init_config
-  load_env_file "${REPO_ROOT}/infra/.env"
 
   [[ -n "$_OVERRIDE_POSTGRES_USER" ]] && POSTGRES_USER="$_OVERRIDE_POSTGRES_USER"
   [[ -n "$_OVERRIDE_POSTGRES_PASSWORD" ]] && POSTGRES_PASSWORD="$_OVERRIDE_POSTGRES_PASSWORD"
@@ -147,6 +161,13 @@ load_stack_config() {
   [[ -n "$_OVERRIDE_POSTGRES_PORT" ]] && POSTGRES_PORT="$_OVERRIDE_POSTGRES_PORT"
   [[ -n "$_OVERRIDE_INGESTOR_PORT" ]] && INGESTOR_PORT="$_OVERRIDE_INGESTOR_PORT"
   [[ -n "$_OVERRIDE_INGEST_POLL_INTERVAL_SECONDS" ]] && INGEST_POLL_INTERVAL_SECONDS="$_OVERRIDE_INGEST_POLL_INTERVAL_SECONDS"
+  [[ -n "$_OVERRIDE_ENRICHER_PORT" ]] && ENRICHER_PORT="$_OVERRIDE_ENRICHER_PORT"
+  [[ -n "$_OVERRIDE_ENRICH_POLL_INTERVAL_SECONDS" ]] && ENRICH_POLL_INTERVAL_SECONDS="$_OVERRIDE_ENRICH_POLL_INTERVAL_SECONDS"
+  [[ -n "$_OVERRIDE_ENRICH_BATCH_SIZE" ]] && ENRICH_BATCH_SIZE="$_OVERRIDE_ENRICH_BATCH_SIZE"
+  [[ -n "$_OVERRIDE_OPENAI_API_KEY" ]] && OPENAI_API_KEY="$_OVERRIDE_OPENAI_API_KEY"
+  [[ -n "$_OVERRIDE_OPENAI_MODEL" ]] && OPENAI_MODEL="$_OVERRIDE_OPENAI_MODEL"
+  [[ -n "$_OVERRIDE_OPENAI_BASE_URL" ]] && OPENAI_BASE_URL="$_OVERRIDE_OPENAI_BASE_URL"
+  [[ -n "$_OVERRIDE_ENRICH_REPLY_TONE_GUIDE" ]] && ENRICH_REPLY_TONE_GUIDE="$_OVERRIDE_ENRICH_REPLY_TONE_GUIDE"
   [[ -n "$_OVERRIDE_DB_BACKUP_DIR" ]] && DB_BACKUP_DIR="$_OVERRIDE_DB_BACKUP_DIR"
 
   POSTGRES_USER="${POSTGRES_USER:-kass}"
@@ -155,6 +176,13 @@ load_stack_config() {
   POSTGRES_PORT="${POSTGRES_PORT:-5432}"
   INGESTOR_PORT="${INGESTOR_PORT:-8791}"
   INGEST_POLL_INTERVAL_SECONDS="${INGEST_POLL_INTERVAL_SECONDS:-5.0}"
+  ENRICHER_PORT="${ENRICHER_PORT:-8792}"
+  ENRICH_POLL_INTERVAL_SECONDS="${ENRICH_POLL_INTERVAL_SECONDS:-10.0}"
+  ENRICH_BATCH_SIZE="${ENRICH_BATCH_SIZE:-25}"
+  OPENAI_API_KEY="${OPENAI_API_KEY:-}"
+  OPENAI_MODEL="${OPENAI_MODEL:-gpt-4o-mini}"
+  OPENAI_BASE_URL="${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+  ENRICH_REPLY_TONE_GUIDE="${ENRICH_REPLY_TONE_GUIDE:-}"
   DB_BACKUP_DIR="${DB_BACKUP_DIR:-${REPO_ROOT}/backups}"
 }
 
@@ -165,6 +193,7 @@ export_stack_env() {
   fi
   export HOST PORT PROJECT_REPOSITORY_PATH CAPTURE_API_KEY
   export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB POSTGRES_PORT INGESTOR_PORT INGEST_POLL_INTERVAL_SECONDS
+  export ENRICHER_PORT ENRICH_POLL_INTERVAL_SECONDS ENRICH_BATCH_SIZE OPENAI_API_KEY OPENAI_MODEL OPENAI_BASE_URL ENRICH_REPLY_TONE_GUIDE
 }
 
 remove_legacy_standalone_container() {
@@ -210,6 +239,8 @@ print_stack_summary() {
   echo "  Capture Receiver : http://${HOST}:${PORT}/health"
   echo "  Ingestor Health  : http://127.0.0.1:${INGESTOR_PORT}/health"
   echo "  Ingestor Stats   : http://127.0.0.1:${INGESTOR_PORT}/stats"
+  echo "  Enricher Health  : http://127.0.0.1:${ENRICHER_PORT}/health"
+  echo "  Enricher Stats   : http://127.0.0.1:${ENRICHER_PORT}/stats"
   echo "  Postgres         : 127.0.0.1:${POSTGRES_PORT} (db=${POSTGRES_DB}, user=${POSTGRES_USER})"
   echo "  Captures Folder  : ${PROJECT_REPOSITORY_PATH}"
   echo ""

@@ -15,7 +15,7 @@ deployment (${COMPOSE_PROJECT_NAME}).
 
 Options:
   --service <name>    Limit container listing to a specific Compose service (repeatable)
-  --env-file <path>   Path to receiver .env file (default: services/collector/receiver/.env)
+  --env-file <path>   Path to .env file (default: .env at repository root)
   -h, --help          Show this help message
 EOF
 }
@@ -80,5 +80,13 @@ if command -v curl >/dev/null 2>&1; then
 
   printf '  Ingestor Stats   (%s): ' "http://127.0.0.1:${INGESTOR_PORT}/stats"
   curl -fsS "http://127.0.0.1:${INGESTOR_PORT}/stats" 2>/dev/null || printf '(unreachable)'
+  echo ""
+
+  printf '  Enricher Health  (%s): ' "http://127.0.0.1:${ENRICHER_PORT}/health"
+  curl -fsS "http://127.0.0.1:${ENRICHER_PORT}/health" 2>/dev/null || printf '(unreachable)'
+  echo ""
+
+  printf '  Enricher Stats   (%s): ' "http://127.0.0.1:${ENRICHER_PORT}/stats"
+  curl -fsS "http://127.0.0.1:${ENRICHER_PORT}/stats" 2>/dev/null || printf '(unreachable)'
   echo ""
 fi

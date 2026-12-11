@@ -17,7 +17,7 @@ Named volumes (postgres_data) and host captures are always preserved.
 Options:
   --rm, --down        Stop and remove Compose containers and network ('docker compose down')
   --timeout <sec>     Seconds to wait before killing containers on stop (default: 10)
-  --env-file <path>   Path to receiver .env file (default: services/collector/receiver/.env)
+  --env-file <path>   Path to .env file (default: .env at repository root)
   -h, --help          Show this help message
 EOF
 }

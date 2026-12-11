@@ -112,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--token",
         default="",
-        help="Monday.com API token (defaults to $MONDAY_API_TOKEN or services/publisher/.env)",
+        help="Monday.com API token (defaults to $MONDAY_API_TOKEN or repo root .env)",
     )
     parser.add_argument(
         "--api-version",

@@ -41,7 +41,7 @@ Practical guide for connecting to the running PostgreSQL instance, navigating sc
 
 ### External SQL clients (DBeaver, pgAdmin, DataGrip, etc.)
 
-Default connection settings from [`infra/docker-compose.yml`](../infra/docker-compose.yml) (overridable via `infra/.env`):
+Default connection settings from [`infra/docker-compose.yml`](../infra/docker-compose.yml) (overridable via `.env` at the repository root):
 
 | Setting | Default |
 | --- | --- |
@@ -224,7 +224,55 @@ LIMIT 25;
 
 ---
 
-## 5. Backups & Restoring
+## 5. Verifying Enrichment
+
+*(HTTP summary: `http://127.0.0.1:8792/stats`.)*
+
+### Pending un-enriched conversations & unresolved identities
+
+```sql
+SELECT COUNT(*) AS pending_conversations
+FROM canonical.conversations c
+LEFT JOIN enrichment.entity_state es
+  ON es.entity_type = 'Conversation'
+ AND es.entity_id = c.id
+ AND es.pipeline_name = 'conversation_enrichment'
+WHERE es.entity_id IS NULL
+   OR c.revision > es.last_enriched_input_revision;
+
+SELECT COUNT(*) AS unresolved_person_identities
+FROM canonical.platform_identities
+WHERE identity_type = 'person' AND person_id IS NULL;
+```
+
+### Assigned intents, spam meta-assessment, and reply drafts
+
+```sql
+SELECT
+  c.project_id,
+  c.id AS conversation_id,
+  ca.is_spam,
+  ca.spam_reason,
+  ARRAY_AGG(ci.intent_id ORDER BY ci.confidence DESC NULLS LAST) AS intents,
+  LEFT(rs.draft_text, 90) AS reply_preview
+FROM canonical.conversations c
+LEFT JOIN enrichment.conversation_assessments ca ON ca.conversation_id = c.id
+LEFT JOIN enrichment.conversation_intents ci ON ci.conversation_id = c.id
+LEFT JOIN LATERAL (
+  SELECT draft_text
+  FROM enrichment.reply_suggestions
+  WHERE conversation_id = c.id
+  ORDER BY updated_at DESC
+  LIMIT 1
+) rs ON TRUE
+GROUP BY c.project_id, c.id, ca.is_spam, ca.spam_reason, rs.draft_text
+ORDER BY c.project_id, c.id
+LIMIT 25;
+```
+
+---
+
+## 6. Backups & Restoring
 
 ### Create a backup on the host
 

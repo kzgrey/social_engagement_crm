@@ -1,10 +1,83 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import json
 import unittest
+
+import httpx
 
 from kass_canonical import Intent
 from kass_contracts import AssignmentSource
-from kass_enricher import EnricherService, InMemoryEnrichmentRepository
+from kass_enricher import (
+    ConversationContext,
+    ConversationMessageRecord,
+    ConversationParticipantRecord,
+    EnricherService,
+    InMemoryEnrichmentRepository,
+    OpenAIConfig,
+    OpenAIConversationAnalyzer,
+    PostgresEnrichmentRepository,
+    SpamAssessmentResult,
+    UnresolvedIdentity,
+)
+from kass_enricher.models import CONVERSATION_ENRICHMENT_PIPELINE
+
+
+class _FakeCursor:
+    def __init__(self, conn: _FakeConnection) -> None:
+        self._conn = conn
+        self._rows: list[dict] = []
+
+    def __enter__(self) -> _FakeCursor:
+        return self
+
+    def __exit__(self, *args) -> None:
+        return None
+
+    def execute(self, sql: str, params=None) -> None:
+        self._conn.queries.append((sql, params))
+        if "SELECT c.id" in sql:
+            self._rows = list(self._conn.conv_id_rows)
+        elif "FROM canonical.platform_identities pi" in sql:
+            self._rows = list(self._conn.identity_rows)
+        elif "FROM canonical.external_references" in sql:
+            self._rows = []
+        elif "FROM canonical.conversations" in sql:
+            self._rows = list(self._conn.conv_detail_rows)
+        elif "FROM canonical.conversation_participants" in sql:
+            self._rows = []
+        elif "FROM canonical.messages" in sql:
+            self._rows = []
+        else:
+            self._rows = []
+
+    def fetchall(self) -> list[dict]:
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class _FakeConnection:
+    def __init__(self) -> None:
+        self.queries: list[tuple[str, object]] = []
+        self.conv_id_rows: list[dict] = []
+        self.identity_rows: list[dict] = []
+        self.conv_detail_rows: list[dict] = []
+        self.committed = False
+        self.closed = False
+
+    def cursor(self) -> _FakeCursor:
+        return _FakeCursor(self)
+
+    def commit(self) -> None:
+        self.committed = True
+
+    def rollback(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class EnricherTestCase(unittest.TestCase):
@@ -14,7 +87,6 @@ class EnricherTestCase(unittest.TestCase):
         repo.register_intent(Intent(id="intent-biz", name="Business opportunity"))
         service = EnricherService(repo)
 
-        # Human confirms speaking request
         human_changes = service.record_intent_classifications(
             conversation_id="conv-1",
             input_revision=1,
@@ -23,7 +95,6 @@ class EnricherTestCase(unittest.TestCase):
         )
         self.assertEqual(len(human_changes), 1)
 
-        # AI attempts to update same intent AND add a new pivoted intent
         ai_changes = service.record_intent_classifications(
             conversation_id="conv-1",
             input_revision=2,
@@ -32,7 +103,6 @@ class EnricherTestCase(unittest.TestCase):
             confidence=0.88,
             model_or_rule_version="intent-v1",
         )
-        # Only the new intent is emitted; human assignment is preserved
         self.assertEqual(len(ai_changes), 1)
         assignments = repo.conversation_intents["conv-1"]
         self.assertEqual(len(assignments), 2)
@@ -51,6 +121,369 @@ class EnricherTestCase(unittest.TestCase):
                 intent_ids=["intent-retired"],
                 source=AssignmentSource.AI,
             )
+
+    def test_backfill_auto_detects_existing_and_updated_conversations(self) -> None:
+        repo = InMemoryEnrichmentRepository(seed_default_intents=True)
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+        repo.add_identity(
+            UnresolvedIdentity(
+                identity_id="id-1",
+                project_id="ZackKass",
+                platform_id="linkedin",
+                identity_type="person",
+                display_name="Elena Rostova",
+                vanity_name="elena-rostova",
+                profile_url="https://www.linkedin.com/in/elena-rostova/",
+            )
+        )
+        repo.add_identity(
+            UnresolvedIdentity(
+                identity_id="id-org",
+                project_id="ZackKass",
+                platform_id="linkedin",
+                identity_type="organization",
+                display_name="AI Summit Corp",
+            )
+        )
+
+        ctx = ConversationContext(
+            conversation_id="conv-speak-1",
+            project_id="ZackKass",
+            platform_id="linkedin",
+            subject="Keynote invitation",
+            revision=1,
+            updated_at=t0,
+            participants=[
+                ConversationParticipantRecord(
+                    identity_id="id-1",
+                    display_name="Elena Rostova",
+                    vanity_name="elena-rostova",
+                )
+            ],
+            messages=[
+                ConversationMessageRecord(
+                    id="msg-1",
+                    author_identity_id="id-1",
+                    author_display_name="Elena Rostova",
+                    content=(
+                        "Hi Zack, we would love to invite you as a keynote speaker at the "
+                        "Global AI Summit this fall. Great meeting you at the conference earlier!"
+                    ),
+                    updated_at=t0,
+                )
+            ],
+        )
+        repo.add_conversation(ctx)
+
+        service = EnricherService(repo)
+        first = service.run_backfill_scan()
+        self.assertEqual(first.identities_found, 1)
+        self.assertEqual(first.identities_resolved, 1)
+        self.assertEqual(first.conversations_found, 1)
+        self.assertEqual(first.conversations_enriched, 1)
+        self.assertEqual(len(repo.people), 1)
+        self.assertIsNotNone(repo.identities["id-1"].person_id)
+        self.assertIsNone(repo.identities["id-org"].person_id)
+
+        assigned_ids = {ci.intent_id for ci in repo.conversation_intents["conv-speak-1"]}
+        self.assertIn("speaking_request", assigned_ids)
+        self.assertFalse(repo.conversation_assessments["conv-speak-1"].is_spam)
+        self.assertEqual(len(repo.events), 1)
+        self.assertEqual(next(iter(repo.events.values())).name, "Global AI Summit")
+        self.assertEqual(len(repo.reply_suggestions["conv-speak-1"]), 1)
+
+        # Second scan detects nothing new -> idempotent
+        second = service.run_backfill_scan()
+        self.assertEqual(second.conversations_found, 0)
+        self.assertEqual(second.identities_found, 0)
+
+        # A new message arrives later -> latest_source_updated_at advances -> auto-detected!
+        t1 = t0 + timedelta(minutes=15)
+        ctx.messages.append(
+            ConversationMessageRecord(
+                id="msg-2",
+                author_identity_id="id-1",
+                author_display_name="Elena Rostova",
+                content="Also exploring an advisory board seat with our leadership team.",
+                updated_at=t1,
+            )
+        )
+        third = service.run_backfill_scan()
+        self.assertEqual(third.conversations_found, 1)
+        self.assertEqual(third.conversations_enriched, 1)
+        updated_ids = {ci.intent_id for ci in repo.conversation_intents["conv-speak-1"]}
+        self.assertIn("advisory_request", updated_ids)
+        self.assertIn("speaking_request", updated_ids)
+
+    def test_person_resolution_respects_project_isolation_and_display_name_rule(self) -> None:
+        repo = InMemoryEnrichmentRepository(seed_default_intents=True)
+        # Same display name, different profile URLs -> MUST create 2 distinct People
+        repo.add_identity(
+            UnresolvedIdentity(
+                identity_id="id-a1",
+                project_id="Kevin",
+                platform_id="linkedin",
+                display_name="Alex Smith",
+                vanity_name="alex-smith-1",
+                profile_url="https://www.linkedin.com/in/alex-smith-1",
+            )
+        )
+        repo.add_identity(
+            UnresolvedIdentity(
+                identity_id="id-a2",
+                project_id="Kevin",
+                platform_id="linkedin",
+                display_name="Alex Smith",
+                vanity_name="alex-smith-2",
+                profile_url="https://www.linkedin.com/in/alex-smith-2",
+            )
+        )
+        # Same profile URL as id-a1, but different project -> MUST stay segregated
+        repo.add_identity(
+            UnresolvedIdentity(
+                identity_id="id-b1",
+                project_id="ZackKass",
+                platform_id="linkedin",
+                display_name="Alex Smith",
+                vanity_name="alex-smith-1",
+                profile_url="https://www.linkedin.com/in/alex-smith-1",
+            )
+        )
+        # Same profile URL as id-a1 inside same project -> shares Person
+        repo.add_identity(
+            UnresolvedIdentity(
+                identity_id="id-a1-dup",
+                project_id="Kevin",
+                platform_id="linkedin",
+                display_name="Alex Smith",
+                vanity_name="alex-smith-1",
+                profile_url="https://www.linkedin.com/in/alex-smith-1/",
+            )
+        )
+
+        service = EnricherService(repo)
+        summary = service.run_backfill_scan()
+        self.assertEqual(summary.identities_resolved, 4)
+        self.assertEqual(len(repo.people), 3)
+        self.assertEqual(repo.identities["id-a1"].person_id, repo.identities["id-a1-dup"].person_id)
+        self.assertNotEqual(repo.identities["id-a1"].person_id, repo.identities["id-a2"].person_id)
+        self.assertNotEqual(repo.identities["id-a1"].person_id, repo.identities["id-b1"].person_id)
+
+    def test_spam_as_meta_concept_auto_runs_all_and_respects_human_override(self) -> None:
+        repo = InMemoryEnrichmentRepository(seed_default_intents=True)
+        t0 = datetime(2026, 12, 10, 14, 0, tzinfo=timezone.utc)
+        ctx = ConversationContext(
+            conversation_id="conv-spam-1",
+            project_id="Kevin",
+            platform_id="linkedin",
+            subject="Quick question",
+            revision=1,
+            updated_at=t0,
+            participants=[
+                ConversationParticipantRecord(identity_id="id-sdr", display_name="Sam Rep")
+            ],
+            messages=[
+                ConversationMessageRecord(
+                    id="msg-s1",
+                    author_display_name="Sam Rep",
+                    content=(
+                        "Quick question — are you the right person for SEO services and lead generation? "
+                        "Book a 15-min call for guaranteed ROI on a partnership."
+                    ),
+                    updated_at=t0,
+                )
+            ],
+        )
+        repo.add_conversation(ctx)
+
+        service = EnricherService(repo)
+        summary = service.run_backfill_scan()
+        self.assertEqual(summary.conversations_enriched, 1)
+
+        assessment = repo.conversation_assessments["conv-spam-1"]
+        self.assertTrue(assessment.is_spam)
+        # Topical intents & reply suggestion still run automatically
+        self.assertIn(
+            "business_opportunity",
+            {ci.intent_id for ci in repo.conversation_intents["conv-spam-1"]},
+        )
+        self.assertEqual(len(repo.reply_suggestions["conv-spam-1"]), 1)
+        self.assertIn("pass", repo.reply_suggestions["conv-spam-1"][0].draft_text.lower())
+
+        # Human clears spam flag -> subsequent rule/AI runs must NOT flip it back
+        repo.record_spam_assessment(
+            conversation_id="conv-spam-1",
+            project_id="Kevin",
+            input_revision=1,
+            assessment=SpamAssessmentResult(is_spam=False, confidence=1.0, reason="Verified partner"),
+            source=AssignmentSource.HUMAN,
+            model_or_rule_version="human-review",
+        )
+        ctx.revision = 2
+        service.run_backfill_scan()
+        self.assertFalse(repo.conversation_assessments["conv-spam-1"].is_spam)
+        self.assertEqual(repo.conversation_assessments["conv-spam-1"].spam_assignment_source, "human")
+
+    def test_openai_analyzer_integration_and_failure_marking(self) -> None:
+        repo = InMemoryEnrichmentRepository(seed_default_intents=True)
+        t0 = datetime(2026, 12, 10, 15, 0, tzinfo=timezone.utc)
+        ctx = ConversationContext(
+            conversation_id="conv-ai-1",
+            project_id="ZackKass",
+            platform_id="linkedin",
+            subject="Keynote in Austin",
+            revision=1,
+            updated_at=t0,
+            participants=[ConversationParticipantRecord(identity_id="id-2", display_name="Maya Lin")],
+            messages=[
+                ConversationMessageRecord(
+                    id="msg-a1",
+                    author_display_name="Maya Lin",
+                    content="Hi Zack, we'd love you to keynote Future Horizon Conference in Austin.",
+                    updated_at=t0,
+                )
+            ],
+        )
+        repo.add_conversation(ctx)
+
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            self.assertEqual(request.headers["authorization"], "Bearer test-sk-123")
+            content = json.dumps(
+                {
+                    "intents": [
+                        {
+                            "intent_id": "speaking_request",
+                            "confidence": 0.96,
+                            "evidence": "keynote Future Horizon Conference",
+                        },
+                        {
+                            "intent_id": "invented_hallucinated_intent",
+                            "confidence": 0.99,
+                            "evidence": "should be ignored",
+                        },
+                    ],
+                    "spam": {
+                        "is_spam": False,
+                        "confidence": 0.97,
+                        "reason": "Specific personal keynote invitation.",
+                    },
+                    "events": [
+                        {
+                            "name": "Future Horizon Conference",
+                            "organization": "Future Horizon",
+                            "location": "Austin",
+                            "confidence": 0.94,
+                            "evidence": "Future Horizon Conference in Austin",
+                        }
+                    ],
+                    "reply": {
+                        "draft_text": "Hi Maya, thanks for reaching out! Could you share the dates and audience details for Future Horizon Conference?",
+                        "rationale": "Direct speaking inquiry with venue context.",
+                    },
+                }
+            )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": content}}]},
+            )
+
+        client = httpx.Client(transport=httpx.MockTransport(ok_handler))
+        analyzer = OpenAIConversationAnalyzer(
+            OpenAIConfig(api_key="test-sk-123", model="gpt-4o-mini"),
+            client=client,
+        )
+        service = EnricherService(repo, openai_analyzer=analyzer)
+        summary = service.run_backfill_scan()
+        self.assertEqual(summary.conversations_enriched, 1)
+        self.assertEqual(summary.conversations_failed, 0)
+
+        intents = repo.conversation_intents["conv-ai-1"]
+        self.assertEqual([i.intent_id for i in intents], ["speaking_request"])
+        self.assertEqual(intents[0].assignment_source, "ai")
+        self.assertEqual(len(repo.events), 1)
+        ev = next(iter(repo.events.values()))
+        self.assertEqual(ev.location, "Austin")
+        self.assertEqual(repo.reply_suggestions["conv-ai-1"][0].assignment_source, "ai")
+
+        # Simulate OpenAI API 500 error on new message -> marks state failed for retry
+        ctx.messages.append(
+            ConversationMessageRecord(
+                id="msg-a2",
+                author_display_name="Maya Lin",
+                content="Dates are March 12-14.",
+                updated_at=t0 + timedelta(minutes=5),
+            )
+        )
+
+        def fail_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, json={"error": {"message": "upstream outage"}})
+
+        fail_client = httpx.Client(transport=httpx.MockTransport(fail_handler))
+        fail_analyzer = OpenAIConversationAnalyzer(
+            OpenAIConfig(api_key="test-sk-123", model="gpt-4o-mini"),
+            client=fail_client,
+        )
+        fail_service = EnricherService(repo, openai_analyzer=fail_analyzer)
+        fail_summary = fail_service.run_backfill_scan()
+        self.assertEqual(fail_summary.conversations_failed, 1)
+        self.assertEqual(
+            repo.entity_state[("Conversation", "conv-ai-1", CONVERSATION_ENRICHMENT_PIPELINE)]["status"],
+            "failed",
+        )
+
+    def test_postgres_repository_auto_detection_queries(self) -> None:
+        fake_conn = _FakeConnection()
+        fake_conn.conv_id_rows = [{"id": "conv-pg-1"}]
+        fake_conn.conv_detail_rows = [
+            {
+                "id": "conv-pg-1",
+                "project_id": "ZackKass",
+                "platform_id": "linkedin",
+                "subject": "Advisory chat",
+                "revision": 1,
+                "updated_at": datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc),
+            }
+        ]
+        fake_conn.identity_rows = [
+            {
+                "identity_id": "id-pg-1",
+                "project_id": "ZackKass",
+                "platform_id": "linkedin",
+                "person_id": None,
+                "identity_type": "person",
+                "username": "jdoe",
+                "vanity_name": "jdoe",
+                "display_name": "Jane Doe",
+                "profile_url": "https://www.linkedin.com/in/jdoe",
+            }
+        ]
+
+        repo = PostgresEnrichmentRepository(
+            "postgresql://kass:kass@localhost:5432/kass_crm",
+            connect_fn=lambda _dsn: fake_conn,
+        )
+        convs = repo.find_conversations_needing_enrichment()
+        idents = repo.find_identities_needing_resolution()
+
+        self.assertEqual(len(convs), 1)
+        self.assertEqual(convs[0].conversation_id, "conv-pg-1")
+        self.assertEqual(len(idents), 1)
+        self.assertEqual(idents[0].identity_id, "id-pg-1")
+
+        conv_sql = next(
+            sql for sql, _ in fake_conn.queries if "SELECT c.id" in sql
+        )
+        self.assertIn("es.entity_id IS NULL", conv_sql)
+        self.assertIn("c.revision > es.last_enriched_input_revision", conv_sql)
+        self.assertIn("msg_agg.max_msg_updated_at", conv_sql)
+
+        ident_sql = next(
+            sql for sql, _ in fake_conn.queries if "FROM canonical.platform_identities pi" in sql
+        )
+        self.assertIn("pi.identity_type = 'person'", ident_sql)
+        self.assertIn("pi.person_id IS NULL", ident_sql)
 
 
 if __name__ == "__main__":

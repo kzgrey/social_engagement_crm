@@ -4,10 +4,16 @@ import { fileURLToPath } from 'node:url';
 import { createCaptureServer } from './app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const envPath = path.resolve(__dirname, '../.env');
+const rootEnvPath = path.resolve(__dirname, '../../../../.env');
+const legacyEnvPath = path.resolve(__dirname, '../.env');
 
-if (typeof process.loadEnvFile === 'function' && fs.existsSync(envPath)) {
-  process.loadEnvFile(envPath);
+if (typeof process.loadEnvFile === 'function') {
+  if (fs.existsSync(rootEnvPath)) {
+    process.loadEnvFile(rootEnvPath);
+  }
+  if (fs.existsSync(legacyEnvPath)) {
+    process.loadEnvFile(legacyEnvPath);
+  }
 }
 
 const HOST = process.env.HOST || '127.0.0.1';

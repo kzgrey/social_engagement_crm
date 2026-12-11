@@ -26,7 +26,7 @@ Options:
   -NoFollow           Print logs and exit instead of streaming
   -Tail <lines>       Number of trailing log lines per service (default: 100)
   -Service <name[]>   Filter logs to specific Compose service(s)
-  -EnvFile <path>     Path to receiver .env file (default: services\collector\receiver\.env)
+  -EnvFile <path>     Path to .env file (default: .env at repository root)
   -Help               Show this help message
 "@
   exit 0

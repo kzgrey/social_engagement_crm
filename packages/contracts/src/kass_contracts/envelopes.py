@@ -146,6 +146,7 @@ class EnrichmentChange:
     revision: int
     input_revision: int
     assignment_source: AssignmentSource
+    project_id: str = "Default"
     change_id: str = field(default_factory=_new_id)
     occurred_at: datetime = field(default_factory=_utc_now)
     confidence: Optional[float] = None

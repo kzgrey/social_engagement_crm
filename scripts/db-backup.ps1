@@ -24,7 +24,7 @@ Options:
   -Format <plain|custom>  'plain' writes .sql (default); 'custom' writes compressed .dump for pg_restore
   -OutputDir <path>       Host backup directory (default: $env:DB_BACKUP_DIR or <repo>\backups)
   -KeepLast <n>           Optional retention count to prune older backups (0 = keep all)
-  -EnvFile <path>         Optional receiver .env path
+  -EnvFile <path>         Path to .env file (default: .env at repository root)
   -Help                   Show this help message
 "@
   exit 0

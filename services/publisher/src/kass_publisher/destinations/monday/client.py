@@ -8,6 +8,8 @@ from typing import Any, Callable, Optional
 import urllib.error
 import urllib.request
 
+from kass_contracts import find_repo_root, parse_env_file
+
 
 DEFAULT_MONDAY_API_URL = "https://api.monday.com/v2"
 DEFAULT_MONDAY_API_VERSION = "2025-04"
@@ -48,13 +50,15 @@ def parse_column_labels(settings_str: str | None) -> list[str]:
 
 
 def load_env_token(env_paths: list[Path] | None = None) -> tuple[str, str]:
-    """Load MONDAY_API_TOKEN (and optional MONDAY_API_VERSION) from .env files."""
+    """Load MONDAY_API_TOKEN (and optional MONDAY_API_VERSION) from root .env (with legacy fallback)."""
     if env_paths is None:
+        root = find_repo_root()
         here = Path(__file__).resolve()
         candidates = [
+            root / ".env",
+            Path.cwd() / ".env",
             here.parents[4] / ".env",
             Path.cwd() / "services" / "publisher" / ".env",
-            Path.cwd() / ".env",
         ]
     else:
         candidates = env_paths
@@ -62,21 +66,15 @@ def load_env_token(env_paths: list[Path] | None = None) -> tuple[str, str]:
     token = ""
     version = ""
     for path in candidates:
-        if not path.is_file():
+        values = parse_env_file(path)
+        if not values:
             continue
-        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            if line.startswith("export "):
-                line = line[len("export ") :].strip()
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip().strip('"').strip("'")
-            if key in ("MONDAY_API_TOKEN", "MONDAY_API_KEY") and val and not token:
-                token = val
-            elif key == "MONDAY_API_VERSION" and val and not version:
-                version = val
+        if not token:
+            token = values.get("MONDAY_API_TOKEN") or values.get("MONDAY_API_KEY") or ""
+        if not version:
+            version = values.get("MONDAY_API_VERSION") or ""
+        if token and version:
+            break
     return token, version
 
 
@@ -94,7 +92,7 @@ class MondayReadOnlyClient:
         if not self.api_token or not self.api_token.strip():
             raise ValueError(
                 "Missing Monday.com API token. Pass --token, set MONDAY_API_TOKEN, "
-                "or add MONDAY_API_TOKEN to services/publisher/.env."
+                "or add MONDAY_API_TOKEN to the repo root .env."
             )
 
     def _post_graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:

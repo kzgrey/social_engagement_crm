@@ -23,7 +23,7 @@ Build the Docker Compose images for $ComposeProjectName
 Options:
   -NoCache            Build images without using Docker layer cache
   -Service <name[]>   Limit build to specific Compose service(s)
-  -EnvFile <path>     Path to receiver .env file (default: services\collector\receiver\.env)
+  -EnvFile <path>     Path to .env file (default: .env at repository root)
   -Help               Show this help message
 "@
   exit 0

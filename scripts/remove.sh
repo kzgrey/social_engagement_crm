@@ -19,7 +19,7 @@ preserved by default (pass --volumes to also delete postgres_data).
 Options:
   --rmi               Also remove locally built Compose images ('--rmi local')
   --volumes           Also remove named Docker volumes (DELETES postgres_data!)
-  --env-file <path>   Path to receiver .env file (default: services/collector/receiver/.env)
+  --env-file <path>   Path to .env file (default: .env at repository root)
   -h, --help          Show this help message
 EOF
 }

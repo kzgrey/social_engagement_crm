@@ -3,7 +3,7 @@
 $ScriptDir = $PSScriptRoot
 $RepoRoot = (Resolve-Path (Join-Path $ScriptDir '..')).Path
 $ServerDir = [System.IO.Path]::Combine($RepoRoot, 'services', 'collector', 'receiver')
-$DefaultEnvFile = Join-Path $ServerDir '.env'
+$DefaultEnvFile = Join-Path $RepoRoot '.env'
 $ContainerDataPath = '/data'
 
 function Import-EnvFile {
@@ -58,6 +58,7 @@ function Get-ServerDockerConfig {
     [string]$EnvFile = ''
   )
 
+  $explicitEnv = -not [string]::IsNullOrWhiteSpace($EnvFile) -or -not [string]::IsNullOrWhiteSpace($env:ENV_FILE)
   $resolvedEnvFile = if (-not [string]::IsNullOrWhiteSpace($EnvFile)) {
     $EnvFile
   } elseif (-not [string]::IsNullOrWhiteSpace($env:ENV_FILE)) {
@@ -66,7 +67,13 @@ function Get-ServerDockerConfig {
     $DefaultEnvFile
   }
 
-  $fileVars = Import-EnvFile -Path $resolvedEnvFile
+  $fileVars = @{}
+  if (-not $explicitEnv) {
+    $legacyReceiverEnv = Import-EnvFile -Path (Join-Path $ServerDir '.env')
+    foreach ($k in $legacyReceiverEnv.Keys) { $fileVars[$k] = $legacyReceiverEnv[$k] }
+  }
+  $primaryVars = Import-EnvFile -Path $resolvedEnvFile
+  foreach ($k in $primaryVars.Keys) { $fileVars[$k] = $primaryVars[$k] }
 
   $bindHost = if (-not [string]::IsNullOrWhiteSpace($env:HOST)) {
     $env:HOST
@@ -208,17 +215,24 @@ function Get-StackConfig {
   )
 
   $base = Get-ServerDockerConfig -EnvFile $EnvFile
-  $infraEnvFile = [System.IO.Path]::Combine($RepoRoot, 'infra', '.env')
-  $infraVars = Import-EnvFile -Path $infraEnvFile
-  $receiverVars = Import-EnvFile -Path $base.EnvFile
+  $primaryVars = Import-EnvFile -Path $base.EnvFile
+  $infraVars = Import-EnvFile -Path ([System.IO.Path]::Combine($RepoRoot, 'infra', '.env'))
+  $enricherVars = Import-EnvFile -Path ([System.IO.Path]::Combine($RepoRoot, 'services', 'enricher', '.env'))
+  $receiverVars = Import-EnvFile -Path ([System.IO.Path]::Combine($ServerDir, '.env'))
 
   function Resolve-Val([string]$Key, [string]$DefaultVal) {
     $envItem = Get-Item -Path "Env:$Key" -ErrorAction SilentlyContinue
     if ($envItem -and -not [string]::IsNullOrWhiteSpace($envItem.Value)) {
       return $envItem.Value
     }
+    if ($primaryVars.ContainsKey($Key) -and -not [string]::IsNullOrWhiteSpace($primaryVars[$Key])) {
+      return $primaryVars[$Key]
+    }
     if ($infraVars.ContainsKey($Key) -and -not [string]::IsNullOrWhiteSpace($infraVars[$Key])) {
       return $infraVars[$Key]
+    }
+    if ($enricherVars.ContainsKey($Key) -and -not [string]::IsNullOrWhiteSpace($enricherVars[$Key])) {
+      return $enricherVars[$Key]
     }
     if ($receiverVars.ContainsKey($Key) -and -not [string]::IsNullOrWhiteSpace($receiverVars[$Key])) {
       return $receiverVars[$Key]
@@ -238,6 +252,13 @@ function Get-StackConfig {
     PostgresPort          = Resolve-Val 'POSTGRES_PORT' '5432'
     IngestorPort          = Resolve-Val 'INGESTOR_PORT' '8791'
     IngestPollInterval    = Resolve-Val 'INGEST_POLL_INTERVAL_SECONDS' '5.0'
+    EnricherPort          = Resolve-Val 'ENRICHER_PORT' '8792'
+    EnrichPollInterval    = Resolve-Val 'ENRICH_POLL_INTERVAL_SECONDS' '10.0'
+    EnrichBatchSize       = Resolve-Val 'ENRICH_BATCH_SIZE' '25'
+    OpenAiApiKey          = Resolve-Val 'OPENAI_API_KEY' ''
+    OpenAiModel           = Resolve-Val 'OPENAI_MODEL' 'gpt-4o-mini'
+    OpenAiBaseUrl         = Resolve-Val 'OPENAI_BASE_URL' 'https://api.openai.com/v1'
+    EnrichReplyToneGuide  = Resolve-Val 'ENRICH_REPLY_TONE_GUIDE' ''
     BackupDir             = Resolve-Val 'DB_BACKUP_DIR' (Join-Path $RepoRoot 'backups')
   }
 }
@@ -265,6 +286,13 @@ function Set-StackEnvironment {
   $env:POSTGRES_PORT = $Config.PostgresPort
   $env:INGESTOR_PORT = $Config.IngestorPort
   $env:INGEST_POLL_INTERVAL_SECONDS = $Config.IngestPollInterval
+  $env:ENRICHER_PORT = $Config.EnricherPort
+  $env:ENRICH_POLL_INTERVAL_SECONDS = $Config.EnrichPollInterval
+  $env:ENRICH_BATCH_SIZE = $Config.EnrichBatchSize
+  $env:OPENAI_API_KEY = $Config.OpenAiApiKey
+  $env:OPENAI_MODEL = $Config.OpenAiModel
+  $env:OPENAI_BASE_URL = $Config.OpenAiBaseUrl
+  $env:ENRICH_REPLY_TONE_GUIDE = $Config.EnrichReplyToneGuide
   return $repoPath
 }
 
@@ -322,6 +350,8 @@ function Write-StackSummary {
   Write-Output "  Capture Receiver : http://$($Config.BindHost):$($Config.Port)/health"
   Write-Output "  Ingestor Health  : http://127.0.0.1:$($Config.IngestorPort)/health"
   Write-Output "  Ingestor Stats   : http://127.0.0.1:$($Config.IngestorPort)/stats"
+  Write-Output "  Enricher Health  : http://127.0.0.1:$($Config.EnricherPort)/health"
+  Write-Output "  Enricher Stats   : http://127.0.0.1:$($Config.EnricherPort)/stats"
   Write-Output "  Postgres         : 127.0.0.1:$($Config.PostgresPort) (db=$($Config.PostgresDb), user=$($Config.PostgresUser))"
   Write-Output "  Captures Folder  : $($Config.ProjectRepositoryPath)"
   Write-Output ''

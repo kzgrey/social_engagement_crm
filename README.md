@@ -13,14 +13,16 @@ Synchronization Pipeline microservices for collecting social and media interacti
 - `services/ingestor/` — Python service for `RawCapture` normalization, `ExternalReference` deduplication, and canonical persistence.
 - `services/enricher/` — Python service for intent classification, person resolution, event correlation, and reply drafting.
 - `services/publisher/` — Python service for Monday.com publishing, `PublishingReference` reconciliation, and `Intent` config sync.
-- `infra/` — `docker-compose.yml` and PostgreSQL starter schema (`infra/db/001_initial_schema.sql`).
-- `scripts/` — Bash (`.sh`) and PowerShell (`.ps1`) scripts for managing the Docker Compose deployment (`start`, `restart`, `stop`, `psql`, `db-backup`) and CLI utilities.
+- `infra/` — `docker-compose.yml` and PostgreSQL schema (`infra/db/001_initial_schema.sql` through `003_enrichment_tables.sql`).
+- `scripts/` — Bash (`.sh`) and PowerShell (`.ps1`) scripts for managing the Docker Compose deployment (`start`, `restart`, `stop`, `build`, `status`, `logs`, `remove`, `psql`, `db-backup`, `enrich`) and CLI utilities.
 
 ## Quick Start
 
-### 1. Push-Button Full Stack (Postgres + Capture Receiver + Ingestor)
+### 1. Configure Root `.env` & Start Full Stack (Postgres + Receiver + Ingestor + Enricher)
 
-Build and start PostgreSQL (`infra/db/*.sql`), the Capture Receiver (`:8787`), and the continuous Ingestor worker (`:8791`) in one command (uses `PROJECT_REPOSITORY_PATH` from `services/collector/receiver/.env`):
+Copy [`.env.example`](.env.example) to `.env` at the repository root and set values like `PROJECT_REPOSITORY_PATH`, `OPENAI_API_KEY`, and `MONDAY_API_TOKEN`.
+
+Build and start PostgreSQL (`infra/db/*.sql`), the Capture Receiver (`:8787`), the continuous Ingestor worker (`:8791`), and the Enricher service (`:8792`, auto-detecting un-enriched canonical rows with OpenAI or rule fallback) in one command:
 
 ```powershell
 .\scripts\start.ps1

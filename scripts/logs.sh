@@ -20,7 +20,7 @@ Options:
   --no-follow         Print logs and exit instead of streaming
   --tail <lines>      Number of trailing log lines per service (default: 100)
   --service <name>    Filter logs to a specific Compose service (repeatable)
-  --env-file <path>   Path to receiver .env file (default: services/collector/receiver/.env)
+  --env-file <path>   Path to .env file (default: .env at repository root)
   -h, --help          Show this help message
 EOF
 }

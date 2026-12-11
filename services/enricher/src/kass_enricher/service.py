@@ -1,14 +1,60 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from typing import Optional
+
+from kass_canonical import Intent
 from kass_contracts import AssignmentSource, EnrichmentChange
-from kass_enricher.repository import InMemoryEnrichmentRepository
+from kass_enricher.models import (
+    ConversationContext,
+    EnrichmentScanSummary,
+)
+from kass_enricher.openai_client import (
+    OpenAIConfig,
+    OpenAIConversationAnalysis,
+    OpenAIConversationAnalyzer,
+)
+from kass_enricher.pipelines.event_correlator import EventCorrelator
+from kass_enricher.pipelines.intent_classifier import IntentClassifier, RULE_MODEL_VERSION
+from kass_enricher.pipelines.person_resolver import (
+    PERSON_RESOLVER_VERSION,
+    PersonResolver,
+)
+from kass_enricher.pipelines.reply_suggester import ReplySuggester
+from kass_enricher.repository import EnrichmentRepository
 
 
 class EnricherService:
-    """Applies enrichment pipelines without mutating canonical source records."""
+    """Applies enrichment pipelines without mutating canonical source content."""
 
-    def __init__(self, repository: InMemoryEnrichmentRepository) -> None:
+    def __init__(
+        self,
+        repository: EnrichmentRepository,
+        *,
+        openai_analyzer: Optional[OpenAIConversationAnalyzer] = None,
+        intent_classifier: Optional[IntentClassifier] = None,
+        person_resolver: Optional[PersonResolver] = None,
+        event_correlator: Optional[EventCorrelator] = None,
+        reply_suggester: Optional[ReplySuggester] = None,
+    ) -> None:
         self.repository = repository
+        self.openai_analyzer = openai_analyzer
+        self.intent_classifier = intent_classifier or IntentClassifier()
+        self.person_resolver = person_resolver or PersonResolver()
+        self.event_correlator = event_correlator or EventCorrelator()
+        self.reply_suggester = reply_suggester or ReplySuggester()
+
+    @classmethod
+    def from_env(cls, repository: EnrichmentRepository) -> EnricherService:
+        cfg = OpenAIConfig.from_env()
+        analyzer = OpenAIConversationAnalyzer(cfg) if cfg.enabled else None
+        return cls(repository=repository, openai_analyzer=analyzer)
+
+    @property
+    def active_model_version(self) -> str:
+        if self.openai_analyzer and self.openai_analyzer.config.enabled:
+            return f"openai:{self.openai_analyzer.config.model}"
+        return RULE_MODEL_VERSION
 
     def record_intent_classifications(
         self,
@@ -17,6 +63,7 @@ class EnricherService:
         input_revision: int,
         intent_ids: list[str],
         source: AssignmentSource,
+        project_id: str = "Default",
         confidence: float | None = None,
         evidence: str | None = None,
         model_or_rule_version: str | None = None,
@@ -29,6 +76,7 @@ class EnricherService:
                 intent_id=intent_id,
                 source=source,
                 input_revision=input_revision,
+                project_id=project_id,
                 confidence=confidence,
                 evidence=evidence,
                 model_or_rule_version=model_or_rule_version,
@@ -36,3 +84,143 @@ class EnricherService:
             if change is not None:
                 emitted.append(change)
         return emitted
+
+    def enrich_conversation(
+        self,
+        ctx: ConversationContext,
+        *,
+        enabled_intents: Optional[list[Intent]] = None,
+    ) -> list[EnrichmentChange]:
+        """Run intent + spam meta + event correlation + reply drafting for a conversation."""
+        intents = (
+            enabled_intents
+            if enabled_intents is not None
+            else self.repository.list_enabled_intents()
+        )
+        emitted: list[EnrichmentChange] = []
+        version = self.active_model_version
+
+        try:
+            ai_analysis: Optional[OpenAIConversationAnalysis] = None
+            if self.openai_analyzer and self.openai_analyzer.config.enabled:
+                ai_analysis = self.openai_analyzer.analyze_conversation(ctx, intents)
+
+            classification = self.intent_classifier.classify(
+                ctx, intents, ai_analysis=ai_analysis
+            )
+            version = classification.model_or_rule_version
+
+            for match in classification.intents:
+                change = self.repository.assign_intent(
+                    conversation_id=ctx.conversation_id,
+                    intent_id=match.intent_id,
+                    source=classification.assignment_source,
+                    input_revision=ctx.revision,
+                    project_id=ctx.project_id,
+                    confidence=match.confidence,
+                    evidence=match.evidence,
+                    model_or_rule_version=classification.model_or_rule_version,
+                )
+                if change is not None:
+                    emitted.append(change)
+
+            spam_change = self.repository.record_spam_assessment(
+                conversation_id=ctx.conversation_id,
+                project_id=ctx.project_id,
+                input_revision=ctx.revision,
+                assessment=classification.spam,
+                source=classification.assignment_source,
+                model_or_rule_version=classification.model_or_rule_version,
+            )
+            if spam_change is not None:
+                emitted.append(spam_change)
+
+            event_result = self.event_correlator.correlate(ctx, ai_analysis=ai_analysis)
+            for ev in event_result.events:
+                ev_change = self.repository.record_event_correlation(
+                    conversation_id=ctx.conversation_id,
+                    project_id=ctx.project_id,
+                    input_revision=ctx.revision,
+                    match=ev,
+                    source=event_result.assignment_source,
+                    model_or_rule_version=event_result.model_or_rule_version,
+                )
+                if ev_change is not None:
+                    emitted.append(ev_change)
+
+            reply_result = self.reply_suggester.suggest(
+                ctx, classification, ai_analysis=ai_analysis
+            )
+            reply_change = self.repository.record_reply_suggestion(
+                conversation_id=ctx.conversation_id,
+                project_id=ctx.project_id,
+                input_revision=ctx.revision,
+                draft_text=reply_result.draft_text,
+                rationale=reply_result.rationale,
+                source=reply_result.assignment_source,
+                model_or_rule_version=reply_result.model_or_rule_version,
+            )
+            if reply_change is not None:
+                emitted.append(reply_change)
+
+            self.repository.mark_conversation_enriched(
+                ctx,
+                status="succeeded",
+                model_or_rule_version=version,
+            )
+            return emitted
+        except Exception as exc:
+            self.repository.mark_conversation_enriched(
+                ctx,
+                status="failed",
+                model_or_rule_version=version,
+                error_message=str(exc),
+            )
+            raise
+
+    def run_backfill_scan(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        force: bool = False,
+        identity_limit: int = 200,
+        conversation_limit: int = 50,
+    ) -> EnrichmentScanSummary:
+        """Auto-detect and enrich un-enriched/updated identities and conversations."""
+        summary = EnrichmentScanSummary()
+
+        identities = self.repository.find_identities_needing_resolution(
+            project_id=project_id, force=force, limit=identity_limit
+        )
+        summary.identities_found = len(identities)
+        for ident in identities:
+            try:
+                _person, change = self.person_resolver.resolve(self.repository, ident)
+                summary.identities_resolved += 1
+                if change is not None:
+                    summary.changes_emitted += 1
+            except Exception as exc:
+                summary.identities_failed += 1
+                summary.errors.append(f"identity {ident.identity_id}: {exc}")
+                self.repository.mark_identity_failed(
+                    ident,
+                    error_message=str(exc),
+                    model_or_rule_version=PERSON_RESOLVER_VERSION,
+                )
+
+        enabled_intents = self.repository.list_enabled_intents()
+        conversations = self.repository.find_conversations_needing_enrichment(
+            project_id=project_id, force=force, limit=conversation_limit
+        )
+        summary.conversations_found = len(conversations)
+        for ctx in conversations:
+            try:
+                changes = self.enrich_conversation(ctx, enabled_intents=enabled_intents)
+                summary.conversations_enriched += 1
+                summary.changes_emitted += len(changes)
+            except Exception as exc:
+                summary.conversations_failed += 1
+                summary.errors.append(f"conversation {ctx.conversation_id}: {exc}")
+
+        summary.completed_at = datetime.now(timezone.utc)
+        return summary

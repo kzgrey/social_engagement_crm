@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
+import tempfile
 import unittest
 
 from kass_contracts import (
@@ -11,6 +14,7 @@ from kass_contracts import (
     PublishingResult,
     PublishingStatus,
     RawCapture,
+    load_repo_env,
 )
 
 
@@ -75,6 +79,45 @@ class ContractsTestCase(unittest.TestCase):
         self.assertEqual(canonical.to_dict()["operation"], "create")
         self.assertEqual(enrichment.to_dict()["assignment_source"], "ai")
         self.assertEqual(publishing.to_dict()["status"], "succeeded")
+
+    def test_load_repo_env_prefers_root_and_preserves_existing_environ(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / ".git").mkdir()
+            (root / ".env").write_text(
+                'OPENAI_API_KEY="sk-root"\nMONDAY_API_TOKEN=\'mon-root\'\nexport TEST_PORT="9001"\n',
+                encoding="utf-8",
+            )
+            fallback = root / "legacy.env"
+            fallback.write_text('OPENAI_API_KEY="sk-legacy"\nLEGACY_ONLY="yes"\n', encoding="utf-8")
+
+            prev_port = os.environ.get("TEST_PORT")
+            prev_key = os.environ.get("OPENAI_API_KEY")
+            prev_mon = os.environ.get("MONDAY_API_TOKEN")
+            prev_leg = os.environ.get("LEGACY_ONLY")
+            try:
+                os.environ["TEST_PORT"] = "7777"
+                os.environ.pop("OPENAI_API_KEY", None)
+                os.environ.pop("MONDAY_API_TOKEN", None)
+                os.environ.pop("LEGACY_ONLY", None)
+
+                loaded = load_repo_env(repo_root=root, fallback_paths=(fallback,))
+                self.assertEqual(loaded, (root / ".env").resolve())
+                self.assertEqual(os.environ.get("OPENAI_API_KEY"), "sk-root")
+                self.assertEqual(os.environ.get("MONDAY_API_TOKEN"), "mon-root")
+                self.assertEqual(os.environ.get("LEGACY_ONLY"), "yes")
+                self.assertEqual(os.environ.get("TEST_PORT"), "7777")
+            finally:
+                for key, val in (
+                    ("TEST_PORT", prev_port),
+                    ("OPENAI_API_KEY", prev_key),
+                    ("MONDAY_API_TOKEN", prev_mon),
+                    ("LEGACY_ONLY", prev_leg),
+                ):
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
 
 
 if __name__ == "__main__":

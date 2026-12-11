@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from kass_canonical.entities import (
     Conversation,
+    ConversationAssessment,
     ConversationEvent,
     ConversationIntent,
     ConversationParticipant,
@@ -14,6 +15,7 @@ from kass_canonical.entities import (
     Platform,
     PlatformConnection,
     PlatformIdentity,
+    ReplySuggestion,
 )
 from kass_canonical.references import (
     ExternalReference,
@@ -23,6 +25,7 @@ from kass_canonical.references import (
 
 __all__ = [
     "Conversation",
+    "ConversationAssessment",
     "ConversationEvent",
     "ConversationIntent",
     "ConversationParticipant",
@@ -37,5 +40,6 @@ __all__ = [
     "PlatformConnection",
     "PlatformIdentity",
     "PublishingReference",
+    "ReplySuggestion",
     "SyncCheckpoint",
 ]

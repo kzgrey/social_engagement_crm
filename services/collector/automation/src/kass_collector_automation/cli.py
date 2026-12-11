@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 
+from kass_contracts import load_repo_env
 from kass_collector_automation.checkpoint import JsonFileCheckpointStore
 from kass_collector_automation.linkedin_walker import LinkedInConversationWalker, WalkConfig
 from kass_collector_automation.mouse import FailsafeAbortError, Win32InputBackend, pick_safe_target_point
@@ -21,6 +22,7 @@ DEFAULT_CHECKPOINT_FILE = (
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_repo_env()
     parser = argparse.ArgumentParser(
         description=(
             "Walk LinkedIn Messaging in a live Windows Google Chrome window using Windows UIA "

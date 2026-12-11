@@ -27,7 +27,7 @@ Options:
   --host <host>         Host IP to bind receiver port on (default from .env or 127.0.0.1)
   --port <port>         Host and container receiver port (default from .env or 8787)
   --data-dir <path>     Override host PROJECT_REPOSITORY_PATH for this run
-  --env-file <path>     Path to receiver .env file (default: services/collector/receiver/.env)
+  --env-file <path>     Path to .env file (default: .env at repository root)
   -h, --help            Show this help message
 EOF
 }

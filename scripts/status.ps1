@@ -21,7 +21,7 @@ deployment ($ComposeProjectName).
 
 Options:
   -Service <name[]>   Limit container listing to specific Compose service(s)
-  -EnvFile <path>     Path to receiver .env file (default: services\collector\receiver\.env)
+  -EnvFile <path>     Path to .env file (default: .env at repository root)
   -Help               Show this help message
 "@
   exit 0
@@ -56,7 +56,9 @@ Write-Output 'Endpoint Checks:'
 $endpoints = @(
   @{ Label = 'Capture Receiver'; Url = "http://$($cfg.BindHost):$($cfg.Port)/health" },
   @{ Label = 'Ingestor Health '; Url = "http://127.0.0.1:$($cfg.IngestorPort)/health" },
-  @{ Label = 'Ingestor Stats  '; Url = "http://127.0.0.1:$($cfg.IngestorPort)/stats" }
+  @{ Label = 'Ingestor Stats  '; Url = "http://127.0.0.1:$($cfg.IngestorPort)/stats" },
+  @{ Label = 'Enricher Health '; Url = "http://127.0.0.1:$($cfg.EnricherPort)/health" },
+  @{ Label = 'Enricher Stats  '; Url = "http://127.0.0.1:$($cfg.EnricherPort)/stats" }
 )
 foreach ($ep in $endpoints) {
   try {

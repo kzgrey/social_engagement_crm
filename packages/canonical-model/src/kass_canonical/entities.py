@@ -139,3 +139,30 @@ class ConversationEvent:
     assignment_source: Optional[str] = None
     confidence: Optional[float] = None
     evidence: Optional[str] = None
+
+
+@dataclass
+class ConversationAssessment:
+    """Orthogonal meta-assessment for a conversation (e.g., spam/unsolicited check)."""
+
+    conversation_id: str
+    is_spam: bool = False
+    spam_confidence: Optional[float] = None
+    spam_reason: Optional[str] = None
+    spam_assignment_source: str = "rule"
+    project_id: str = "Default"
+    assessed_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass
+class ReplySuggestion:
+    """Suggested response draft generated without sending outbound messages."""
+
+    conversation_id: str
+    draft_text: str
+    assignment_source: str = "rule"
+    rationale: Optional[str] = None
+    status: str = "draft"
+    project_id: str = "Default"
+    id: str = field(default_factory=_new_id)
+    created_at: datetime = field(default_factory=_utc_now)
