@@ -12,7 +12,12 @@ from kass_canonical import (
     Person,
     ReplySuggestion,
 )
-from kass_contracts import AssignmentSource, EnrichmentChange
+from kass_contracts import (
+    AssignmentSource,
+    EnrichmentChange,
+    best_person_display_name,
+    normalize_linkedin_profile_url,
+)
 from kass_enricher.models import (
     CONVERSATION_ENRICHMENT_PIPELINE,
     DEFAULT_INTENTS,
@@ -27,6 +32,9 @@ from kass_enricher.models import (
 def _normalize_key(value: Optional[str]) -> Optional[str]:
     if not value:
         return None
+    normalized_url = normalize_linkedin_profile_url(value)
+    if normalized_url and ("://" in normalized_url or "/" in value):
+        return normalized_url.lower().rstrip("/")
     cleaned = value.strip().lower().rstrip("/")
     return cleaned or None
 
@@ -241,11 +249,12 @@ class InMemoryEnrichmentRepository:
         if matched_person_id and matched_person_id in self.people:
             person = self.people[matched_person_id]
         else:
-            name = (
-                identity.display_name
-                or identity.vanity_name
-                or identity.username
-                or identity.identity_id
+            name = best_person_display_name(
+                display_name=identity.display_name,
+                vanity_name=identity.vanity_name,
+                username=identity.username,
+                profile_url=identity.profile_url,
+                fallback_id=identity.identity_id,
             )
             person = Person(name=name, project_id=identity.project_id)
             self.people[person.id] = person

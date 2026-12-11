@@ -797,6 +797,43 @@ class IngestorTestCase(unittest.TestCase):
             )
             self.assertEqual(repo.get_stats()["conversationsByProject"], {"Kevin": 1, "ZackKass": 1})
 
+    def test_pasted_profile_url_in_message_body_does_not_corrupt_display_name(self) -> None:
+        html = """<!DOCTYPE html>
+<html data-kass-capture-scope="linkedin-conversation" data-thread-id="urn:li:msg_conversation:9900">
+<head><title>(2) Messaging | LinkedIn</title></head>
+<body>
+  <div class="msg-thread">
+    <h2 class="msg-entity-lockup__entity-title"><a href="https://www.linkedin.com/in/jane-doe">Jane Doe</a></h2>
+    <ul class="msg-s-message-list-content">
+      <li class="msg-s-message-list__event" data-event-urn="urn:li:msg_event:5001">
+        <a class="msg-s-message-group__meta" href="https://www.linkedin.com/in/jane-doe">
+          <span class="msg-s-message-group__name">Jane Doe</span>
+        </a>
+        <p class="msg-s-event-listitem__body">
+          Connect with <a href="https://www.linkedin.com/in/julia-b%C3%B6sch?utm_source=share&amp;utm_medium=ios_app">https://www.linkedin.com/in/julia-b%C3%B6sch?utm_source=share&amp;utm_medium=ios_app</a>
+        </p>
+      </li>
+    </ul>
+  </div>
+</body>
+</html>"""
+        capture = RawCapture(
+            capture_id="cap-url-mention",
+            platform_id="linkedin",
+            platform_connection_id="conn-ext",
+            resource_type="conversation",
+            payload_format="captured-html",
+            payload_version="1.0",
+            payload={"html": html},
+        )
+        bundle = LinkedInNormalizer().normalize(capture)
+        by_ext = {i.external_id: i for i in bundle.identities}
+        self.assertIn("julia-bösch", by_ext)
+        mentioned = by_ext["julia-bösch"]
+        self.assertIsNone(mentioned.display_name)
+        self.assertEqual(mentioned.profile_url, "https://www.linkedin.com/in/julia-bösch")
+        self.assertEqual(bundle.conversations[0].participant_external_ids, ("jane-doe",))
+
 
 if __name__ == "__main__":
     unittest.main()

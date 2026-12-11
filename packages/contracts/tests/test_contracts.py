@@ -14,7 +14,10 @@ from kass_contracts import (
     PublishingResult,
     PublishingStatus,
     RawCapture,
+    best_person_display_name,
     load_repo_env,
+    normalize_linkedin_profile_url,
+    sanitize_display_name,
 )
 
 
@@ -118,6 +121,28 @@ class ContractsTestCase(unittest.TestCase):
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = val
+
+    def test_identity_url_sanitization_and_slug_humanization(self) -> None:
+        self.assertIsNone(sanitize_display_name("https://www.linkedin.com/in/genoferraro"))
+        self.assertEqual(sanitize_display_name("  Olivier   Attia "), "Olivier Attia")
+        self.assertEqual(
+            normalize_linkedin_profile_url(
+                "https://www.linkedin.com/in/julia-b%C3%B6sch?utm_source=share&utm_medium=ios_app"
+            ),
+            "https://www.linkedin.com/in/julia-bösch",
+        )
+        samples = {
+            "https://www.linkedin.com/in/lorin-reisner-06223a121?utm_source=share_via&utm_content=profile": "Lorin Reisner",
+            "https://www.linkedin.com/in/olivier-attia/": "Olivier Attia",
+            "https://www.linkedin.com/in/graham-oleson-a98a3824a/": "Graham Oleson",
+            "https://www.linkedin.com/in/julia-b%C3%B6sch?utm_source=share": "Julia Bösch",
+            "https://www.linkedin.com/in/genoferraro": "Genoferraro",
+        }
+        for raw_url, expected in samples.items():
+            self.assertEqual(
+                best_person_display_name(display_name=raw_url, profile_url=raw_url),
+                expected,
+            )
 
 
 if __name__ == "__main__":

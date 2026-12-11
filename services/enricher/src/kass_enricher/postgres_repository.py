@@ -4,10 +4,18 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
+from urllib.parse import unquote
 import uuid
 
 from kass_canonical import Intent, Person
-from kass_contracts import AssignmentSource, EnrichmentChange
+from kass_contracts import (
+    AssignmentSource,
+    EnrichmentChange,
+    best_person_display_name,
+    is_url_like,
+    normalize_linkedin_profile_url,
+    sanitize_display_name,
+)
 from kass_enricher.models import (
     CONVERSATION_ENRICHMENT_PIPELINE,
     PERSON_RESOLUTION_PIPELINE,
@@ -82,6 +90,153 @@ class PostgresEnrichmentRepository:
         with self._cursor() as cur:
             for sql_text in statements:
                 cur.execute(sql_text)
+        self.repair_corrupted_person_names()
+
+    def repair_corrupted_person_names(self) -> dict[str, int]:
+        """Clean raw URL display_names/profile_urls and repair URL-named canonical.people rows."""
+        identities_cleaned = 0
+        people_renamed = 0
+        people_merged = 0
+
+        with self._cursor() as cur:
+            # 1. Clean raw URLs out of canonical.platform_identities.display_name and strip tracking params
+            cur.execute(
+                r"""
+                SELECT id, display_name, vanity_name, profile_url
+                FROM canonical.platform_identities
+                WHERE display_name ~* '^\s*(https?://|www\.)'
+                   OR (profile_url IS NOT NULL AND profile_url ~ '[?#]')
+                   OR (vanity_name IS NOT NULL AND vanity_name ~ '%[0-9A-Fa-f]{2}')
+                """
+            )
+            for row in cur.fetchall():
+                clean_display = sanitize_display_name(row["display_name"])
+                clean_profile = (
+                    normalize_linkedin_profile_url(row["profile_url"]) or row["profile_url"]
+                )
+                clean_vanity = (
+                    unquote(row["vanity_name"]).strip()
+                    if row["vanity_name"]
+                    else row["vanity_name"]
+                )
+                if (
+                    clean_display != row["display_name"]
+                    or clean_profile != row["profile_url"]
+                    or clean_vanity != row["vanity_name"]
+                ):
+                    cur.execute(
+                        """
+                        UPDATE canonical.platform_identities
+                        SET display_name = %s,
+                            profile_url = %s,
+                            vanity_name = %s
+                        WHERE id = %s
+                        """,
+                        (clean_display, clean_profile, clean_vanity, row["id"]),
+                    )
+                    identities_cleaned += 1
+
+            # 2. Repair canonical.people rows whose name was populated with a URL (or empty)
+            cur.execute(
+                """
+                SELECT id, project_id, name
+                FROM canonical.people
+                WHERE name ~* '^\\s*(https?://|www\\.)'
+                   OR TRIM(name) = ''
+                """
+            )
+            bad_people = cur.fetchall()
+            for prow in bad_people:
+                cur.execute(
+                    """
+                    SELECT id, platform_id, username, vanity_name, display_name, profile_url
+                    FROM canonical.platform_identities
+                    WHERE person_id = %s
+                    ORDER BY id ASC
+                    """,
+                    (prow["id"],),
+                )
+                linked_idents = cur.fetchall()
+
+                # Check if another clean Person already owns the same normalized handle in this project
+                canonical_target_person_id: Optional[str] = None
+                for li in linked_idents:
+                    norm_prof = _normalize_key(li["profile_url"])
+                    norm_van = _normalize_key(li["vanity_name"])
+                    if norm_prof or norm_van:
+                        clauses: list[str] = []
+                        params: list[Any] = [prow["project_id"], prow["id"]]
+                        if norm_prof:
+                            clauses.append(
+                                "LOWER(RTRIM(SPLIT_PART(SPLIT_PART(TRIM(other.profile_url), '?', 1), '#', 1), '/')) = %s"
+                            )
+                            params.append(norm_prof)
+                        if norm_van:
+                            clauses.append("LOWER(TRIM(other.vanity_name)) = %s")
+                            params.append(norm_van)
+                        cur.execute(
+                            f"""
+                            SELECT p.id
+                            FROM canonical.platform_identities other
+                            JOIN canonical.people p ON p.id = other.person_id
+                            WHERE other.project_id = %s
+                              AND other.person_id <> %s
+                              AND NOT (p.name ~* '^\\s*(https?://|www\\.)')
+                              AND TRIM(p.name) <> ''
+                              AND ({" OR ".join(clauses)})
+                            LIMIT 1
+                            """,
+                            params,
+                        )
+                        found = cur.fetchone()
+                        if found is not None:
+                            canonical_target_person_id = found["id"]
+                            break
+
+                if canonical_target_person_id:
+                    cur.execute(
+                        """
+                        UPDATE canonical.platform_identities
+                        SET person_id = %s
+                        WHERE person_id = %s
+                        """,
+                        (canonical_target_person_id, prow["id"]),
+                    )
+                    cur.execute(
+                        "DELETE FROM canonical.people WHERE id = %s",
+                        (prow["id"],),
+                    )
+                    people_merged += 1
+                    continue
+
+                chosen_name: Optional[str] = None
+                for li in linked_idents:
+                    clean_d = sanitize_display_name(li["display_name"])
+                    if clean_d:
+                        chosen_name = clean_d
+                        break
+                if not chosen_name:
+                    first = linked_idents[0] if linked_idents else {}
+                    chosen_name = best_person_display_name(
+                        display_name=first.get("display_name"),
+                        vanity_name=first.get("vanity_name"),
+                        username=first.get("username"),
+                        profile_url=first.get("profile_url") or prow["name"],
+                        fallback_id=prow["id"],
+                    )
+
+                if chosen_name and not is_url_like(chosen_name):
+                    cur.execute(
+                        "UPDATE canonical.people SET name = %s WHERE id = %s",
+                        (chosen_name, prow["id"]),
+                    )
+                    people_renamed += 1
+
+        return {
+            "identities_cleaned": identities_cleaned,
+            "people_renamed": people_renamed,
+            "people_merged": people_merged,
+        }
 
     def list_enabled_intents(self) -> list[Intent]:
         with self._cursor() as cur:
@@ -282,7 +437,9 @@ class PostgresEnrichmentRepository:
                 match_clauses: list[str] = []
                 match_params: list[Any] = [row["project_id"], identity.platform_id]
                 if norm_profile:
-                    match_clauses.append("LOWER(RTRIM(TRIM(other.profile_url), '/')) = %s")
+                    match_clauses.append(
+                        "LOWER(RTRIM(SPLIT_PART(SPLIT_PART(TRIM(other.profile_url), '?', 1), '#', 1), '/')) = %s"
+                    )
                     match_params.append(norm_profile)
                 if norm_vanity:
                     match_clauses.append("LOWER(TRIM(other.vanity_name)) = %s")
@@ -331,11 +488,12 @@ class PostgresEnrichmentRepository:
                     name=matched_person["name"],
                 )
             else:
-                display_name = (
-                    row["display_name"]
-                    or row["vanity_name"]
-                    or row["username"]
-                    or row["id"]
+                display_name = best_person_display_name(
+                    display_name=row["display_name"],
+                    vanity_name=row["vanity_name"],
+                    username=row["username"],
+                    profile_url=row["profile_url"],
+                    fallback_id=row["id"],
                 )
                 person = Person(name=display_name, project_id=row["project_id"])
                 cur.execute(

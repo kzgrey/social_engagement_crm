@@ -561,6 +561,122 @@ class EnricherTestCase(unittest.TestCase):
         self.assertNotIn("%s IS NOT NULL", sql)
         self.assertNotIn(None, params)
 
+    def test_person_resolution_and_db_repair_humanize_url_names(self) -> None:
+        # 1. Resolving an identity whose display_name was saved as a raw URL
+        repo = InMemoryEnrichmentRepository(seed_default_intents=True)
+        repo.add_identity(
+            UnresolvedIdentity(
+                identity_id="id-url-1",
+                project_id="ZackKass_LinkedIn",
+                platform_id="linkedin",
+                vanity_name="lorin-reisner-06223a121",
+                display_name="https://www.linkedin.com/in/lorin-reisner-06223a121?utm_source=share",
+                profile_url="https://www.linkedin.com/in/lorin-reisner-06223a121?utm_source=share",
+            )
+        )
+        person, _ = repo.resolve_identity_to_person(
+            repo.identities["id-url-1"],
+            source=AssignmentSource.RULE,
+            model_or_rule_version="person-resolver-v1",
+        )
+        self.assertEqual(person.name, "Lorin Reisner")
+
+        # 2. Repairing existing corrupted rows in Postgres
+        class _RepairCursor:
+            def __init__(self, state: dict) -> None:
+                self._state = state
+                self._rows: list[dict] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+            def execute(self, sql: str, params=None) -> None:
+                self._state["queries"].append((sql, params))
+                if "FROM canonical.platform_identities" in sql and "display_name ~*" in sql:
+                    self._rows = list(self._state["bad_idents"])
+                elif "UPDATE canonical.platform_identities" in sql and "SET display_name = %s" in sql:
+                    clean_d, clean_p, clean_v, ident_id = params
+                    self._state["updated_idents"][ident_id] = (clean_d, clean_p, clean_v)
+                elif "FROM canonical.people" in sql and "WHERE name ~*" in sql:
+                    self._rows = list(self._state["bad_people"])
+                elif "FROM canonical.platform_identities" in sql and "WHERE person_id = %s" in sql:
+                    self._rows = list(self._state["linked_idents"].get(params[0], []))
+                elif "JOIN canonical.people p" in sql:
+                    self._rows = []
+                elif "UPDATE canonical.people SET name = %s WHERE id = %s" in sql:
+                    self._state["renamed_people"][params[1]] = params[0]
+                else:
+                    self._rows = []
+
+            def fetchall(self) -> list[dict]:
+                return list(self._rows)
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+        class _RepairConn:
+            def __init__(self, state: dict) -> None:
+                self._state = state
+
+            def cursor(self):
+                return _RepairCursor(self._state)
+
+            def commit(self) -> None:
+                return None
+
+            def rollback(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        state = {
+            "queries": [],
+            "bad_idents": [
+                {
+                    "id": "ident-bad-1",
+                    "display_name": "https://www.linkedin.com/in/julia-b%C3%B6sch?utm_source=share",
+                    "vanity_name": "julia-b%C3%B6sch",
+                    "profile_url": "https://www.linkedin.com/in/julia-b%C3%B6sch?utm_source=share",
+                }
+            ],
+            "updated_idents": {},
+            "bad_people": [
+                {
+                    "id": "person-bad-1",
+                    "project_id": "ZackKass_LinkedIn",
+                    "name": "https://www.linkedin.com/in/julia-b%C3%B6sch?utm_source=share",
+                }
+            ],
+            "linked_idents": {
+                "person-bad-1": [
+                    {
+                        "id": "ident-bad-1",
+                        "platform_id": "linkedin",
+                        "username": None,
+                        "vanity_name": "julia-bösch",
+                        "display_name": None,
+                        "profile_url": "https://www.linkedin.com/in/julia-bösch",
+                    }
+                ]
+            },
+            "renamed_people": {},
+        }
+        pg_repo = PostgresEnrichmentRepository(
+            "postgresql://kass:kass@localhost:5432/kass_crm",
+            connect_fn=lambda _dsn: _RepairConn(state),
+        )
+        repaired = pg_repo.repair_corrupted_person_names()
+        self.assertEqual(repaired, {"identities_cleaned": 1, "people_renamed": 1, "people_merged": 0})
+        self.assertEqual(
+            state["updated_idents"]["ident-bad-1"],
+            (None, "https://www.linkedin.com/in/julia-bösch", "julia-bösch"),
+        )
+        self.assertEqual(state["renamed_people"]["person-bad-1"], "Julia Bösch")
+
 
 if __name__ == "__main__":
     unittest.main()

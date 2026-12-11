@@ -6,9 +6,13 @@ from html.parser import HTMLParser
 import json
 import re
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
-from kass_contracts import RawCapture
+from kass_contracts import (
+    RawCapture,
+    normalize_linkedin_profile_url,
+    sanitize_display_name,
+)
 from kass_ingestor.normalizers.base import (
     NormalizedAttachment,
     NormalizedBundle,
@@ -678,12 +682,16 @@ def _extract_identity_from_subtree(
         _find_first_prop(subtree, ("displayName", "name", "actorName"), record_table)
     )
     label_name = _clean_action_label_name(action_label)
-    display_name = explicit_name or label_name or _as_opt_str(fallback_display_name)
+    display_name = sanitize_display_name(
+        explicit_name or label_name or _as_opt_str(fallback_display_name)
+    )
 
     identity_type, url_vanity = _classify_identity(
         url=url, entity_urn=entity_urn, action_type=action_type
     )
-    vanity_name = vanity_prop or url_vanity
+    raw_vanity = vanity_prop or url_vanity
+    vanity_name = unquote(raw_vanity).strip() if raw_vanity else None
+    clean_profile_url = normalize_linkedin_profile_url(url) or url
 
     if not profile_id and entity_urn:
         urn_match = _URN_ID_RE.search(entity_urn)
@@ -710,7 +718,7 @@ def _extract_identity_from_subtree(
         entity_urn=entity_urn,
         vanity_name=vanity_name,
         display_name=display_name,
-        profile_url=url,
+        profile_url=clean_profile_url,
         image_url=image_url,
     )
 
@@ -806,6 +814,7 @@ class _ScopedConversationHtmlParser(HTMLParser):
         self.source_url: Optional[str] = None
         self.title: str = ""
         self.participants: dict[tuple[str, str], NormalizedIdentity] = {}
+        self.mentioned_identities: dict[tuple[str, str], NormalizedIdentity] = {}
         self.messages: list[dict[str, Any]] = []
 
         self._depth = 0
@@ -851,7 +860,7 @@ class _ScopedConversationHtmlParser(HTMLParser):
         m_co = _COMPANY_RE.search(href)
         if not m_in and not m_co:
             return None
-        raw_slug = m_co.group(1) if m_co else m_in.group(1)
+        raw_slug = unquote(m_co.group(1) if m_co else m_in.group(1)).strip()
         id_type = "organization" if m_co else "person"
         is_native = not m_co and _is_native_member_id(raw_slug)
         ext_id = urn or raw_slug
@@ -871,8 +880,8 @@ class _ScopedConversationHtmlParser(HTMLParser):
             native_profile_id=raw_slug if is_native else None,
             entity_urn=urn or None,
             vanity_name=None if is_native else raw_slug,
-            display_name=text.strip() or None,
-            profile_url=href,
+            display_name=sanitize_display_name(text),
+            profile_url=normalize_linkedin_profile_url(href) or href,
         )
 
     _VOID_TAGS = frozenset(
@@ -995,7 +1004,7 @@ class _ScopedConversationHtmlParser(HTMLParser):
                         self._current_sender = identity
                         self._current_event["sender"] = identity
                 if self._anchor_in_body and self._current_event is not None:
-                    self.participants.setdefault(key, identity)
+                    self.mentioned_identities.setdefault(key, identity)
                     self._current_event["mentions"].append((anchor_text, identity))
             self._anchor_depth = None
             self._anchor_chunks = []
@@ -1133,6 +1142,8 @@ class LinkedInNormalizer:
 
         identities: dict[tuple[str, str], NormalizedIdentity] = dict(parser.participants)
         participant_ids: list[str] = [ident.external_id for ident in parser.participants.values()]
+        for key, m_ident in parser.mentioned_identities.items():
+            identities.setdefault(key, m_ident)
         messages: list[NormalizedMessage] = []
         all_mentions: list[NormalizedMention] = []
         warnings: list[str] = []
@@ -1312,9 +1323,9 @@ class LinkedInNormalizer:
                         identity_type=str(raw_p.get("identityType") or "person"),
                         native_profile_id=native_profile_id,
                         entity_urn=_as_opt_str(raw_p.get("entityUrn")),
-                        vanity_name=vanity_name,
-                        display_name=_as_opt_str(raw_p.get("displayName")),
-                        profile_url=_as_opt_str(raw_p.get("profileUrl")),
+                        vanity_name=unquote(vanity_name).strip() if vanity_name else None,
+                        display_name=sanitize_display_name(_as_opt_str(raw_p.get("displayName"))),
+                        profile_url=normalize_linkedin_profile_url(_as_opt_str(raw_p.get("profileUrl"))),
                     ),
                 )
                 if p_id not in participants:
@@ -1364,6 +1375,11 @@ class LinkedInNormalizer:
                     raw_target_ident = raw_m.get("targetIdentity")
                     if target_id and isinstance(raw_target_ident, dict):
                         raw_t_vanity = _as_opt_str(raw_target_ident.get("vanityName"))
+                        clean_t_vanity = (
+                            None
+                            if (target_is_native and raw_t_vanity == target_id)
+                            else (unquote(raw_t_vanity).strip() if raw_t_vanity else None)
+                        )
                         identities.setdefault(
                             (target_ns, target_id),
                             NormalizedIdentity(
@@ -1373,9 +1389,9 @@ class LinkedInNormalizer:
                                 native_profile_id=_as_opt_str(raw_target_ident.get("nativeProfileId"))
                                 or (target_id if target_is_native else None),
                                 entity_urn=_as_opt_str(raw_target_ident.get("entityUrn")),
-                                vanity_name=None if (target_is_native and raw_t_vanity == target_id) else raw_t_vanity,
-                                display_name=_as_opt_str(raw_target_ident.get("displayName")),
-                                profile_url=_as_opt_str(raw_target_ident.get("profileUrl")),
+                                vanity_name=clean_t_vanity,
+                                display_name=sanitize_display_name(_as_opt_str(raw_target_ident.get("displayName"))),
+                                profile_url=normalize_linkedin_profile_url(_as_opt_str(raw_target_ident.get("profileUrl"))),
                             ),
                         )
                     mention = NormalizedMention(

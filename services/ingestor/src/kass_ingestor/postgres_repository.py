@@ -15,7 +15,12 @@ from kass_canonical import (
     PlatformConnection,
     PlatformIdentity,
 )
-from kass_contracts import CanonicalChange, ChangeOperation
+from kass_contracts import (
+    CanonicalChange,
+    ChangeOperation,
+    normalize_linkedin_profile_url,
+    sanitize_display_name,
+)
 
 
 _FALLBACK_SCHEMA_SQL = """
@@ -442,6 +447,8 @@ class PostgresCanonicalRepository:
         project_id: str = "Default",
     ) -> PlatformIdentity:
         now = datetime.now(timezone.utc)
+        display_name = sanitize_display_name(display_name)
+        profile_url = normalize_linkedin_profile_url(profile_url) or profile_url
         with self._cursor() as cur:
             self._ensure_project(cur, project_id)
             self._ensure_platform(cur, platform_id)
@@ -515,9 +522,17 @@ class PostgresCanonicalRepository:
             )
             row = cur.fetchone()
             assert row is not None
-            next_display = display_name if display_name is not None else row["display_name"]
+            next_display = (
+                display_name
+                if display_name is not None
+                else sanitize_display_name(row["display_name"])
+            )
             next_vanity = vanity_name if vanity_name is not None else row["vanity_name"]
-            next_profile = profile_url if profile_url is not None else row["profile_url"]
+            next_profile = (
+                profile_url
+                if profile_url is not None
+                else (normalize_linkedin_profile_url(row["profile_url"]) or row["profile_url"])
+            )
             next_username = username if username is not None else row["username"]
             next_type = (
                 identity_type

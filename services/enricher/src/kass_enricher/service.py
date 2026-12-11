@@ -189,6 +189,10 @@ class EnricherService:
         """Auto-detect and enrich un-enriched/updated identities and conversations."""
         summary = EnrichmentScanSummary()
 
+        repair_fn = getattr(self.repository, "repair_corrupted_person_names", None)
+        if callable(repair_fn):
+            repair_fn()
+
         identities = self.repository.find_identities_needing_resolution(
             project_id=project_id, force=force, limit=identity_limit
         )

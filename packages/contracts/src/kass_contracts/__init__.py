@@ -1,6 +1,14 @@
 from __future__ import annotations
 
 from kass_contracts.env import find_repo_root, load_repo_env, parse_env_file
+from kass_contracts.identity_utils import (
+    best_person_display_name,
+    extract_linkedin_slug,
+    humanize_slug,
+    is_url_like,
+    normalize_linkedin_profile_url,
+    sanitize_display_name,
+)
 from kass_contracts.envelopes import (
     AssignmentSource,
     CanonicalChange,
@@ -19,7 +27,13 @@ __all__ = [
     "PublishingResult",
     "PublishingStatus",
     "RawCapture",
+    "best_person_display_name",
+    "extract_linkedin_slug",
     "find_repo_root",
+    "humanize_slug",
+    "is_url_like",
     "load_repo_env",
+    "normalize_linkedin_profile_url",
     "parse_env_file",
+    "sanitize_display_name",
 ]
