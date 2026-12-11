@@ -362,3 +362,27 @@ function Write-StackSummary {
   Write-Output '  .\scripts\restart.ps1     Restart all Compose services'
   Write-Output '  .\scripts\stop.ps1        Stop all Compose services'
 }
+
+function Start-ScriptTiming {
+  param(
+    [string]$Label = (Split-Path -Leaf $PSCommandPath)
+  )
+
+  $start = Get-Date
+  Write-Output "[$Label] Started at $($start.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+  return [PSCustomObject]@{
+    Label = $Label
+    Start = $start
+  }
+}
+
+function Stop-ScriptTiming {
+  param(
+    [Parameter(Mandatory = $true)]
+    [pscustomobject]$Context
+  )
+
+  $end = Get-Date
+  $elapsed = [int][Math]::Round(($end - $Context.Start).TotalSeconds)
+  Write-Output "[$($Context.Label)] Finished at $($end.ToString('yyyy-MM-dd HH:mm:ss zzz')) (elapsed=${elapsed}s)"
+}

@@ -31,6 +31,8 @@ Options:
 }
 
 Assert-DockerAvailable
+$timing = Start-ScriptTiming -Label 'remove.ps1'
+try {
 $cfg = Get-StackConfig -EnvFile $EnvFile
 Set-StackEnvironment -Config $cfg | Out-Null
 
@@ -50,3 +52,6 @@ if ($LASTEXITCODE -ne 0) {
   exit $LASTEXITCODE
 }
 Write-Output "Compose stack '$ComposeProjectName' removed."
+} finally {
+  Stop-ScriptTiming -Context $timing
+}

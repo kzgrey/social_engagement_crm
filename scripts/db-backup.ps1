@@ -31,6 +31,8 @@ Options:
 }
 
 Assert-DockerAvailable
+$timing = Start-ScriptTiming -Label 'db-backup.ps1'
+try {
 $cfg = Get-StackConfig -EnvFile $EnvFile
 
 $targetDir = if (-not [string]::IsNullOrWhiteSpace($OutputDir)) { $OutputDir } else { $cfg.BackupDir }
@@ -86,4 +88,7 @@ if ($KeepLast -gt 0) {
       Write-Output "Pruned old backup: $($old.Name)"
     }
   }
+}
+} finally {
+  Stop-ScriptTiming -Context $timing
 }

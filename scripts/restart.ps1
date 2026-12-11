@@ -35,6 +35,8 @@ Options:
 }
 
 Assert-DockerAvailable
+$timing = Start-ScriptTiming -Label 'restart.ps1'
+try {
 $cfg = Get-StackConfig -EnvFile $EnvFile
 if (-not [string]::IsNullOrWhiteSpace($DataDir)) { $cfg.ProjectRepositoryPath = $DataDir }
 Set-StackEnvironment -Config $cfg | Out-Null
@@ -68,3 +70,6 @@ if ($Scan) {
 }
 
 Write-StackSummary -Config $cfg
+} finally {
+  Stop-ScriptTiming -Context $timing
+}

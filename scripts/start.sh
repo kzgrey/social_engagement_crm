@@ -83,6 +83,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 require_docker
+enable_script_timing
 load_stack_config "$CLI_ENV_FILE"
 
 [[ -n "$CLI_HOST" ]] && HOST="$CLI_HOST"

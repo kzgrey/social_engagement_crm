@@ -28,6 +28,8 @@ Options:
 }
 
 Assert-DockerAvailable
+$timing = Start-ScriptTiming -Label 'status.ps1'
+try {
 $cfg = Get-StackConfig -EnvFile $EnvFile
 Set-StackEnvironment -Config $cfg | Out-Null
 
@@ -67,4 +69,7 @@ foreach ($ep in $endpoints) {
   } catch {
     Write-Output "  $($ep.Label) ($($ep.Url)): (unreachable)"
   }
+}
+} finally {
+  Stop-ScriptTiming -Context $timing
 }

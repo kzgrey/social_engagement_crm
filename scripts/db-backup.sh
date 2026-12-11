@@ -43,6 +43,7 @@ if [[ "$FORMAT" != "plain" && "$FORMAT" != "custom" ]]; then
 fi
 
 require_docker
+enable_script_timing
 load_stack_config "$ENV_FILE"
 
 TARGET_DIR="${OUTPUT_DIR:-$DB_BACKUP_DIR}"
@@ -62,7 +63,9 @@ HOST_FILE="${RESOLVED_DIR}/${FILENAME}"
 CONTAINER_TMP="/tmp/${FILENAME}"
 
 cleanup() {
+  local rc="$?"
   docker exec "$PG_CONTAINER_ID" rm -f "$CONTAINER_TMP" >/dev/null 2>&1 || true
+  _print_script_end "$rc"
 }
 trap cleanup EXIT
 

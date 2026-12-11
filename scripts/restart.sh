@@ -76,6 +76,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 require_docker
+enable_script_timing
 load_stack_config "$CLI_ENV_FILE"
 [[ -n "$CLI_DATA_DIR" ]] && PROJECT_REPOSITORY_PATH="$CLI_DATA_DIR"
 export_stack_env 0

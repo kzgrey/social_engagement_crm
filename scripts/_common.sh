@@ -251,3 +251,22 @@ print_stack_summary() {
   echo "  ./scripts/restart.sh     Restart all Compose services"
   echo "  ./scripts/stop.sh        Stop all Compose services"
 }
+
+_SCRIPT_TIMING_LABEL=""
+_SCRIPT_START_EPOCH=""
+
+_print_script_end() {
+  local rc="${1:-0}"
+  local end_epoch elapsed
+  end_epoch="$(date +%s)"
+  elapsed=$((end_epoch - ${_SCRIPT_START_EPOCH:-$end_epoch}))
+  echo "[${_SCRIPT_TIMING_LABEL}] Finished at $(date '+%Y-%m-%d %H:%M:%S %Z') (exit=${rc}, elapsed=${elapsed}s)"
+}
+
+enable_script_timing() {
+  local label="${1:-$(basename "$0")}"
+  _SCRIPT_TIMING_LABEL="$label"
+  _SCRIPT_START_EPOCH="$(date +%s)"
+  echo "[${label}] Started at $(date '+%Y-%m-%d %H:%M:%S %Z')"
+  trap '_print_script_end "$?"' EXIT
+}

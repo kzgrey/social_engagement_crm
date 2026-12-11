@@ -30,6 +30,8 @@ Options:
 }
 
 Assert-DockerAvailable
+$timing = Start-ScriptTiming -Label 'build.ps1'
+try {
 $cfg = Get-StackConfig -EnvFile $EnvFile
 Set-StackEnvironment -Config $cfg | Out-Null
 
@@ -51,3 +53,6 @@ if ($LASTEXITCODE -ne 0) {
   exit $LASTEXITCODE
 }
 Write-Output "Successfully built Compose images for '$ComposeProjectName'."
+} finally {
+  Stop-ScriptTiming -Context $timing
+}

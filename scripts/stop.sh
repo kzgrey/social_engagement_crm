@@ -51,6 +51,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 require_docker
+enable_script_timing
 load_stack_config "$CLI_ENV_FILE"
 export_stack_env 0
 

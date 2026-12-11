@@ -29,6 +29,8 @@ Options:
 }
 
 Assert-DockerAvailable
+$timing = Start-ScriptTiming -Label 'stop.ps1'
+try {
 $cfg = Get-StackConfig -EnvFile $EnvFile
 Set-StackEnvironment -Config $cfg | Out-Null
 
@@ -47,4 +49,7 @@ if ($Remove) {
   & docker compose -f $ComposeFile -p $ComposeProjectName stop -t "$Timeout"
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   Write-Output "Stopped '$ComposeProjectName'."
+}
+} finally {
+  Stop-ScriptTiming -Context $timing
 }

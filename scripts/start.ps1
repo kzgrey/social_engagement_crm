@@ -41,6 +41,8 @@ Options:
 }
 
 Assert-DockerAvailable
+$timing = Start-ScriptTiming -Label 'start.ps1'
+try {
 $cfg = Get-StackConfig -EnvFile $EnvFile
 
 if (-not [string]::IsNullOrWhiteSpace($BindHost)) { $cfg.BindHost = $BindHost }
@@ -70,3 +72,6 @@ if ($Scan) {
 }
 
 Write-StackSummary -Config $cfg
+} finally {
+  Stop-ScriptTiming -Context $timing
+}
