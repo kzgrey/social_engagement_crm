@@ -96,6 +96,44 @@ export function serializeActiveLinkedInConversation() {
     return { viewerProfileId, createdAt, threadId };
   }
 
+  function canonicalizeThreadId(rawId) {
+    if (typeof rawId !== 'string' || !rawId.trim()) return '';
+    let cleaned = rawId.trim();
+    try {
+      cleaned = decodeURIComponent(cleaned);
+    } catch {
+      // ignore malformed URI sequence
+    }
+    cleaned = cleaned.replace(/^\/+|\/+$/g, '').trim();
+    const uuidMatch = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(
+      cleaned
+    );
+    if (uuidMatch) return uuidMatch[1].toLowerCase();
+
+    let token = '';
+    const urnMatch = /^urn:li:msg_conversation:\([^,]+,2-([^)]+)\)$/i.exec(cleaned);
+    if (urnMatch) {
+      token = urnMatch[1].trim();
+    } else if (cleaned.startsWith('2-')) {
+      token = cleaned.slice(2).trim();
+    }
+    if (token) {
+      try {
+        const b64 = token.replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+        const decoded = typeof atob === 'function' ? atob(padded).replace(/\0+$/g, '').trim() : '';
+        const decodedUuid =
+          /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_\d+)?$/i.exec(
+            decoded
+          );
+        if (decodedUuid) return decodedUuid[1].toLowerCase();
+      } catch {
+        // ignore invalid base64
+      }
+    }
+    return cleaned;
+  }
+
   function extractLinkedInProfileInfo(anchorEl) {
     if (!anchorEl) return null;
     const href =
@@ -190,8 +228,9 @@ export function serializeActiveLinkedInConversation() {
         activeThread.getAttribute('data-entity-urn') ||
         ''
       : '';
-  let threadId = containerUrn || urlThreadId || 'active-thread';
-  let threadNamespace = containerUrn ? 'linkedin:urn' : 'linkedin:thread';
+  let rawThreadId = containerUrn || urlThreadId || 'active-thread';
+  let threadId = canonicalizeThreadId(rawThreadId) || rawThreadId;
+  let threadNamespace = threadId.startsWith('urn:') ? 'linkedin:urn' : 'linkedin:thread';
   let viewerProfileId = null;
 
   const headerTitleEl =
@@ -314,7 +353,8 @@ export function serializeActiveLinkedInConversation() {
         viewerProfileId = decodedUrn.viewerProfileId;
       }
       if (threadId === 'active-thread' && decodedUrn.threadId) {
-        threadId = decodedUrn.threadId;
+        threadId = canonicalizeThreadId(decodedUrn.threadId) || decodedUrn.threadId;
+        threadNamespace = threadId.startsWith('urn:') ? 'linkedin:urn' : 'linkedin:thread';
       }
     }
     const msgExternalId = msgUrn || `${threadId}#msg-${idx + 1}`;

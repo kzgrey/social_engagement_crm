@@ -18,6 +18,7 @@ from kass_canonical import (
 from kass_contracts import (
     CanonicalChange,
     ChangeOperation,
+    canonicalize_linkedin_thread_id,
     normalize_linkedin_profile_url,
     sanitize_display_name,
 )
@@ -289,6 +290,306 @@ class PostgresCanonicalRepository:
         with self.transaction() as conn:
             for script in scripts:
                 conn.execute(script)
+            self.reconcile_linkedin_conversation_threads()
+
+    @staticmethod
+    def _table_exists(cur: Any, qualified_name: str) -> bool:
+        cur.execute("SELECT to_regclass(%s) AS reg", (qualified_name,))
+        row = cur.fetchone()
+        return bool(row and row.get("reg") is not None)
+
+    def reconcile_linkedin_conversation_threads(self) -> dict[str, int]:
+        """Merge duplicate LinkedIn conversation rows created by `2-<base64>` / URN vs UUID aliases."""
+        now = datetime.now(timezone.utc)
+        groups_reconciled = 0
+        conversations_merged = 0
+        messages_moved = 0
+
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    er.project_id,
+                    er.entity_id,
+                    er.external_namespace,
+                    er.external_id,
+                    c.subject,
+                    c.created_at,
+                    c.revision,
+                    COALESCE(mc.msg_count, 0) AS msg_count
+                FROM canonical.external_references er
+                JOIN canonical.conversations c
+                  ON c.id = er.entity_id
+                LEFT JOIN (
+                    SELECT conversation_id, COUNT(*) AS msg_count
+                    FROM canonical.messages
+                    GROUP BY conversation_id
+                ) mc
+                  ON mc.conversation_id = er.entity_id
+                WHERE er.entity_type = 'Conversation'
+                  AND er.platform_id = 'linkedin'
+                  AND er.external_type = 'conversation'
+                  AND er.external_namespace IN ('linkedin:thread', 'linkedin:urn')
+                """
+            )
+            rows = cur.fetchall()
+            if not rows:
+                return {
+                    "groups_reconciled": 0,
+                    "conversations_merged": 0,
+                    "messages_moved": 0,
+                }
+
+            grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for row in rows:
+                canon_id = canonicalize_linkedin_thread_id(row["external_id"])
+                if not canon_id:
+                    continue
+                grouped.setdefault((row["project_id"], canon_id), []).append(row)
+
+            has_intents = self._table_exists(cur, "enrichment.conversation_intents")
+            has_assessments = self._table_exists(cur, "enrichment.conversation_assessments")
+            has_events = self._table_exists(cur, "enrichment.conversation_events")
+            has_replies = self._table_exists(cur, "enrichment.reply_suggestions")
+            has_entity_state = self._table_exists(cur, "enrichment.entity_state")
+            has_enrichment_changes = self._table_exists(cur, "enrichment.enrichment_changes")
+            has_publishing_refs = self._table_exists(cur, "publishing.publishing_references")
+
+            for (project_id, canon_id), group_rows in grouped.items():
+                distinct_entities: dict[str, dict[str, Any]] = {}
+                needs_reconcile = False
+                for row in group_rows:
+                    if row["external_namespace"] != "linkedin:thread" or row["external_id"] != canon_id:
+                        needs_reconcile = True
+                    eid = row["entity_id"]
+                    existing = distinct_entities.get(eid)
+                    is_canon = row["external_namespace"] == "linkedin:thread" and row["external_id"] == canon_id
+                    if existing is None or (is_canon and not existing["_is_canon"]):
+                        distinct_entities[eid] = {**row, "_is_canon": is_canon}
+
+                if len(distinct_entities) > 1:
+                    needs_reconcile = True
+                if not needs_reconcile:
+                    continue
+
+                ordered = sorted(
+                    distinct_entities.values(),
+                    key=lambda r: (
+                        -int(r.get("msg_count") or 0),
+                        0 if r["_is_canon"] else 1,
+                        r.get("created_at") or now,
+                        r["entity_id"],
+                    ),
+                )
+                keeper = ordered[0]
+                keeper_id = keeper["entity_id"]
+                losers = ordered[1:]
+
+                # Replace all group aliases with a single canonical ('linkedin:thread', canon_id) ref
+                for row in group_rows:
+                    cur.execute(
+                        """
+                        DELETE FROM canonical.external_references
+                        WHERE project_id = %s
+                          AND platform_id = 'linkedin'
+                          AND external_type = 'conversation'
+                          AND external_namespace = %s
+                          AND external_id = %s
+                        """,
+                        (project_id, row["external_namespace"], row["external_id"]),
+                    )
+
+                cur.execute(
+                    """
+                    INSERT INTO canonical.external_references (
+                        project_id, entity_type, entity_id, platform_id, external_type, external_namespace, external_id, last_synced_at
+                    )
+                    VALUES (%s, 'Conversation', %s, 'linkedin', 'conversation', 'linkedin:thread', %s, %s)
+                    ON CONFLICT (project_id, platform_id, external_type, external_namespace, external_id)
+                    DO UPDATE SET
+                        entity_id = EXCLUDED.entity_id,
+                        entity_type = 'Conversation',
+                        last_synced_at = EXCLUDED.last_synced_at
+                    """,
+                    (project_id, keeper_id, canon_id, now),
+                )
+
+                best_subject = (keeper.get("subject") or "").strip() or None
+                moved_for_keeper = 0
+
+                for loser in losers:
+                    loser_id = loser["entity_id"]
+                    loser_msgs = int(loser.get("msg_count") or 0)
+                    if not best_subject and (loser.get("subject") or "").strip():
+                        best_subject = loser["subject"].strip()
+
+                    cur.execute(
+                        """
+                        INSERT INTO canonical.conversation_participants (conversation_id, platform_identity_id)
+                        SELECT %s, platform_identity_id
+                        FROM canonical.conversation_participants
+                        WHERE conversation_id = %s
+                        ON CONFLICT (conversation_id, platform_identity_id) DO NOTHING
+                        """,
+                        (keeper_id, loser_id),
+                    )
+                    cur.execute(
+                        "DELETE FROM canonical.conversation_participants WHERE conversation_id = %s",
+                        (loser_id,),
+                    )
+                    cur.execute(
+                        "UPDATE canonical.messages SET conversation_id = %s WHERE conversation_id = %s",
+                        (keeper_id, loser_id),
+                    )
+                    moved_for_keeper += loser_msgs
+                    messages_moved += loser_msgs
+
+                    cur.execute(
+                        """
+                        UPDATE canonical.canonical_changes
+                        SET entity_id = %s
+                        WHERE entity_type = 'Conversation' AND entity_id = %s
+                        """,
+                        (keeper_id, loser_id),
+                    )
+                    cur.execute(
+                        """
+                        UPDATE canonical.external_references
+                        SET entity_id = %s
+                        WHERE entity_type = 'Conversation' AND entity_id = %s
+                        """,
+                        (keeper_id, loser_id),
+                    )
+
+                    if has_intents:
+                        if loser_msgs > 0:
+                            cur.execute(
+                                """
+                                INSERT INTO enrichment.conversation_intents (
+                                    conversation_id, intent_id, assignment_source, assigned_at, confidence,
+                                    evidence, project_id, input_revision, model_or_rule_version, updated_at
+                                )
+                                SELECT %s, intent_id, assignment_source, assigned_at, confidence,
+                                       evidence, project_id, input_revision, model_or_rule_version, updated_at
+                                FROM enrichment.conversation_intents
+                                WHERE conversation_id = %s
+                                ON CONFLICT (conversation_id, intent_id) DO NOTHING
+                                """,
+                                (keeper_id, loser_id),
+                            )
+                        cur.execute(
+                            "DELETE FROM enrichment.conversation_intents WHERE conversation_id = %s",
+                            (loser_id,),
+                        )
+
+                    if has_assessments:
+                        if loser_msgs > 0:
+                            cur.execute(
+                                """
+                                INSERT INTO enrichment.conversation_assessments (
+                                    conversation_id, project_id, is_spam, spam_confidence, spam_reason,
+                                    spam_assignment_source, input_revision, model_or_rule_version, assessed_at, updated_at
+                                )
+                                SELECT %s, project_id, is_spam, spam_confidence, spam_reason,
+                                       spam_assignment_source, input_revision, model_or_rule_version, assessed_at, updated_at
+                                FROM enrichment.conversation_assessments
+                                WHERE conversation_id = %s
+                                ON CONFLICT (conversation_id) DO NOTHING
+                                """,
+                                (keeper_id, loser_id),
+                            )
+                        cur.execute(
+                            "DELETE FROM enrichment.conversation_assessments WHERE conversation_id = %s",
+                            (loser_id,),
+                        )
+
+                    if has_events:
+                        if loser_msgs > 0:
+                            cur.execute(
+                                """
+                                INSERT INTO enrichment.conversation_events (
+                                    conversation_id, event_id, project_id, assignment_source, confidence,
+                                    evidence, input_revision, model_or_rule_version, assigned_at
+                                )
+                                SELECT %s, event_id, project_id, assignment_source, confidence,
+                                       evidence, input_revision, model_or_rule_version, assigned_at
+                                FROM enrichment.conversation_events
+                                WHERE conversation_id = %s
+                                ON CONFLICT (conversation_id, event_id) DO NOTHING
+                                """,
+                                (keeper_id, loser_id),
+                            )
+                        cur.execute(
+                            "DELETE FROM enrichment.conversation_events WHERE conversation_id = %s",
+                            (loser_id,),
+                        )
+
+                    if has_replies:
+                        if loser_msgs > 0:
+                            cur.execute(
+                                "UPDATE enrichment.reply_suggestions SET conversation_id = %s WHERE conversation_id = %s",
+                                (keeper_id, loser_id),
+                            )
+                        else:
+                            cur.execute(
+                                "DELETE FROM enrichment.reply_suggestions WHERE conversation_id = %s",
+                                (loser_id,),
+                            )
+
+                    if has_entity_state:
+                        cur.execute(
+                            "DELETE FROM enrichment.entity_state WHERE entity_type = 'Conversation' AND entity_id = %s",
+                            (loser_id,),
+                        )
+
+                    if has_enrichment_changes:
+                        cur.execute(
+                            "UPDATE enrichment.enrichment_changes SET entity_id = %s WHERE entity_type = 'Conversation' AND entity_id = %s",
+                            (keeper_id, loser_id),
+                        )
+
+                    if has_publishing_refs:
+                        cur.execute(
+                            """
+                            DELETE FROM publishing.publishing_references p
+                            WHERE p.entity_type = 'Conversation'
+                              AND p.entity_id = %s
+                              AND EXISTS (
+                                  SELECT 1 FROM publishing.publishing_references k
+                                  WHERE k.destination_connection_id = p.destination_connection_id
+                                    AND k.entity_type = 'Conversation'
+                                    AND k.entity_id = %s
+                              )
+                            """,
+                            (loser_id, keeper_id),
+                        )
+                        cur.execute(
+                            "UPDATE publishing.publishing_references SET entity_id = %s WHERE entity_type = 'Conversation' AND entity_id = %s",
+                            (keeper_id, loser_id),
+                        )
+
+                    cur.execute("DELETE FROM canonical.conversations WHERE id = %s", (loser_id,))
+                    conversations_merged += 1
+
+                if best_subject != keeper.get("subject") or moved_for_keeper > 0:
+                    cur.execute(
+                        """
+                        UPDATE canonical.conversations
+                        SET subject = %s,
+                            revision = revision + %s,
+                            updated_at = %s
+                        WHERE id = %s
+                        """,
+                        (best_subject, 1 if moved_for_keeper > 0 else 0, now, keeper_id),
+                    )
+
+                groups_reconciled += 1
+
+        return {
+            "groups_reconciled": groups_reconciled,
+            "conversations_merged": conversations_merged,
+            "messages_moved": messages_moved,
+        }
 
     def ping(self) -> bool:
         with self._cursor() as cur:
@@ -892,6 +1193,7 @@ class PostgresCanonicalRepository:
                 created_at=row["created_at"],
                 updated_at=row["updated_at"],
             )
+            next_conv_id = conversation_id or msg.conversation_id
             next_author = author_identity_id if author_identity_id is not None else msg.author_identity_id
             next_rel_ts = (
                 relative_timestamp
@@ -906,7 +1208,8 @@ class PostgresCanonicalRepository:
                 ):
                     next_created_at = created_at
             if (
-                msg.content == content
+                msg.conversation_id == next_conv_id
+                and msg.content == content
                 and msg.type == message_type
                 and msg.author_identity_id == next_author
                 and next_rel_ts == row.get("relative_timestamp")
@@ -914,6 +1217,7 @@ class PostgresCanonicalRepository:
             ):
                 return msg, None
 
+            msg.conversation_id = next_conv_id
             msg.content = content
             msg.type = message_type
             msg.author_identity_id = next_author
@@ -923,7 +1227,8 @@ class PostgresCanonicalRepository:
             cur.execute(
                 """
                 UPDATE canonical.messages
-                SET content = %s,
+                SET conversation_id = %s,
+                    content = %s,
                     type = %s,
                     author_identity_id = %s,
                     created_at = %s,
@@ -933,6 +1238,7 @@ class PostgresCanonicalRepository:
                 WHERE id = %s
                 """,
                 (
+                    msg.conversation_id,
                     msg.content,
                     msg.type,
                     msg.author_identity_id,

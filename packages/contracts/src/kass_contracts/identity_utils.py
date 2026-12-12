@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import re
 from typing import Optional
 from urllib.parse import unquote, urlsplit
@@ -10,6 +11,18 @@ _LINKEDIN_PATH_RE = re.compile(
     r"(?:linkedin\.com)?/(in|company)/([^/?#]+)", re.IGNORECASE
 )
 _HEX_SUFFIX_RE = re.compile(r"^[0-9a-f]{6,12}$", re.IGNORECASE)
+_UUID_RE = re.compile(
+    r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+    re.IGNORECASE,
+)
+_THREAD_TOKEN_DECODED_UUID_RE = re.compile(
+    r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_\d+)?$",
+    re.IGNORECASE,
+)
+_CONV_URN_TOKEN_RE = re.compile(
+    r"^urn:li:msg_conversation:\([^,]+,2-([^)]+)\)$",
+    re.IGNORECASE,
+)
 
 
 def is_url_like(value: Optional[str]) -> bool:
@@ -100,3 +113,36 @@ def best_person_display_name(
             return humanized
 
     return fallback_id or "Unknown"
+
+
+def canonicalize_linkedin_thread_id(raw_id: Optional[str]) -> Optional[str]:
+    """Normalize LinkedIn conversation thread tokens (`2-<base64>` / `msg_conversation` URNs) to bare UUIDs."""
+    if not raw_id:
+        return None
+    cleaned = unquote(raw_id).strip().strip("/")
+    if not cleaned:
+        return None
+
+    uuid_m = _UUID_RE.match(cleaned)
+    if uuid_m:
+        return uuid_m.group(1).lower()
+
+    token: Optional[str] = None
+    urn_m = _CONV_URN_TOKEN_RE.match(cleaned)
+    if urn_m:
+        token = urn_m.group(1).strip()
+    elif cleaned.startswith("2-"):
+        token = cleaned[2:].strip()
+
+    if token:
+        padded = token + "=" * (-len(token) % 4)
+        for decode_fn in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                decoded = decode_fn(padded).decode("utf-8", errors="replace").strip("\x00\r\n ")
+            except Exception:
+                continue
+            decoded_m = _THREAD_TOKEN_DECODED_UUID_RE.match(decoded)
+            if decoded_m:
+                return decoded_m.group(1).lower()
+
+    return cleaned

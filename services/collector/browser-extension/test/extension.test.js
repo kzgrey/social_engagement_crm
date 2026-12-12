@@ -561,6 +561,22 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
       );
       assert.equal(convMeta.conversation.messages[0].mentions.length, 1);
 
+      // Verify `2-<base64>` URL thread tokens canonicalize directly to the UUID thread ID
+      const prevLocation = globalThis.window.location;
+      try {
+        globalThis.window.location = {
+          href: 'https://www.linkedin.com/messaging/thread/2-MDI4MTliODUtZTZjMi00MDJkLTg3NDItOWVlOWVmNWZhNmVkXzIwMA==/',
+          origin: 'https://www.linkedin.com',
+          hostname: 'www.linkedin.com',
+          pathname: '/messaging/thread/2-MDI4MTliODUtZTZjMi00MDJkLTg3NDItOWVlOWVmNWZhNmVkXzIwMA==/',
+        };
+        const tokenSerialized = serializeActiveLinkedInConversation();
+        assert.equal(tokenSerialized.conversation.externalId, '02819b85-e6c2-402d-8742-9ee9ef5fa6ed');
+        assert.equal(tokenSerialized.conversation.namespace, 'linkedin:thread');
+      } finally {
+        globalThis.window.location = prevLocation;
+      }
+
       assert.ok(manifest.commands?.['capture-linkedin-conversation']);
       assert.equal(listeners.onCommand.length, 1);
 

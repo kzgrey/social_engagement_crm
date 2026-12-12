@@ -15,6 +15,7 @@ from kass_contracts import (
     PublishingStatus,
     RawCapture,
     best_person_display_name,
+    canonicalize_linkedin_thread_id,
     load_repo_env,
     normalize_linkedin_profile_url,
     parse_relative_timestamp,
@@ -170,6 +171,31 @@ class ContractsTestCase(unittest.TestCase):
             parse_relative_timestamp("Dec 9", reference_dt=ref_jan).strftime("%Y-%m-%d"),
             "2025-12-09",
         )
+
+    def test_canonicalize_linkedin_thread_id(self) -> None:
+        self.assertEqual(
+            canonicalize_linkedin_thread_id("2-MDI4MTliODUtZTZjMi00MDJkLTg3NDItOWVlOWVmNWZhNmVkXzIwMA=="),
+            "02819b85-e6c2-402d-8742-9ee9ef5fa6ed",
+        )
+        self.assertEqual(
+            canonicalize_linkedin_thread_id("2-Njg5YmZiZWItYTI4Yi00YWE3LThmOWItODIzNTc2ZWYxYzBiXzEwMA%3D%3D"),
+            "689bfbeb-a28b-4aa7-8f9b-823576ef1c0b",
+        )
+        self.assertEqual(
+            canonicalize_linkedin_thread_id(
+                "urn:li:msg_conversation:(urn:li:fsd_profile:ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY,2-MDI4MTliODUtZTZjMi00MDJkLTg3NDItOWVlOWVmNWZhNmVkXzIwMA==)"
+            ),
+            "02819b85-e6c2-402d-8742-9ee9ef5fa6ed",
+        )
+        self.assertEqual(
+            canonicalize_linkedin_thread_id("02819B85-E6C2-402D-8742-9EE9EF5FA6ED"),
+            "02819b85-e6c2-402d-8742-9ee9ef5fa6ed",
+        )
+        self.assertEqual(
+            canonicalize_linkedin_thread_id("urn:li:msg_conversation:7788"),
+            "urn:li:msg_conversation:7788",
+        )
+        self.assertIsNone(canonicalize_linkedin_thread_id("  "))
 
 
 if __name__ == "__main__":

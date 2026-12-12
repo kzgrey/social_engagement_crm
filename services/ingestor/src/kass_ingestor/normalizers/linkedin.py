@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlparse
 
 from kass_contracts import (
     RawCapture,
+    canonicalize_linkedin_thread_id,
     normalize_linkedin_profile_url,
     parse_relative_timestamp,
     sanitize_display_name,
@@ -1144,7 +1145,14 @@ class LinkedInNormalizer:
                 if thread_id == "active-thread" and decoded.get("thread_id"):
                     thread_id = decoded["thread_id"] or thread_id
 
-        thread_ns = "linkedin:urn" if thread_id.startswith("urn:") else "linkedin:thread"
+        raw_thread_id = thread_id
+        canon_thread_id = canonicalize_linkedin_thread_id(raw_thread_id) or raw_thread_id
+        thread_urn = raw_thread_id if raw_thread_id.startswith("urn:") else None
+        if canon_thread_id != raw_thread_id:
+            thread_id = canon_thread_id
+            thread_ns = "linkedin:thread"
+        else:
+            thread_ns = "linkedin:urn" if thread_id.startswith("urn:") else "linkedin:thread"
 
         identities: dict[tuple[str, str], NormalizedIdentity] = dict(parser.participants)
         participant_ids: list[str] = [ident.external_id for ident in parser.participants.values()]
@@ -1256,7 +1264,7 @@ class LinkedInNormalizer:
             external_id=thread_id,
             external_namespace=thread_ns,
             subject=parser.title or None,
-            thread_urn=thread_id if thread_id.startswith("urn:") else None,
+            thread_urn=thread_urn,
             participant_external_ids=tuple(participant_ids),
             messages=tuple(messages),
         )
@@ -1303,6 +1311,7 @@ class LinkedInNormalizer:
 
             conv_ext_id = str(conv["externalId"])
             conv_ns = str(conv.get("namespace") or "linkedin:global")
+            conv_thread_urn = _as_opt_str(conv.get("threadUrn"))
             viewer_profile_id = _as_opt_str(conv.get("viewerProfileId"))
 
             decoded_msg_meta: list[Optional[dict[str, Optional[str]]]] = []
@@ -1316,6 +1325,13 @@ class LinkedInNormalizer:
                         viewer_profile_id = decoded["viewer_profile_id"]
                     if conv_ext_id == "active-thread" and decoded.get("thread_id"):
                         conv_ext_id = decoded["thread_id"] or conv_ext_id
+
+            canon_conv_ext_id = canonicalize_linkedin_thread_id(conv_ext_id) or conv_ext_id
+            if canon_conv_ext_id != conv_ext_id:
+                if conv_ext_id.startswith("urn:") and not conv_thread_urn:
+                    conv_thread_urn = conv_ext_id
+                conv_ext_id = canon_conv_ext_id
+                conv_ns = "linkedin:thread"
 
             messages: list[NormalizedMessage] = []
             participants: list[str] = []
@@ -1477,7 +1493,7 @@ class LinkedInNormalizer:
                     external_id=conv_ext_id,
                     external_namespace=conv_ns,
                     subject=conv.get("subject"),
-                    thread_urn=_as_opt_str(conv.get("threadUrn")),
+                    thread_urn=conv_thread_urn,
                     participant_external_ids=tuple(participants),
                     messages=tuple(messages),
                 )

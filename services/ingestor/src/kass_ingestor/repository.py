@@ -340,13 +340,16 @@ class InMemoryCanonicalRepository:
 
         existing_ref.last_synced_at = now
         msg = self.messages[existing_ref.entity_id]
+        next_conv_id = conversation_id or msg.conversation_id
         if (
-            msg.content == content
+            msg.conversation_id == next_conv_id
+            and msg.content == content
             and msg.type == message_type
             and msg.author_identity_id == author_identity_id
         ):
             return msg, None
 
+        msg.conversation_id = next_conv_id
         msg.content = content
         msg.type = message_type
         msg.author_identity_id = author_identity_id

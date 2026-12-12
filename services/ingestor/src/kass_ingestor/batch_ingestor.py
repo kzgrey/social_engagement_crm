@@ -140,6 +140,14 @@ class CaptureDirectoryIngestor:
         return files
 
     def scan(self, *, reprocess: bool = False) -> ScanSummary:
+        if reprocess:
+            reconcile_fn = getattr(
+                self.repository, "reconcile_linkedin_conversation_threads", None
+            )
+            if callable(reconcile_fn):
+                with self.repository.transaction():
+                    reconcile_fn()
+
         files = self.discover_capture_files()
         now = time.time()
         scanned = 0

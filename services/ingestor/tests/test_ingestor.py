@@ -545,12 +545,14 @@ class IngestorTestCase(unittest.TestCase):
                 elif "from canonical.messages where id" in norm:
                     self._one = db.messages.get(params[0])
                 elif "update canonical.messages" in norm:
-                    content, mtype, aid, rel_ts, rev, uat, mid = params
+                    cid, content, mtype, aid, cat, rel_ts, rev, uat, mid = params
                     db.messages[mid].update(
                         {
+                            "conversation_id": cid,
                             "content": content,
                             "type": mtype,
                             "author_identity_id": aid,
+                            "created_at": cat,
                             "relative_timestamp": rel_ts,
                             "revision": rev,
                             "updated_at": uat,
@@ -833,6 +835,262 @@ class IngestorTestCase(unittest.TestCase):
         self.assertIsNone(mentioned.display_name)
         self.assertEqual(mentioned.profile_url, "https://www.linkedin.com/in/julia-bösch")
         self.assertEqual(bundle.conversations[0].participant_external_ids, ("jane-doe",))
+
+    def test_canonicalizes_2_token_thread_ids_and_updates_message_conversation(self) -> None:
+        raw_token_capture = RawCapture(
+            capture_id="cap-token-conv",
+            project_id="ZackKass_LinkedIn",
+            platform_id="linkedin",
+            platform_connection_id="ZackKass_LinkedIn",
+            resource_type="conversation",
+            payload_format="captured-html",
+            payload_version="1.0",
+            payload={
+                "conversation": {
+                    "externalId": "2-MDI4MTliODUtZTZjMi00MDJkLTg3NDItOWVlOWVmNWZhNmVkXzIwMA==",
+                    "namespace": "linkedin:thread",
+                    "subject": "Andrew Graf",
+                    "participants": [
+                        {
+                            "externalId": "ACoAAAALtpcB4fU4JHHpWXqQtL5Zt-y-JnDSgqs",
+                            "namespace": "linkedin:id",
+                            "displayName": "Andrew Graf",
+                        }
+                    ],
+                    "messages": [
+                        {
+                            "externalId": "urn:li:msg_message:(urn:li:fsd_profile:ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY,2-MTc5NjkyNDQzNzc5N2I1NzI2MS0xMDAmMDI4MTliODUtZTZjMi00MDJkLTg3NDItOWVlOWVmNWZhNmVkXzIwMA==)",
+                            "namespace": "linkedin:urn",
+                            "type": "direct_message",
+                            "content": "One of the best presentations I've seen. Thank you.",
+                            "authorExternalId": "ACoAAAALtpcB4fU4JHHpWXqQtL5Zt-y-JnDSgqs",
+                            "authorNamespace": "linkedin:id",
+                            "authorDisplayName": "Andrew Graf",
+                        }
+                    ],
+                }
+            },
+        )
+        bundle = LinkedInNormalizer().normalize(raw_token_capture)
+        self.assertEqual(
+            bundle.conversations[0].external_id,
+            "02819b85-e6c2-402d-8742-9ee9ef5fa6ed",
+        )
+        self.assertEqual(bundle.conversations[0].external_namespace, "linkedin:thread")
+
+        # Also verify upsert_message re-links conversation_id if a message previously belonged to a stale thread
+        repo = InMemoryCanonicalRepository()
+        old_conv, _ = repo.upsert_conversation(
+            platform_id="linkedin",
+            external_namespace="linkedin:thread",
+            external_id="2-MDI4MTliODUtZTZjMi00MDJkLTg3NDItOWVlOWVmNWZhNmVkXzIwMA==",
+            subject="Andrew Graf",
+            capture_id="cap-old",
+            project_id="ZackKass_LinkedIn",
+        )
+        msg, _ = repo.upsert_message(
+            platform_id="linkedin",
+            external_namespace="linkedin:urn",
+            external_id="urn:li:msg_message:(urn:li:fsd_profile:ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY,2-MTc5NjkyNDQzNzc5N2I1NzI2MS0xMDAmMDI4MTliODUtZTZjMi00MDJkLTg3NDItOWVlOWVmNWZhNmVkXzIwMA==)",
+            conversation_id=old_conv.id,
+            author_identity_id=None,
+            message_type="direct_message",
+            content="One of the best presentations I've seen. Thank you.",
+            capture_id="cap-old",
+            project_id="ZackKass_LinkedIn",
+        )
+        self.assertEqual(msg.conversation_id, old_conv.id)
+
+        IngestorService(repo).ingest(raw_token_capture)
+        canonical_conv_ref = repo.external_refs[
+            (
+                "ZackKass_LinkedIn",
+                "linkedin",
+                "conversation",
+                "linkedin:thread",
+                "02819b85-e6c2-402d-8742-9ee9ef5fa6ed",
+            )
+        ]
+        self.assertEqual(
+            repo.messages[msg.id].conversation_id,
+            canonical_conv_ref.entity_id,
+        )
+
+    def test_postgres_reconcile_merges_duplicate_token_and_uuid_conversations(self) -> None:
+        from datetime import datetime, timezone
+
+        t0 = datetime(2026, 12, 10, 20, 33, tzinfo=timezone.utc)
+        t1 = datetime(2026, 12, 10, 22, 42, tzinfo=timezone.utc)
+        state = {
+            "conversations": {
+                "conv-keeper-token": {
+                    "id": "conv-keeper-token",
+                    "project_id": "ZackKass_LinkedIn",
+                    "platform_id": "linkedin",
+                    "subject": "Andrew Graf",
+                    "revision": 1,
+                    "created_at": t0,
+                    "updated_at": t0,
+                },
+                "conv-loser-uuid": {
+                    "id": "conv-loser-uuid",
+                    "project_id": "ZackKass_LinkedIn",
+                    "platform_id": "linkedin",
+                    "subject": "Andrew Graf",
+                    "revision": 1,
+                    "created_at": t1,
+                    "updated_at": t1,
+                },
+            },
+            "messages": {
+                "msg-1": {
+                    "id": "msg-1",
+                    "conversation_id": "conv-keeper-token",
+                    "content": "One of the best presentations I've seen.",
+                }
+            },
+            "participants": {("conv-loser-uuid", "ident-1")},
+            "intents": {("conv-keeper-token", "fan_mail"), ("conv-loser-uuid", "other_review")},
+            "assessments": {"conv-keeper-token": False, "conv-loser-uuid": True},
+            "events": set(),
+            "replies": {"conv-loser-uuid": ["stale empty draft"]},
+            "entity_state": {("Conversation", "conv-loser-uuid")},
+            "enrichment_changes": [],
+            "canonical_changes": [{"entity_type": "Conversation", "entity_id": "conv-loser-uuid"}],
+            "external_refs": {
+                (
+                    "ZackKass_LinkedIn",
+                    "linkedin",
+                    "conversation",
+                    "linkedin:thread",
+                    "2-MDI4MTliODUtZTZjMi00MDJkLTg3NDItOWVlOWVmNWZhNmVkXzIwMA==",
+                ): "conv-keeper-token",
+                (
+                    "ZackKass_LinkedIn",
+                    "linkedin",
+                    "conversation",
+                    "linkedin:thread",
+                    "02819b85-e6c2-402d-8742-9ee9ef5fa6ed",
+                ): "conv-loser-uuid",
+            },
+        }
+
+        class _ReconcileCursor:
+            def __init__(self) -> None:
+                self._one = None
+                self._many = []
+
+            def execute(self, sql: str, params: tuple = ()) -> None:
+                norm = " ".join(sql.split()).lower()
+                self._one = None
+                self._many = []
+                if "to_regclass" in norm:
+                    self._one = {"reg": params[0]}
+                elif "from canonical.external_references er join canonical.conversations c" in norm:
+                    rows = []
+                    for (proj, plat, etype, ns, ext_id), conv_id in state["external_refs"].items():
+                        conv = state["conversations"].get(conv_id)
+                        if not conv:
+                            continue
+                        msg_cnt = sum(
+                            1 for m in state["messages"].values() if m["conversation_id"] == conv_id
+                        )
+                        rows.append(
+                            {
+                                "project_id": proj,
+                                "entity_id": conv_id,
+                                "external_namespace": ns,
+                                "external_id": ext_id,
+                                "subject": conv["subject"],
+                                "created_at": conv["created_at"],
+                                "revision": conv["revision"],
+                                "msg_count": msg_cnt,
+                            }
+                        )
+                    self._many = rows
+                elif norm.startswith("delete from canonical.external_references"):
+                    proj, ns, ext_id = params
+                    state["external_refs"].pop((proj, "linkedin", "conversation", ns, ext_id), None)
+                elif norm.startswith("insert into canonical.external_references"):
+                    proj, eid, ext_id, _ = params
+                    state["external_refs"][(proj, "linkedin", "conversation", "linkedin:thread", ext_id)] = eid
+                elif norm.startswith("insert into canonical.conversation_participants"):
+                    keeper_id, loser_id = params
+                    for cid, pid in list(state["participants"]):
+                        if cid == loser_id:
+                            state["participants"].add((keeper_id, pid))
+                elif norm.startswith("delete from canonical.conversation_participants"):
+                    state["participants"] = {
+                        pair for pair in state["participants"] if pair[0] != params[0]
+                    }
+                elif norm.startswith("update canonical.messages set conversation_id"):
+                    keeper_id, loser_id = params
+                    for m in state["messages"].values():
+                        if m["conversation_id"] == loser_id:
+                            m["conversation_id"] = keeper_id
+                elif norm.startswith("update canonical.canonical_changes"):
+                    keeper_id, loser_id = params
+                    for ch in state["canonical_changes"]:
+                        if ch["entity_id"] == loser_id:
+                            ch["entity_id"] = keeper_id
+                elif norm.startswith("delete from enrichment.conversation_intents"):
+                    state["intents"] = {p for p in state["intents"] if p[0] != params[0]}
+                elif norm.startswith("delete from enrichment.conversation_assessments"):
+                    state["assessments"].pop(params[0], None)
+                elif norm.startswith("delete from enrichment.reply_suggestions"):
+                    state["replies"].pop(params[0], None)
+                elif norm.startswith("delete from enrichment.entity_state"):
+                    state["entity_state"].discard(("Conversation", params[0]))
+                elif norm.startswith("delete from canonical.conversations"):
+                    state["conversations"].pop(params[0], None)
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._many)
+
+            def close(self) -> None:
+                pass
+
+        class _ReconcileConn:
+            def cursor(self) -> _ReconcileCursor:
+                return _ReconcileCursor()
+
+            def commit(self) -> None:
+                pass
+
+            def rollback(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        repo = PostgresCanonicalRepository("postgresql://test", connect_fn=lambda _: _ReconcileConn())
+        summary = repo.reconcile_linkedin_conversation_threads()
+        self.assertEqual(summary["groups_reconciled"], 1)
+        self.assertEqual(summary["conversations_merged"], 1)
+        self.assertEqual(summary["messages_moved"], 0)
+        # Keeper retained all its messages + intents, absorbed loser's participants & changes
+        self.assertEqual(list(state["conversations"].keys()), ["conv-keeper-token"])
+        self.assertEqual(state["messages"]["msg-1"]["conversation_id"], "conv-keeper-token")
+        self.assertIn(("conv-keeper-token", "ident-1"), state["participants"])
+        # Empty duplicate's bogus enrichments were dropped rather than merged onto keeper
+        self.assertEqual(state["intents"], {("conv-keeper-token", "fan_mail")})
+        self.assertEqual(state["assessments"], {"conv-keeper-token": False})
+        self.assertEqual(state["replies"], {})
+        self.assertEqual(
+            state["external_refs"],
+            {
+                (
+                    "ZackKass_LinkedIn",
+                    "linkedin",
+                    "conversation",
+                    "linkedin:thread",
+                    "02819b85-e6c2-402d-8742-9ee9ef5fa6ed",
+                ): "conv-keeper-token"
+            },
+        )
 
 
 if __name__ == "__main__":
