@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import re
 from typing import Any, Optional
 
 import httpx
@@ -10,11 +12,21 @@ import httpx
 from kass_contracts import (
     best_person_display_name,
     normalize_linkedin_profile_url,
+    parse_relative_timestamp,
     sanitize_display_name,
 )
 from kass_enricher.models import ConversationContext, ConversationParticipantRecord
 from kass_enricher.openai_client import OpenAIConfig, _strip_json_fences
 from kass_enricher.postgres_repository import PostgresEnrichmentRepository
+
+
+_FILLER_PREFIX_RE = re.compile(
+    r"^(?:this\s+conversation\s+(?:is\s+about|focuses\s+on)|"
+    r"conversation\s+(?:initiated|started)\s+(?:with|by)\s+[^:,\-]+[,\-:\s]*|"
+    r"the\s+conversation\s+(?:covers|discusses|is\s+regarding)|"
+    r"in\s+this\s+conversation,?\s*)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -31,6 +43,7 @@ class ConversationOneLinerRecord:
     initial_contact_date: str
     latest_message_date: str
     days_since_latest: int
+    last_message_from: str
     message_count: int
     context_label: str
     stale_with_open_agenda: bool
@@ -52,6 +65,7 @@ class ConversationOneLinerRecord:
             "initial_contact_date": self.initial_contact_date,
             "latest_message_date": self.latest_message_date,
             "days_since_latest": self.days_since_latest,
+            "last_message_from": self.last_message_from,
             "message_count": self.message_count,
             "context_label": self.context_label,
             "stale_with_open_agenda": self.stale_with_open_agenda,
@@ -83,8 +97,10 @@ def _build_linkedin_url(participant: ConversationParticipantRecord) -> Optional[
     return None
 
 
-def resolve_recipient(item: ConversationOneLinerInput) -> tuple[str, Optional[str]]:
-    """Select the primary external recipient name and LinkedIn profile URL."""
+def _resolve_recipient_record(
+    item: ConversationOneLinerInput,
+) -> tuple[str, Optional[str], Optional[str]]:
+    """Select (recipient_name, recipient_url, recipient_identity_id)."""
     candidates = [
         p
         for p in item.ctx.participants
@@ -115,31 +131,79 @@ def resolve_recipient(item: ConversationOneLinerInput) -> tuple[str, Optional[st
             profile_url=chosen.profile_url,
             fallback_id=clean_subject or chosen.identity_id,
         )
-        return name, _build_linkedin_url(chosen)
+        return name, _build_linkedin_url(chosen), chosen.identity_id
 
-    return clean_subject or "Unknown Recipient", None
+    return clean_subject or "Unknown Recipient", None, None
+
+
+def resolve_recipient(item: ConversationOneLinerInput) -> tuple[str, Optional[str]]:
+    """Select the primary external recipient name and LinkedIn profile URL."""
+    name, url, _ = _resolve_recipient_record(item)
+    return name, url
 
 
 def extract_message_dates(
     ctx: ConversationContext, *, now_utc: Optional[datetime] = None
 ) -> tuple[str, str, int]:
-    """Return (initial_contact_date, latest_message_date, days_since_latest)."""
+    """Return (initial_contact_date, latest_message_date, days_since_latest), recovering dates from relative_timestamp."""
     ref_now = now_utc or datetime.now(timezone.utc)
-    dated = [m.created_at for m in ctx.messages if m.created_at is not None]
-    if dated:
-        first_dt = min(dated)
-        last_dt = max(dated)
+    resolved_dts: list[datetime] = []
+
+    for msg in ctx.messages:
+        msg_dt = msg.created_at
+        if msg_dt is not None and msg_dt.tzinfo is None:
+            msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+
+        anchor = msg_dt or ctx.updated_at
+        if anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=timezone.utc)
+
+        parsed_rel = parse_relative_timestamp(msg.relative_timestamp, reference_dt=anchor)
+        if parsed_rel is not None:
+            # Prefer historical date parsed from LinkedIn text over fallback ingest timestamp
+            if msg_dt is None or parsed_rel.date() < msg_dt.date():
+                msg_dt = parsed_rel
+
+        if msg_dt is not None:
+            resolved_dts.append(msg_dt)
+
+    if resolved_dts:
+        first_dt = min(resolved_dts)
+        last_dt = max(resolved_dts)
     else:
         first_dt = ctx.updated_at
         last_dt = ctx.updated_at
-
-    if first_dt.tzinfo is None:
-        first_dt = first_dt.replace(tzinfo=timezone.utc)
-    if last_dt.tzinfo is None:
-        last_dt = last_dt.replace(tzinfo=timezone.utc)
+        if first_dt.tzinfo is None:
+            first_dt = first_dt.replace(tzinfo=timezone.utc)
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=timezone.utc)
 
     days_since = max(0, (ref_now.date() - last_dt.date()).days)
     return first_dt.strftime("%Y-%m-%d"), last_dt.strftime("%Y-%m-%d"), days_since
+
+
+def determine_last_message_from(
+    item: ConversationOneLinerInput, recipient_identity_id: Optional[str]
+) -> str:
+    if not item.ctx.messages:
+        return "Unknown"
+    last_msg = item.ctx.messages[-1]
+    author_id = last_msg.author_identity_id
+    if author_id and author_id in item.account_identity_ids:
+        return "Owner (outbound)"
+    if recipient_identity_id and author_id == recipient_identity_id:
+        return "Recipient (inbound)"
+    if last_msg.author_display_name:
+        return last_msg.author_display_name
+    return "Unknown"
+
+
+def clean_summary_text(raw: str) -> str:
+    text = " ".join(raw.split()).strip()
+    cleaned = _FILLER_PREFIX_RE.sub("", text).strip()
+    if cleaned:
+        return cleaned[0].upper() + cleaned[1:]
+    return text
 
 
 def format_context_label(item: ConversationOneLinerInput) -> str:
@@ -173,7 +237,7 @@ def format_one_liner_string(
     url_part = recipient_url or "N/A"
     stale_flag = "Yes" if stale_with_open_agenda else "No"
     clean_note = " ".join(open_agenda_note.split()).strip()
-    clean_summary = " ".join(summary.split()).strip()
+    clean_summary = clean_summary_text(summary)
     stale_text = f"{stale_flag} ({clean_note})" if clean_note else stale_flag
     return (
         f"[{project_id}] {recipient_name} ({url_part}) | "
@@ -189,7 +253,7 @@ def fetch_conversations_for_one_liners(
     project_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
     exclude_spam: bool = False,
-    limit: int = 100,
+    limit: Optional[int] = 0,
 ) -> list[ConversationOneLinerInput]:
     """Load canonical conversations + schema enrichment context from PostgreSQL."""
     filters = ["1=1"]
@@ -204,7 +268,10 @@ def fetch_conversations_for_one_liners(
         filters.append("COALESCE(ca.is_spam, FALSE) = FALSE")
 
     where_sql = " AND ".join(filters)
-    params.append(limit)
+    limit_sql = ""
+    if limit is not None and limit > 0:
+        limit_sql = "LIMIT %s"
+        params.append(limit)
 
     items: list[ConversationOneLinerInput] = []
     with repo._cursor() as cur:  # noqa: SLF001
@@ -224,7 +291,7 @@ def fetch_conversations_for_one_liners(
             ) msg_agg ON msg_agg.conversation_id = c.id
             WHERE {where_sql}
             ORDER BY COALESCE(msg_agg.max_msg_created_at, c.updated_at) DESC, c.id ASC
-            LIMIT %s
+            {limit_sql}
             """,
             params,
         )
@@ -298,7 +365,7 @@ def fetch_conversations_for_one_liners(
 
 
 class OpenAIOneLinerGenerator:
-    """Generates executive one-line conversation summaries using PostgreSQL state and OpenAI."""
+    """Generates report-grade one-line conversation summaries from PostgreSQL state and OpenAI."""
 
     def __init__(
         self,
@@ -316,6 +383,31 @@ class OpenAIOneLinerGenerator:
         if self._owns_client:
             self._client.close()
 
+    def generate_many(
+        self,
+        items: list[ConversationOneLinerInput],
+        *,
+        use_openai: bool = True,
+        workers: int = 8,
+        now_utc: Optional[datetime] = None,
+    ) -> list[ConversationOneLinerRecord]:
+        if not items:
+            return []
+        if not use_openai or workers <= 1 or len(items) == 1:
+            return [
+                self.generate_one_liner(item, use_openai=use_openai, now_utc=now_utc)
+                for item in items
+            ]
+        with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+            return list(
+                pool.map(
+                    lambda it: self.generate_one_liner(
+                        it, use_openai=use_openai, now_utc=now_utc
+                    ),
+                    items,
+                )
+            )
+
     def generate_one_liner(
         self,
         item: ConversationOneLinerInput,
@@ -324,10 +416,11 @@ class OpenAIOneLinerGenerator:
         now_utc: Optional[datetime] = None,
     ) -> ConversationOneLinerRecord:
         ref_now = now_utc or datetime.now(timezone.utc)
-        recipient_name, recipient_url = resolve_recipient(item)
+        recipient_name, recipient_url, recipient_id = _resolve_recipient_record(item)
         initial_date, latest_date, days_since = extract_message_dates(
             item.ctx, now_utc=ref_now
         )
+        last_from = determine_last_message_from(item, recipient_id)
         context_label = format_context_label(item)
 
         if use_openai:
@@ -343,13 +436,15 @@ class OpenAIOneLinerGenerator:
                 initial_date=initial_date,
                 latest_date=latest_date,
                 days_since=days_since,
+                last_from=last_from,
                 today_iso=ref_now.strftime("%Y-%m-%d"),
             )
         else:
             summary, stale_open, open_note = self._fallback_summary(
-                item=item, days_since=days_since
+                item=item, days_since=days_since, last_from=last_from
             )
 
+        summary = clean_summary_text(summary)
         one_liner = format_one_liner_string(
             project_id=item.ctx.project_id,
             recipient_name=recipient_name,
@@ -374,6 +469,7 @@ class OpenAIOneLinerGenerator:
             initial_contact_date=initial_date,
             latest_message_date=latest_date,
             days_since_latest=days_since,
+            last_message_from=last_from,
             message_count=len(item.ctx.messages),
             context_label=context_label,
             stale_with_open_agenda=stale_open,
@@ -392,28 +488,32 @@ class OpenAIOneLinerGenerator:
         initial_date: str,
         latest_date: str,
         days_since: int,
+        last_from: str,
         today_iso: str,
     ) -> tuple[str, bool, str]:
         transcript = item.ctx.format_transcript(max_chars=10000) or "(no messages)"
         system_prompt = (
-            "You summarize LinkedIn conversations for an executive team.\n"
+            "You create ultra-concise executive CRM report entries from LinkedIn conversations.\n"
             "Return ONLY valid JSON with these exact keys:\n"
             "{\n"
-            '  "summary": "<one concise single-line sentence describing what the conversation is about>",\n'
+            '  "summary": "<crisp <=18-word phrase stating the exact topic, offer, ask, or outcome>",\n'
             '  "stale_with_open_agenda": true|false,\n'
-            '  "open_agenda_note": "<short 3-10 word status, e.g. Awaiting reply on keynote dates or Closed cleanly>"\n'
+            '  "open_agenda_note": "<short 2-8 word status, e.g. Awaiting speaker fee reply or Closed cleanly>"\n'
             "}\n\n"
+            "Strict writing rules for summary:\n"
+            "- NEVER write filler like 'Conversation initiated with', 'This conversation is about', 'Reached out regarding', 'In this thread', or repeat the recipient name or dates.\n"
+            "- Start directly with the substance using a punchy verb or noun phrase (e.g., 'Invited Zack to keynote Global AI Summit (Oct); asked about speaker fees').\n\n"
             "Rules for stale_with_open_agenda:\n"
-            f"- Today's date is {today_iso}. Latest message was {days_since} day(s) ago (stale threshold: {self.stale_days} days).\n"
-            "- Set stale_with_open_agenda=true ONLY if there is an unanswered ask, pending scheduling, promised follow-up, or open action item AND the thread has stalled (typically >= stale threshold days old or waiting on someone's reply).\n"
-            "- Set stale_with_open_agenda=false if the thread concluded cleanly, is unsolicited spam with no action needed, or is still actively in progress."
+            f"- Today is {today_iso}. Latest message was on {latest_date} ({days_since} days ago; stale threshold: {self.stale_days} days; last speaker: {last_from}).\n"
+            "- Set stale_with_open_agenda=true ONLY when there is an unanswered question, pending intro/scheduling, or unresolved ask AND the thread has stalled (>= stale threshold days or awaiting reply).\n"
+            "- Set stale_with_open_agenda=false if unsolicited spam/pitch with no action needed, a concluded thread, or active recent outreach."
         )
         user_prompt = (
             f"Recipient: {recipient_name}\n"
             f"LinkedIn URL: {recipient_url or 'N/A'}\n"
             f"Schema Context (enrichment.intents / events / spam): {context_label}\n"
             f"Initial Contact: {initial_date}\n"
-            f"Latest Message: {latest_date} ({days_since} days ago)\n\n"
+            f"Latest Message: {latest_date} ({days_since} days ago, last speaker: {last_from})\n\n"
             f"Transcript:\n{transcript}"
         )
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
@@ -438,7 +538,7 @@ class OpenAIOneLinerGenerator:
             raise ValueError("OpenAI returned empty content")
         parsed = json.loads(_strip_json_fences(raw_content))
 
-        summary = " ".join(str(parsed.get("summary") or "").split()).strip() or "No summary."
+        summary = clean_summary_text(str(parsed.get("summary") or "")) or "No summary."
         stale_open = bool(parsed.get("stale_with_open_agenda", False))
         open_note = " ".join(str(parsed.get("open_agenda_note") or "").split()).strip() or (
             "Open follow-up stalled" if stale_open else "No open agenda"
@@ -450,6 +550,7 @@ class OpenAIOneLinerGenerator:
         *,
         item: ConversationOneLinerInput,
         days_since: int,
+        last_from: str,
     ) -> tuple[str, bool, str]:
         if not item.ctx.messages:
             return "No message content captured.", False, "No messages"
@@ -457,11 +558,21 @@ class OpenAIOneLinerGenerator:
         preview = " ".join(latest_msg.content.split())[:140]
         is_question = "?" in latest_msg.content
         stale_open = (not item.is_spam) and days_since >= self.stale_days and (
-            is_question or bool(set(item.intent_ids) & {"speaking_request", "advisory_request", "media_request", "business_opportunity"})
+            is_question
+            or last_from.startswith("Recipient")
+            or bool(
+                set(item.intent_ids)
+                & {
+                    "speaking_request",
+                    "advisory_request",
+                    "media_request",
+                    "business_opportunity",
+                }
+            )
         )
         note = (
             f"Inactive {days_since}d with open inquiry"
             if stale_open
             else (f"Inactive {days_since}d" if days_since >= self.stale_days else "Recent / closed")
         )
-        return f"Latest: {preview}", stale_open, note
+        return preview, stale_open, note

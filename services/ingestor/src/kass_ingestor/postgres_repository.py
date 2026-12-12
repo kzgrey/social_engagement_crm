@@ -898,17 +898,26 @@ class PostgresCanonicalRepository:
                 if relative_timestamp is not None
                 else row.get("relative_timestamp")
             )
+            next_created_at = msg.created_at
+            if created_at is not None and created_at != msg.created_at:
+                if created_at < msg.created_at or (
+                    msg.created_at.date() == msg.updated_at.date()
+                    and created_at.date() != msg.created_at.date()
+                ):
+                    next_created_at = created_at
             if (
                 msg.content == content
                 and msg.type == message_type
                 and msg.author_identity_id == next_author
                 and next_rel_ts == row.get("relative_timestamp")
+                and next_created_at == msg.created_at
             ):
                 return msg, None
 
             msg.content = content
             msg.type = message_type
             msg.author_identity_id = next_author
+            msg.created_at = next_created_at
             msg.updated_at = now
             msg.revision += 1
             cur.execute(
@@ -917,12 +926,22 @@ class PostgresCanonicalRepository:
                 SET content = %s,
                     type = %s,
                     author_identity_id = %s,
+                    created_at = %s,
                     relative_timestamp = %s,
                     revision = %s,
                     updated_at = %s
                 WHERE id = %s
                 """,
-                (msg.content, msg.type, msg.author_identity_id, next_rel_ts, msg.revision, now, msg.id),
+                (
+                    msg.content,
+                    msg.type,
+                    msg.author_identity_id,
+                    msg.created_at,
+                    next_rel_ts,
+                    msg.revision,
+                    now,
+                    msg.id,
+                ),
             )
             return msg, CanonicalChange(
                 entity_type="Message",

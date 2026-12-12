@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from kass_contracts.date_utils import parse_relative_timestamp
 from kass_contracts.env import find_repo_root, load_repo_env, parse_env_file
 from kass_contracts.identity_utils import (
     best_person_display_name,
@@ -35,5 +36,6 @@ __all__ = [
     "load_repo_env",
     "normalize_linkedin_profile_url",
     "parse_env_file",
+    "parse_relative_timestamp",
     "sanitize_display_name",
 ]

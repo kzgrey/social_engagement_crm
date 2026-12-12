@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import csv
 import io
 import json
 import os
 from pathlib import Path
 import sys
-from typing import Optional
 
 from kass_contracts import load_repo_env
 from kass_enricher.one_liners import (
@@ -19,9 +19,74 @@ from kass_enricher.openai_client import OpenAIConfig
 from kass_enricher.postgres_repository import PostgresEnrichmentRepository
 
 
+def sort_records(
+    records: list[ConversationOneLinerRecord], sort_by: str
+) -> list[ConversationOneLinerRecord]:
+    if sort_by == "stale":
+        return sorted(
+            records,
+            key=lambda r: (
+                not r.stale_with_open_agenda,
+                r.is_spam,
+                -r.days_since_latest,
+                r.recipient_name.lower(),
+            ),
+        )
+    if sort_by == "oldest":
+        return sorted(records, key=lambda r: (r.latest_message_date, r.initial_contact_date))
+    return sorted(
+        records,
+        key=lambda r: (r.latest_message_date, r.initial_contact_date),
+        reverse=True,
+    )
+
+
+def _render_markdown(records: list[ConversationOneLinerRecord]) -> str:
+    total = len(records)
+    spam_count = sum(1 for r in records if r.is_spam)
+    stale_count = sum(1 for r in records if r.stale_with_open_agenda)
+    intent_counts: Counter[str] = Counter()
+    for r in records:
+        if r.intent_names:
+            for name in r.intent_names:
+                intent_counts[name] += 1
+        else:
+            intent_counts["Unclassified"] += 1
+
+    lines = [
+        "# LinkedIn Conversation Executive Report",
+        "",
+        f"- **Total conversations:** {total}",
+        f"- **Actionable (non-spam):** {total - spam_count}",
+        f"- **Flagged spam:** {spam_count}",
+        f"- **Stale with open agenda:** {stale_count}",
+        "- **By Intent:** "
+        + ", ".join(f"{k}: {v}" for k, v in intent_counts.most_common()),
+        "",
+        "| Recipient | LinkedIn | Context | Initial | Latest | Stale Open Agenda | Summary |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in records:
+        link_cell = (
+            f"[Profile]({r.recipient_linkedin_url})" if r.recipient_linkedin_url else "N/A"
+        )
+        stale_cell = (
+            f"**Yes** ({r.open_agenda_note})" if r.stale_with_open_agenda else f"No ({r.open_agenda_note})"
+        )
+        summary_cell = r.summary.replace("|", "\\|")
+        context_cell = r.context_label.replace("|", "/")
+        lines.append(
+            f"| {r.recipient_name.replace('|', '/')} | {link_cell} | {context_cell} | "
+            f"{r.initial_contact_date} | {r.latest_message_date} | {stale_cell.replace('|', '/')} | {summary_cell} |"
+        )
+    return "\n".join(lines)
+
+
 def render_records(records: list[ConversationOneLinerRecord], fmt: str) -> str:
     if fmt == "json":
         return json.dumps([r.to_dict() for r in records], indent=2)
+    if fmt == "markdown":
+        return _render_markdown(records)
     if fmt == "csv":
         buf = io.StringIO()
         writer = csv.writer(buf)
@@ -32,10 +97,14 @@ def render_records(records: list[ConversationOneLinerRecord], fmt: str) -> str:
                 "recipient_name",
                 "recipient_linkedin_url",
                 "context",
+                "intents",
+                "events",
                 "is_spam",
                 "initial_contact_date",
                 "latest_message_date",
                 "days_since_latest",
+                "last_message_from",
+                "message_count",
                 "stale_with_open_agenda",
                 "open_agenda_note",
                 "summary",
@@ -50,10 +119,14 @@ def render_records(records: list[ConversationOneLinerRecord], fmt: str) -> str:
                     r.recipient_name,
                     r.recipient_linkedin_url or "",
                     r.context_label,
+                    ", ".join(r.intent_names),
+                    ", ".join(r.event_names),
                     str(r.is_spam).lower(),
                     r.initial_contact_date,
                     r.latest_message_date,
                     r.days_since_latest,
+                    r.last_message_from,
+                    r.message_count,
                     str(r.stale_with_open_agenda).lower(),
                     r.open_agenda_note,
                     r.summary,
@@ -68,9 +141,9 @@ def main(argv: list[str] | None = None) -> int:
     load_repo_env()
     parser = argparse.ArgumentParser(
         description=(
-            "Generate one-line executive summaries per conversation from PostgreSQL and OpenAI, "
+            "Generate conversation one-liners and executive reports from PostgreSQL and OpenAI, "
             "including recipient, LinkedIn profile URL, schema context (enrichment.intents), "
-            "initial/latest dates, and whether the conversation went stale with open agenda items."
+            "initial/latest dates, and stale open-agenda status."
         )
     )
     parser.add_argument(
@@ -93,8 +166,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--limit",
         type=int,
-        default=100,
-        help="Maximum conversations to summarize (default: 100)",
+        default=0,
+        help="Maximum conversations to summarize (default: 0 = all conversations)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=8,
+        help="Concurrent OpenAI requests (default: 8)",
     )
     parser.add_argument(
         "--stale-days",
@@ -108,16 +187,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Exclude conversations flagged is_spam=TRUE in enrichment.conversation_assessments",
     )
     parser.add_argument(
+        "--sort",
+        choices=("latest", "stale", "oldest"),
+        default="latest",
+        help="Output ordering: latest (default), stale (stale open-agenda items first), or oldest",
+    )
+    parser.add_argument(
         "--format",
-        choices=("text", "json", "csv"),
+        choices=("text", "markdown", "csv", "json"),
         default="text",
-        help="Output format (default: text — one line per conversation)",
+        help="Output format: text (default), markdown, csv, or json",
     )
     parser.add_argument(
         "--output",
         type=Path,
         default=None,
-        help="Optional file path to write output instead of stdout only",
+        help="Optional file path to write output instead of stdout",
     )
     parser.add_argument(
         "--offline",
@@ -147,20 +232,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     generator = OpenAIOneLinerGenerator(cfg, stale_days=args.stale_days)
-    records: list[ConversationOneLinerRecord] = []
     try:
-        for item in items:
-            records.append(
-                generator.generate_one_liner(item, use_openai=not args.offline)
-            )
+        records = generator.generate_many(
+            items,
+            use_openai=not args.offline,
+            workers=max(1, args.workers),
+        )
     finally:
         generator.close()
 
-    rendered = render_records(records, args.format)
+    sorted_records = sort_records(records, args.sort)
+    rendered = render_records(sorted_records, args.format)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered + "\n", encoding="utf-8")
-        print(f"Wrote {len(records)} conversation one-liner(s) to {args.output}")
+        print(f"Wrote {len(sorted_records)} conversation record(s) to {args.output}")
     else:
         print(rendered)
     return 0

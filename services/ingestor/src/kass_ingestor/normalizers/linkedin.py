@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlparse
 from kass_contracts import (
     RawCapture,
     normalize_linkedin_profile_url,
+    parse_relative_timestamp,
     sanitize_display_name,
 )
 from kass_ingestor.normalizers.base import (
@@ -1099,17 +1100,20 @@ class LinkedInNormalizer:
             return self._normalize_structured_payload(
                 {"conversations": [payload["conversation"]]},
                 html_fallback=html_fallback,
+                reference_dt=capture.captured_at,
             )
 
         if isinstance(payload.get("conversations"), list) or isinstance(
             payload.get("notifications"), list
         ):
-            return self._normalize_structured_payload(payload)
+            return self._normalize_structured_payload(payload, reference_dt=capture.captured_at)
 
         html = payload.get("html")
         if isinstance(html, str) and html.strip():
             if 'data-kass-capture-scope="linkedin-conversation"' in html:
-                return self._normalize_scoped_conversation_html(html)
+                return self._normalize_scoped_conversation_html(
+                    html, reference_dt=capture.captured_at
+                )
             frame_htmls = [
                 f["html"]
                 for f in (payload.get("frames") or [])
@@ -1121,7 +1125,9 @@ class LinkedInNormalizer:
             "LinkedIn capture payload must include 'conversations'/'notifications' or 'html'"
         )
 
-    def _normalize_scoped_conversation_html(self, html: str) -> NormalizedBundle:
+    def _normalize_scoped_conversation_html(
+        self, html: str, *, reference_dt: Optional[datetime] = None
+    ) -> NormalizedBundle:
         parser = _ScopedConversationHtmlParser()
         parser.feed(html)
         parser.close()
@@ -1190,6 +1196,10 @@ class LinkedInNormalizer:
                 time_parts.append(time_label)
             rel_ts = " ".join(time_parts).strip() or None
             created_at = ev.get("timeIso") or (decoded.get("created_at") if decoded else None)
+            if not created_at and rel_ts:
+                parsed_rel = parse_relative_timestamp(rel_ts, reference_dt=reference_dt)
+                if parsed_rel is not None:
+                    created_at = parsed_rel.isoformat()
 
             content = "\n".join(p for p in ev.get("bodyParts") or [] if p).strip()
             messages.append(
@@ -1262,7 +1272,11 @@ class LinkedInNormalizer:
         )
 
     def _normalize_structured_payload(
-        self, payload: dict[str, Any], *, html_fallback: Optional[str] = None
+        self,
+        payload: dict[str, Any],
+        *,
+        html_fallback: Optional[str] = None,
+        reference_dt: Optional[datetime] = None,
     ) -> NormalizedBundle:
         conversations: list[NormalizedConversation] = []
         identities: dict[tuple[str, str], NormalizedIdentity] = {}
@@ -1271,7 +1285,9 @@ class LinkedInNormalizer:
 
         html_rel_ts_by_msg_id: dict[str, str] = {}
         if html_fallback and 'data-kass-capture-scope="linkedin-conversation"' in html_fallback:
-            html_bundle = self._normalize_scoped_conversation_html(html_fallback)
+            html_bundle = self._normalize_scoped_conversation_html(
+                html_fallback, reference_dt=reference_dt
+            )
             for c in html_bundle.conversations:
                 for m in c.messages:
                     if m.relative_timestamp:
@@ -1416,6 +1432,10 @@ class LinkedInNormalizer:
                 rel_ts = html_rel_ts_by_msg_id.get(msg_ext_id) or _dedupe_relative_timestamp(
                     _as_opt_str(msg.get("relativeTimestamp"))
                 )
+                if not created_at and rel_ts:
+                    parsed_rel = parse_relative_timestamp(rel_ts, reference_dt=reference_dt)
+                    if parsed_rel is not None:
+                        created_at = parsed_rel.isoformat()
 
                 messages.append(
                     NormalizedMessage(

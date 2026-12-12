@@ -17,6 +17,7 @@ from kass_contracts import (
     best_person_display_name,
     load_repo_env,
     normalize_linkedin_profile_url,
+    parse_relative_timestamp,
     sanitize_display_name,
 )
 
@@ -143,6 +144,32 @@ class ContractsTestCase(unittest.TestCase):
                 best_person_display_name(display_name=raw_url, profile_url=raw_url),
                 expected,
             )
+
+    def test_parse_relative_timestamp_variants_and_year_rollover(self) -> None:
+        from datetime import datetime, timezone
+
+        ref_dec = datetime(2026, 12, 11, 17, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            parse_relative_timestamp("Dec 9 10:15 AM", reference_dt=ref_dec).strftime("%Y-%m-%d"),
+            "2026-12-09",
+        )
+        self.assertEqual(
+            parse_relative_timestamp("Nov 18", reference_dt=ref_dec).strftime("%Y-%m-%d"),
+            "2026-11-18",
+        )
+        self.assertEqual(
+            parse_relative_timestamp("Feb 3, 2025 2:10 PM", reference_dt=ref_dec).strftime("%Y-%m-%d"),
+            "2025-02-03",
+        )
+        self.assertEqual(
+            parse_relative_timestamp("Yesterday 4:15 PM", reference_dt=ref_dec).strftime("%Y-%m-%d"),
+            "2026-12-10",
+        )
+        ref_jan = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            parse_relative_timestamp("Dec 9", reference_dt=ref_jan).strftime("%Y-%m-%d"),
+            "2025-12-09",
+        )
 
 
 if __name__ == "__main__":
