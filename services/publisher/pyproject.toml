@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "kass-publisher"
 version = "0.1.0"
 description = "Synchronization Pipeline Stage 4: Destination publishing (Monday.com) and Intent configuration sync."
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
   "kass-contracts",
   "kass-canonical-model",

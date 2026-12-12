@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "kass-collector-automation"
 version = "0.1.0"
 description = "Collector native Windows UIA & humanized Win32 input automation for Google Chrome."
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
   "kass-contracts",
   "kass-canonical-model",

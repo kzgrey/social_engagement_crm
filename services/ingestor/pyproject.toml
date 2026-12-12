@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "kass-ingestor"
 version = "0.1.0"
 description = "Synchronization Pipeline Stage 2: RawCapture normalization, deduplication, and canonical persistence."
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
   "kass-contracts",
   "kass-canonical-model",

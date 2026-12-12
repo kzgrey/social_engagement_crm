@@ -14,7 +14,7 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/setup-venv.sh [options]
 
-Create (or update) the repository Python >=3.11 virtual environment (.venv)
+Create (or update) the repository Python >=3.10 virtual environment (.venv)
 and install all workspace packages and services in editable mode:
   - packages/contracts
   - packages/canonical-model
@@ -25,7 +25,7 @@ and install all workspace packages and services in editable mode:
 
 Options:
   --venv-path <path>    Virtual environment path (default: <repo>/.venv)
-  --python <exe>        Python >=3.11 interpreter to use when creating .venv
+  --python <exe>        Python >=3.10 interpreter to use when creating .venv
   --skip-pip-upgrade    Skip 'pip install --upgrade pip'
   -h, --help            Show this help message
 EOF
@@ -61,17 +61,17 @@ done
 
 enable_script_timing
 
-find_python311() {
+find_python310() {
   local candidates=()
   if [[ -n "$PYTHON_OVERRIDE" ]]; then
     candidates+=("$PYTHON_OVERRIDE")
   else
-    candidates+=(python3.13 python3.12 python3.11 python3 python)
+    candidates+=(python3.13 python3.12 python3.11 python3.10 python3 python)
   fi
   local cand
   for cand in "${candidates[@]}"; do
     if command -v "$cand" >/dev/null 2>&1; then
-      if "$cand" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+      if "$cand" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
         command -v "$cand"
         return 0
       fi
@@ -81,13 +81,17 @@ find_python311() {
 }
 
 if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
-  BASE_PY="$(find_python311 || true)"
+  BASE_PY="$(find_python310 || true)"
   if [[ -z "$BASE_PY" ]]; then
-    echo "Error: Python 3.11+ was not found on PATH." >&2
+    echo "Error: Python 3.10+ was not found on PATH." >&2
     exit 1
   fi
   echo "Creating virtual environment at ${VENV_DIR} using ${BASE_PY}..."
-  "$BASE_PY" -m venv "$VENV_DIR"
+  if ! "$BASE_PY" -m venv "$VENV_DIR"; then
+    rm -rf "$VENV_DIR" 2>/dev/null || true
+    echo "Error: Failed to create venv. On Ubuntu/WSL, try: sudo apt-get update && sudo apt-get install -y python3-venv" >&2
+    exit 1
+  fi
 fi
 
 VENV_PY="${VENV_DIR}/bin/python"

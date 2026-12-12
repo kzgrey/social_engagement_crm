@@ -19,7 +19,7 @@ if ($Help) {
   Write-Host @"
 Usage: .\scripts\setup-venv.ps1 [-VenvPath <path>] [-PythonExe <exe>] [-SkipPipUpgrade] [-Help]
 
-Creates (if missing), activates, and installs all repository Python >=3.11
+Creates (if missing), activates, and installs all repository Python >=3.10
 workspace packages and services in editable mode into .venv:
   - packages\contracts
   - packages\canonical-model
@@ -39,16 +39,16 @@ try {
   $pyBaseArgs = @()
 
   if (-not [string]::IsNullOrWhiteSpace($PythonExe)) {
-    & $PythonExe -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+    & $PythonExe -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
     if ($LASTEXITCODE -ne 0) {
-      throw "Error: '$PythonExe' is not Python 3.11+."
+      throw "Error: '$PythonExe' is not Python 3.10+."
     }
     $pyExe = $PythonExe
   } else {
     foreach ($candidate in @('python', 'python3')) {
       $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
       if ($cmd) {
-        & $cmd.Source -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+        & $cmd.Source -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
         if ($LASTEXITCODE -eq 0) {
           $pyExe = $cmd.Source
           break
@@ -58,8 +58,8 @@ try {
     if (-not $pyExe) {
       $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
       if ($pyLauncher) {
-        foreach ($verFlag in @('-3', '-3.13', '-3.12', '-3.11')) {
-          & $pyLauncher.Source $verFlag -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+        foreach ($verFlag in @('-3', '-3.13', '-3.12', '-3.11', '-3.10')) {
+          & $pyLauncher.Source $verFlag -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
           if ($LASTEXITCODE -eq 0) {
             $pyExe = $pyLauncher.Source
             $pyBaseArgs = @($verFlag)
@@ -82,7 +82,7 @@ try {
 
   if (-not (Test-Path $VenvPython)) {
     if (-not $pyExe) {
-      throw "Error: Python 3.11+ was not found on PATH (checked python, python3, and py launcher)."
+      throw "Error: Python 3.10+ was not found on PATH (checked python, python3, and py launcher)."
     }
     Write-Host "Creating virtual environment at $VenvPath ..."
     & $pyExe @pyBaseArgs -m venv $VenvPath
