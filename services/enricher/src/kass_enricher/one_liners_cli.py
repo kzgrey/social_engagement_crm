@@ -5,6 +5,7 @@ from collections import Counter
 import csv
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -219,7 +220,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Use deterministic offline fallback instead of calling OpenAI",
     )
+    parser.add_argument(
+        "--log-level",
+        default=os.environ.get("LOG_LEVEL", "INFO"),
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        help="Logging verbosity on stderr (default: $LOG_LEVEL or INFO)",
+    )
     args = parser.parse_args(argv)
+
+    level = getattr(logging, args.log_level.upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        stream=sys.stderr,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        force=True,
+    )
+    if level > logging.DEBUG:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     cfg = OpenAIConfig.from_env()
     if not args.offline and not cfg.enabled:

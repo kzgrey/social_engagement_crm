@@ -14,6 +14,7 @@ from kass_enricher.models import (
     UnresolvedIdentity,
 )
 from kass_enricher.openai_client import (
+    OpenAIAPIError,
     OpenAIConfig,
     OpenAIConversationAnalysis,
     OpenAIConversationAnalyzer,
@@ -34,6 +35,7 @@ __all__ = [
     "InMemoryEnrichmentRepository",
     "IntentClassificationResult",
     "IntentMatch",
+    "OpenAIAPIError",
     "OpenAIConfig",
     "OpenAIConversationAnalysis",
     "OpenAIConversationAnalyzer",

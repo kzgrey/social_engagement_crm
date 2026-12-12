@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import logging
 import os
 import threading
 import time
@@ -13,6 +14,9 @@ from kass_enricher.models import EnrichmentScanSummary
 from kass_enricher.openai_client import OpenAIConfig, OpenAIConversationAnalyzer
 from kass_enricher.postgres_repository import PostgresEnrichmentRepository
 from kass_enricher.service import EnricherService
+
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_psycopg_url(database_url: str) -> str:
@@ -106,6 +110,7 @@ def create_app(
                     or summary.identities_found >= 200
                 )
             except Exception:
+                logger.exception("Enricher background poll iteration failed")
                 has_more = False
             # Drain large historical backlogs quickly before idling at poll interval
             if not has_more:

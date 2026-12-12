@@ -2,12 +2,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 
 from kass_contracts import load_repo_env
+from kass_enricher.openai_client import OpenAIConfig
 from kass_enricher.postgres_repository import PostgresEnrichmentRepository
 from kass_enricher.service import EnricherService
+
+
+logger = logging.getLogger(__name__)
+
+
+def _configure_logging(level_name: str) -> None:
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        stream=sys.stderr,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        force=True,
+    )
+    # Suppress noisy per-request httpx logs unless DEBUG is requested
+    if level > logging.DEBUG:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,7 +66,23 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="List detected un-enriched identities/conversations without mutating PostgreSQL",
     )
+    parser.add_argument(
+        "--log-level",
+        default=os.environ.get("LOG_LEVEL", "INFO"),
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        help="Logging verbosity on stderr (default: $LOG_LEVEL or INFO)",
+    )
     args = parser.parse_args(argv)
+    _configure_logging(args.log_level)
+
+    ai_cfg = OpenAIConfig.from_env()
+    logger.info(
+        "Enricher CLI initialized (openai_enabled=%s, model=%s, base_url=%s, timeout=%.1fs)",
+        ai_cfg.enabled,
+        ai_cfg.model,
+        ai_cfg.base_url,
+        ai_cfg.timeout_seconds,
+    )
 
     repo = PostgresEnrichmentRepository(args.database_url)
     repo.ensure_schema()

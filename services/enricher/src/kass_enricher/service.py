@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 from typing import Optional
 
 from kass_canonical import Intent
@@ -9,6 +10,9 @@ from kass_enricher.models import (
     ConversationContext,
     EnrichmentScanSummary,
 )
+
+
+logger = logging.getLogger(__name__)
 from kass_enricher.openai_client import (
     OpenAIConfig,
     OpenAIConversationAnalysis,
@@ -186,6 +190,13 @@ class EnricherService:
             )
             return emitted
         except Exception as exc:
+            logger.error(
+                "Conversation enrichment failed (conversation_id=%s, project=%s, model=%s): %s",
+                ctx.conversation_id,
+                ctx.project_id,
+                version,
+                exc,
+            )
             self.repository.mark_conversation_enriched(
                 ctx,
                 status="failed",
@@ -213,6 +224,14 @@ class EnricherService:
             project_id=project_id, force=force, limit=identity_limit
         )
         summary.identities_found = len(identities)
+        logger.info(
+            "Starting backfill scan (project=%s, force=%s, model=%s, identities=%d, conv_limit=%s)",
+            project_id or "ALL",
+            force,
+            self.active_model_version,
+            summary.identities_found,
+            conversation_limit if conversation_limit > 0 else "ALL",
+        )
         for ident in identities:
             try:
                 _person, change = self.person_resolver.resolve(self.repository, ident)
@@ -221,7 +240,9 @@ class EnricherService:
                     summary.changes_emitted += 1
             except Exception as exc:
                 summary.identities_failed += 1
-                summary.errors.append(f"identity {ident.identity_id}: {exc}")
+                err_msg = f"identity {ident.identity_id}: {exc}"
+                summary.errors.append(err_msg)
+                logger.error("%s", err_msg)
                 self.repository.mark_identity_failed(
                     ident,
                     error_message=str(exc),
@@ -233,7 +254,12 @@ class EnricherService:
             project_id=project_id, force=force, limit=conversation_limit
         )
         summary.conversations_found = len(conversations)
-        for ctx in conversations:
+        logger.info(
+            "Found %d conversation(s) needing enrichment (%d enabled intents).",
+            summary.conversations_found,
+            len(enabled_intents),
+        )
+        for idx, ctx in enumerate(conversations, start=1):
             try:
                 changes = self.enrich_conversation(ctx, enabled_intents=enabled_intents)
                 summary.conversations_enriched += 1
@@ -241,6 +267,24 @@ class EnricherService:
             except Exception as exc:
                 summary.conversations_failed += 1
                 summary.errors.append(f"conversation {ctx.conversation_id}: {exc}")
+            if idx % 25 == 0 or idx == summary.conversations_found:
+                logger.info(
+                    "Enrichment progress: %d/%d (succeeded=%d, failed=%d)",
+                    idx,
+                    summary.conversations_found,
+                    summary.conversations_enriched,
+                    summary.conversations_failed,
+                )
 
         summary.completed_at = datetime.now(timezone.utc)
+        logger.info(
+            "Backfill scan complete: identities=%d/%d failed=%d, conversations=%d/%d failed=%d, changes=%d",
+            summary.identities_resolved,
+            summary.identities_found,
+            summary.identities_failed,
+            summary.conversations_enriched,
+            summary.conversations_found,
+            summary.conversations_failed,
+            summary.changes_emitted,
+        )
         return summary

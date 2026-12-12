@@ -14,6 +14,7 @@ from kass_enricher import (
     ConversationParticipantRecord,
     EnricherService,
     InMemoryEnrichmentRepository,
+    OpenAIAPIError,
     OpenAIConfig,
     OpenAIConversationAnalyzer,
     PostgresEnrichmentRepository,
@@ -924,6 +925,186 @@ class EnricherTestCase(unittest.TestCase):
         self.assertEqual(len(pruned), 1)
         self.assertEqual(pruned[0].evidence, "removed stale intent: other_review")
         self.assertEqual(recorded["deleted"][0], ("conv-pg-other", "human", ["other_review.unclassified"]))
+
+    def test_openai_400_error_surfaces_details_and_logs_immediately(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Invalid parameter: 'response_format' of type 'json_object' is not supported with this model.",
+                        "type": "invalid_request_error",
+                        "param": "response_format",
+                        "code": "invalid_value",
+                    }
+                },
+            )
+
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        repo = InMemoryEnrichmentRepository(seed_default_intents=True)
+        repo.add_conversation(
+            ConversationContext(
+                conversation_id="conv-err-400",
+                project_id="ZackKass_LinkedIn",
+                platform_id="linkedin",
+                subject="Alice Example",
+                revision=1,
+                updated_at=t0,
+                participants=[
+                    ConversationParticipantRecord(
+                        identity_id="id-alice",
+                        display_name="Alice Example",
+                        vanity_name="alice-example",
+                    )
+                ],
+                messages=[
+                    ConversationMessageRecord(
+                        id="m-1",
+                        author_identity_id="id-alice",
+                        author_display_name="Alice Example",
+                        content="Can we invite you to give a keynote next month?",
+                        updated_at=t0,
+                    )
+                ],
+            )
+        )
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        analyzer = OpenAIConversationAnalyzer(
+            OpenAIConfig(api_key="test-key", model="gpt-6-luna"),
+            client=client,
+        )
+        with self.assertRaises(OpenAIAPIError) as exc_ctx:
+            analyzer.analyze_conversation(
+                repo.conversations["conv-err-400"],
+                repo.list_enabled_intents(),
+            )
+        self.assertEqual(exc_ctx.exception.status_code, 400)
+        self.assertEqual(exc_ctx.exception.model, "gpt-6-luna")
+        self.assertEqual(exc_ctx.exception.error_param, "response_format")
+        self.assertEqual(exc_ctx.exception.error_code, "invalid_value")
+
+        service = EnricherService(repo, openai_analyzer=analyzer)
+
+        with self.assertLogs("kass_enricher", level="ERROR") as captured:
+            summary = service.run_backfill_scan(force=True)
+
+        self.assertEqual(summary.conversations_found, 1)
+        self.assertEqual(summary.conversations_enriched, 0)
+        self.assertEqual(summary.conversations_failed, 1)
+        self.assertEqual(len(summary.errors), 1)
+        err_text = summary.errors[0]
+        self.assertIn("400", err_text)
+        self.assertIn("gpt-6-luna", err_text)
+        self.assertIn("param=response_format", err_text)
+        self.assertIn("code=invalid_value", err_text)
+        self.assertIn("response_format", err_text)
+
+        state = repo.entity_state[("Conversation", "conv-err-400", CONVERSATION_ENRICHMENT_PIPELINE)]
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("param=response_format", state["error_message"])
+        self.assertTrue(any("conv-err-400" in line and "param=response_format" in line for line in captured.output))
+
+    def test_openai_400_temperature_rejection_logs_warning_and_retries(self) -> None:
+        seen_bodies: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(payload)
+            if len(seen_bodies) % 2 == 1:
+                self.assertIn("temperature", payload)
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": "Unsupported value: 'temperature' does not support 0.2 with this model.",
+                            "type": "invalid_request_error",
+                            "param": "temperature",
+                            "code": "unsupported_value",
+                        }
+                    },
+                )
+            self.assertNotIn("temperature", payload)
+            if "executive CRM report entries" in payload["messages"][0]["content"]:
+                content = json.dumps(
+                    {
+                        "summary": "Keynote invite from Alice pending reply.",
+                        "stale_with_open_agenda": True,
+                        "open_agenda_note": "Awaiting reply",
+                    }
+                )
+            else:
+                content = json.dumps(
+                    {
+                        "intents": [
+                            {
+                                "intent_id": "speaking_request.keynote",
+                                "confidence": 0.94,
+                                "evidence": "give a keynote",
+                                "llm_description": None,
+                            }
+                        ],
+                        "spam": {"is_spam": False, "confidence": 0.02, "reason": "Genuine invitation"},
+                        "events": [],
+                        "reply": {"draft_text": "Thanks for reaching out!", "rationale": "Polite reply"},
+                    }
+                )
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        config = OpenAIConfig(api_key="test-key", model="gpt-6-luna")
+        analyzer = OpenAIConversationAnalyzer(config, client=client)
+        context = ConversationContext(
+            conversation_id="conv-temp-retry",
+            project_id="ZackKass_LinkedIn",
+            platform_id="linkedin",
+            subject="Alice Example",
+            revision=1,
+            updated_at=t0,
+            participants=[
+                ConversationParticipantRecord(
+                    identity_id="id-alice",
+                    display_name="Alice Example",
+                    vanity_name="alice-example",
+                )
+            ],
+            messages=[
+                ConversationMessageRecord(
+                    id="m-1",
+                    author_identity_id="id-alice",
+                    author_display_name="Alice Example",
+                    content="Can we invite you to give a keynote next month?",
+                    updated_at=t0,
+                )
+            ],
+        )
+
+        intents = InMemoryEnrichmentRepository(seed_default_intents=True).list_enabled_intents()
+        with self.assertLogs("kass_enricher.openai_client", level="WARNING") as captured:
+            result = analyzer.analyze_conversation(context, intents)
+
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertEqual(result.intents[0].intent_id, "speaking_request.keynote")
+        self.assertTrue(any("temperature" in line.lower() and "retrying" in line.lower() for line in captured.output))
+
+        # Verify OpenAIOneLinerGenerator shares the same OpenAI retry & error helper.
+        from kass_enricher.one_liners import ConversationOneLinerInput, OpenAIOneLinerGenerator
+
+        generator = OpenAIOneLinerGenerator(config, client=client)
+
+        with self.assertLogs("kass_enricher.openai_client", level="WARNING"):
+            one_liner = generator.generate_one_liner(
+                ConversationOneLinerInput(
+                    ctx=context,
+                    intent_ids=("speaking_request.keynote",),
+                    intent_names=("Keynote address",),
+                ),
+                use_openai=True,
+                now_utc=datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc),
+            )
+        self.assertEqual(len(seen_bodies), 4)
+        self.assertEqual(one_liner.summary, "Keynote invite from Alice pending reply.")
+        self.assertTrue(one_liner.stale_with_open_agenda)
 
 
 if __name__ == "__main__":

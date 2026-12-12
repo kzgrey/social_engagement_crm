@@ -16,7 +16,11 @@ from kass_contracts import (
     sanitize_display_name,
 )
 from kass_enricher.models import ConversationContext, ConversationParticipantRecord
-from kass_enricher.openai_client import OpenAIConfig, _strip_json_fences
+from kass_enricher.openai_client import (
+    OpenAIConfig,
+    _strip_json_fences,
+    post_openai_chat_completion,
+)
 from kass_enricher.postgres_repository import PostgresEnrichmentRepository
 
 
@@ -602,11 +606,6 @@ class OpenAIOneLinerGenerator:
             f"Latest Message: {latest_date} ({days_since} days ago, last speaker: {last_from})\n\n"
             f"Transcript:\n{transcript}"
         )
-        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.config.api_key}",
-            "Content-Type": "application/json",
-        }
         body = {
             "model": self.config.model,
             "temperature": 0.2,
@@ -616,9 +615,12 @@ class OpenAIOneLinerGenerator:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        resp = self._client.post(url, headers=headers, json=body)
-        resp.raise_for_status()
-        payload = resp.json()
+        payload = post_openai_chat_completion(
+            self._client,
+            self.config,
+            body,
+            context_label=f"one_liner:{item.ctx.conversation_id}",
+        )
         raw_content = (payload.get("choices") or [{}])[0].get("message", {}).get("content", "")
         if not raw_content:
             raise ValueError("OpenAI returned empty content")

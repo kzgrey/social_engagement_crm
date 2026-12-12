@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
 import os
+import time
 from typing import Any, Optional
 
 import httpx
@@ -17,8 +19,170 @@ from kass_enricher.models import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+
+
+class OpenAIAPIError(RuntimeError):
+    """Structured error surfacing HTTP status, OpenAI error fields, and raw response context."""
+
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        reason_phrase: str,
+        url: str,
+        model: str,
+        error_message: str,
+        error_type: Optional[str] = None,
+        error_code: Optional[str] = None,
+        error_param: Optional[str] = None,
+        response_body: str = "",
+    ) -> None:
+        self.status_code = status_code
+        self.reason_phrase = reason_phrase
+        self.url = url
+        self.model = model
+        self.error_message = error_message
+        self.error_type = error_type
+        self.error_code = error_code
+        self.error_param = error_param
+        self.response_body = response_body
+
+        meta_parts = [f"model={model}"]
+        if error_type:
+            meta_parts.append(f"type={error_type}")
+        if error_code:
+            meta_parts.append(f"code={error_code}")
+        if error_param:
+            meta_parts.append(f"param={error_param}")
+        meta = ", ".join(meta_parts)
+        detail = f"OpenAI API {status_code} {reason_phrase} ({meta}) at {url}: {error_message}"
+        super().__init__(detail)
+
+
+def _extract_openai_error(resp: httpx.Response, *, model: str) -> OpenAIAPIError:
+    raw_text = (resp.text or "").strip()
+    err_type: Optional[str] = None
+    err_code: Optional[str] = None
+    err_param: Optional[str] = None
+    err_message: str = ""
+
+    if raw_text:
+        try:
+            parsed = resp.json()
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+            if isinstance(err_obj, dict):
+                err_type = str(err_obj.get("type") or "").strip() or None
+                err_code = str(err_obj.get("code") or "").strip() or None
+                err_param = str(err_obj.get("param") or "").strip() or None
+                err_message = str(err_obj.get("message") or "").strip()
+        if not err_message:
+            err_message = raw_text[:600]
+    else:
+        err_message = f"Empty {resp.status_code} response body"
+
+    return OpenAIAPIError(
+        status_code=resp.status_code,
+        reason_phrase=resp.reason_phrase or "",
+        url=str(resp.request.url) if resp.request is not None else "",
+        model=model,
+        error_message=err_message,
+        error_type=err_type,
+        error_code=err_code,
+        error_param=err_param,
+        response_body=raw_text[:1000],
+    )
+
+
+def post_openai_chat_completion(
+    client: httpx.Client,
+    config: OpenAIConfig,
+    body: dict[str, Any],
+    *,
+    context_label: str = "",
+) -> dict[str, Any]:
+    """Call OpenAI Chat Completions with detailed error extraction and debug telemetry."""
+    url = f"{config.base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {config.api_key}",
+        "Content-Type": "application/json",
+    }
+    ctx_prefix = f"[{context_label}] " if context_label else ""
+    req_body = dict(body)
+
+    for attempt in range(2):
+        t_start = time.monotonic()
+        logger.debug(
+            "%sPOST %s (model=%s, attempt=%d, keys=%s)",
+            ctx_prefix,
+            url,
+            config.model,
+            attempt + 1,
+            sorted(req_body.keys()),
+        )
+        try:
+            resp = client.post(url, headers=headers, json=req_body)
+        except httpx.RequestError as exc:
+            elapsed_ms = int((time.monotonic() - t_start) * 1000)
+            logger.error(
+                "%sOpenAI transport error after %dms (model=%s, url=%s): %s",
+                ctx_prefix,
+                elapsed_ms,
+                config.model,
+                url,
+                exc,
+            )
+            raise RuntimeError(
+                f"OpenAI request failed (model={config.model}, url={url}, elapsed_ms={elapsed_ms}): {exc}"
+            ) from exc
+
+        elapsed_ms = int((time.monotonic() - t_start) * 1000)
+        if not resp.is_error:
+            logger.debug(
+                "%sOpenAI HTTP %s in %dms (model=%s)",
+                ctx_prefix,
+                resp.status_code,
+                elapsed_ms,
+                config.model,
+            )
+            return resp.json()
+
+        api_err = _extract_openai_error(resp, model=config.model)
+        # Some newer/reasoning OpenAI models reject non-default temperature (400 param=temperature).
+        if (
+            attempt == 0
+            and resp.status_code == 400
+            and "temperature" in req_body
+            and (
+                api_err.error_param == "temperature"
+                or "temperature" in api_err.error_message.lower()
+            )
+        ):
+            logger.warning(
+                "%s%s — retrying once without 'temperature' override.",
+                ctx_prefix,
+                api_err,
+            )
+            req_body = {k: v for k, v in req_body.items() if k != "temperature"}
+            continue
+
+        logger.error(
+            "%s%s (elapsed_ms=%d, body=%s)",
+            ctx_prefix,
+            api_err,
+            elapsed_ms,
+            api_err.response_body,
+        )
+        raise api_err
+
+    raise RuntimeError(f"OpenAI request exhausted retries (model={config.model})")
 
 
 @dataclass(frozen=True)
@@ -154,11 +318,6 @@ class OpenAIConversationAnalyzer:
             f"Transcript:\n{transcript}"
         )
 
-        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.config.api_key}",
-            "Content-Type": "application/json",
-        }
         body: dict[str, Any] = {
             "model": self.config.model,
             "temperature": 0.2,
@@ -169,9 +328,12 @@ class OpenAIConversationAnalyzer:
             ],
         }
 
-        resp = self._client.post(url, headers=headers, json=body)
-        resp.raise_for_status()
-        payload = resp.json()
+        payload = post_openai_chat_completion(
+            self._client,
+            self.config,
+            body,
+            context_label=f"conv:{ctx.conversation_id}",
+        )
         choices = payload.get("choices") or []
         if not choices:
             raise ValueError("OpenAI response contained no choices")
