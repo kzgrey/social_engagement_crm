@@ -2,6 +2,9 @@
 
 Synchronization Pipeline microservices for collecting social and media interactions, normalizing them into a canonical schema, enriching them with AI/rule-derived metadata, and publishing actionable records to staff-facing systems such as Monday.com. See [documentation/ARCHITECTURE.md](documentation/ARCHITECTURE.md) for the full architecture.
 
+## The Fundamental Question
+"Which relationships and opportunities deserve attention today, why do they matter, and what specific evidence supports that recommendation?"
+
 ## Repository Layout
 
 - `packages/contracts/` — Shared Python boundary contracts (`RawCapture`, `CanonicalChange`, `EnrichmentChange`, `PublishingResult`).
