@@ -677,6 +677,254 @@ class EnricherTestCase(unittest.TestCase):
         )
         self.assertEqual(state["renamed_people"]["person-bad-1"], "Julia Bösch")
 
+    def test_extended_taxonomy_other_review_llm_description_and_idempotent_reprocessing(self) -> None:
+        repo = InMemoryEnrichmentRepository(seed_default_intents=True)
+        # Verify all 9 legacy intents + 172 extended dotted intents = 181 enabled intents
+        self.assertEqual(len(repo.intents), 181)
+        self.assertIn("speaking_request", repo.intents)
+        self.assertIn("speaking_request.keynote", repo.intents)
+        self.assertIn("vendor_pitch.software_sales", repo.intents)
+        self.assertIn("other_review.ambiguous", repo.intents)
+        self.assertIn("other_review.multi_topic", repo.intents)
+        self.assertIn("other_review.unclassified", repo.intents)
+
+        t0 = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+        ctx = ConversationContext(
+            conversation_id="conv-reprocess-1",
+            project_id="ZackKass",
+            platform_id="linkedin",
+            subject="Following up",
+            revision=1,
+            updated_at=t0,
+            participants=[ConversationParticipantRecord(identity_id="id-r1", display_name="Pat Lee")],
+            messages=[
+                ConversationMessageRecord(
+                    id="msg-r1",
+                    author_display_name="Pat Lee",
+                    content="Hey Zack, wanted to circle back on our earlier thread about Tuesday.",
+                    updated_at=t0,
+                )
+            ],
+        )
+        repo.add_conversation(ctx)
+        # Seed a human-verified intent that MUST survive any future AI reprocessing
+        repo.assign_intent(
+            conversation_id="conv-reprocess-1",
+            intent_id="general_networking.reconnection",
+            source=AssignmentSource.HUMAN,
+            input_revision=1,
+            project_id="ZackKass",
+            confidence=1.0,
+            evidence="Manually tagged by staff",
+            model_or_rule_version="human-review",
+        )
+
+        # Pass 1 (OpenAI returns other_review.ambiguous with llm_description)
+        def pass1_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "intents": [
+                                            {
+                                                "intent_id": "other_review.ambiguous",
+                                                "confidence": 0.72,
+                                                "evidence": "circle back on our earlier thread about Tuesday",
+                                                "llm_description": "Sender wants to follow up on an unspecified Tuesday discussion with no clear ask.",
+                                            }
+                                        ],
+                                        "spam": {"is_spam": False, "confidence": 0.9, "reason": "Personal follow-up"},
+                                        "events": [],
+                                        "reply": {"draft_text": "Hi Pat, happy to help—could you remind me what you had in mind for Tuesday?", "rationale": "Clarifies vague follow-up."},
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+
+        analyzer1 = OpenAIConversationAnalyzer(
+            OpenAIConfig(api_key="test-sk", model="gpt-4o-mini"),
+            client=httpx.Client(transport=httpx.MockTransport(pass1_handler)),
+        )
+        service1 = EnricherService(repo, openai_analyzer=analyzer1)
+        s1 = service1.run_backfill_scan(force=True)
+        self.assertEqual(s1.conversations_enriched, 1)
+        by_id_1 = {ci.intent_id: ci for ci in repo.conversation_intents["conv-reprocess-1"]}
+        self.assertEqual(set(by_id_1.keys()), {"general_networking.reconnection", "other_review.ambiguous"})
+        self.assertEqual(
+            by_id_1["other_review.ambiguous"].llm_description,
+            "Sender wants to follow up on an unspecified Tuesday discussion with no clear ask.",
+        )
+
+        # Pass 2 (Re-run identical force scan -> zero duplicate rows and zero extra changes)
+        s2 = service1.run_backfill_scan(force=True)
+        self.assertEqual(s2.conversations_enriched, 1)
+        self.assertEqual(s2.changes_emitted, 0)
+        self.assertEqual(len(repo.conversation_intents["conv-reprocess-1"]), 2)
+
+        # Pass 3 (Reprocess after new detail clarifies it's a keynote speaking request ->
+        # prunes stale AI other_review.ambiguous, adds speaking_request.keynote with llm_description=None,
+        # and keeps human-assigned general_networking.reconnection intact!)
+        def pass3_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "intents": [
+                                            {
+                                                "intent_id": "speaking_request.keynote",
+                                                "confidence": 0.95,
+                                                "evidence": "invite you as keynote speaker",
+                                                "llm_description": "Should be ignored for non-other_review intents",
+                                            }
+                                        ],
+                                        "spam": {"is_spam": False, "confidence": 0.9, "reason": "Direct event invite"},
+                                        "events": [],
+                                        "reply": {"draft_text": "Hi Pat, thanks for the keynote invite! Please share the event dates and details.", "rationale": "Keynote request."},
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+
+        analyzer3 = OpenAIConversationAnalyzer(
+            OpenAIConfig(api_key="test-sk", model="gpt-4o-mini"),
+            client=httpx.Client(transport=httpx.MockTransport(pass3_handler)),
+        )
+        service3 = EnricherService(repo, openai_analyzer=analyzer3)
+        s3 = service3.run_backfill_scan(force=True)
+        self.assertEqual(s3.conversations_enriched, 1)
+        by_id_3 = {ci.intent_id: ci for ci in repo.conversation_intents["conv-reprocess-1"]}
+        self.assertEqual(set(by_id_3.keys()), {"general_networking.reconnection", "speaking_request.keynote"})
+        self.assertEqual(by_id_3["general_networking.reconnection"].assignment_source, "human")
+        self.assertIsNone(by_id_3["speaking_request.keynote"].llm_description)
+
+    def test_postgres_assign_intent_persists_llm_description_and_syncs_stale_rows(self) -> None:
+        recorded: dict = {
+            "existing": None,
+            "inserted": [],
+            "updated": [],
+            "deleted": [],
+        }
+
+        class _IntentCursor:
+            def __init__(self) -> None:
+                self._one = None
+                self._many = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+            def execute(self, sql: str, params=None) -> None:
+                norm = " ".join(sql.split())
+                self._one = None
+                self._many = []
+                if "FROM enrichment.intents WHERE id = %s" in norm:
+                    self._one = {"id": params[0], "enabled": True}
+                elif "FROM enrichment.conversation_intents WHERE conversation_id = %s AND intent_id = %s" in norm:
+                    self._one = recorded["existing"]
+                elif norm.startswith("INSERT INTO enrichment.conversation_intents"):
+                    recorded["inserted"].append(params)
+                elif norm.startswith("UPDATE enrichment.conversation_intents"):
+                    recorded["updated"].append(params)
+                elif norm.startswith("DELETE FROM enrichment.conversation_intents"):
+                    recorded["deleted"].append(params)
+                    self._many = [{"intent_id": "other_review"}]
+                elif "COALESCE(MAX(revision), 0)" in norm:
+                    self._one = {"max_rev": 0}
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._many)
+
+        class _IntentConn:
+            def cursor(self):
+                return _IntentCursor()
+
+            def commit(self) -> None:
+                return None
+
+            def rollback(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        pg_repo = PostgresEnrichmentRepository(
+            "postgresql://kass:kass@localhost:5432/kass_crm",
+            connect_fn=lambda _dsn: _IntentConn(),
+        )
+
+        # Insert other_review.unclassified with llm_description
+        ch1 = pg_repo.assign_intent(
+            conversation_id="conv-pg-other",
+            intent_id="other_review.unclassified",
+            source=AssignmentSource.AI,
+            input_revision=1,
+            project_id="ZackKass",
+            confidence=0.6,
+            evidence="Vague intro",
+            llm_description="Sender asks to collaborate on an unspecified creative project.",
+            model_or_rule_version="openai:gpt-4o-mini",
+        )
+        self.assertIsNotNone(ch1)
+        self.assertEqual(len(recorded["inserted"]), 1)
+        self.assertEqual(
+            recorded["inserted"][0][7],
+            "Sender asks to collaborate on an unspecified creative project.",
+        )
+
+        # Idempotent re-run with same llm_description -> returns None, no UPDATE
+        recorded["existing"] = {
+            "assignment_source": "ai",
+            "confidence": 0.6,
+            "evidence": "Vague intro",
+            "llm_description": "Sender asks to collaborate on an unspecified creative project.",
+        }
+        ch2 = pg_repo.assign_intent(
+            conversation_id="conv-pg-other",
+            intent_id="other_review.unclassified",
+            source=AssignmentSource.AI,
+            input_revision=2,
+            project_id="ZackKass",
+            confidence=0.6,
+            evidence="Vague intro",
+            llm_description="Sender asks to collaborate on an unspecified creative project.",
+            model_or_rule_version="openai:gpt-4o-mini",
+        )
+        self.assertIsNone(ch2)
+        self.assertEqual(len(recorded["updated"]), 0)
+
+        # Prune stale non-human intents
+        pruned = pg_repo.sync_non_human_intents(
+            conversation_id="conv-pg-other",
+            keep_intent_ids=["other_review.unclassified"],
+            project_id="ZackKass",
+            input_revision=2,
+            source=AssignmentSource.AI,
+            model_or_rule_version="openai:gpt-4o-mini",
+        )
+        self.assertEqual(len(pruned), 1)
+        self.assertEqual(pruned[0].evidence, "removed stale intent: other_review")
+        self.assertEqual(recorded["deleted"][0], ("conv-pg-other", "human", ["other_review.unclassified"]))
+
 
 if __name__ == "__main__":
     unittest.main()

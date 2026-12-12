@@ -130,6 +130,7 @@ class ConversationIntent:
     assigned_at: datetime = field(default_factory=_utc_now)
     confidence: Optional[float] = None
     evidence: Optional[str] = None
+    llm_description: Optional[str] = None
 
 
 @dataclass

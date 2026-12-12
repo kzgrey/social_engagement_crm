@@ -26,6 +26,10 @@ def _recipient_first_name(ctx: ConversationContext) -> str:
     return "there"
 
 
+def _has_intent_family(intent_ids: set[str], prefix: str) -> bool:
+    return any(iid == prefix or iid.startswith(f"{prefix}.") for iid in intent_ids)
+
+
 class ReplySuggester:
     """Generates suggested reply drafts without sending outbound messages."""
 
@@ -58,33 +62,33 @@ class ReplySuggester:
                 model_or_rule_version=REPLY_SUGGESTER_VERSION,
             )
 
-        if "speaking_request" in intent_ids:
+        if _has_intent_family(intent_ids, "speaking_request"):
             draft = (
                 f"Hi {first_name}, thanks so much for thinking of me for this event. "
                 "Could you share the event dates, location, audience profile, and honorarium/budget details so our team can take a closer look?"
             )
             rationale = "Speaking inquiry detected; asks for scheduling and logistics details."
-        elif "media_request" in intent_ids:
+        elif _has_intent_family(intent_ids, "media_request"):
             draft = (
                 f"Hi {first_name}, appreciate you reaching out! Please send over the topic focus, target recording window, and format details and we'll see if we can fit it in."
             )
             rationale = "Media/interview inquiry detected; requests format and timing."
-        elif "advisory_request" in intent_ids:
+        elif _has_intent_family(intent_ids, "advisory_request"):
             draft = (
                 f"Hi {first_name}, thank you for reaching out. Could you share a quick summary of the company, stage, and what kind of advisory commitment you're exploring?"
             )
             rationale = "Advisory request detected; asks for brief context."
-        elif "post_event_engagement" in intent_ids or "testimonial" in intent_ids:
+        elif _has_intent_family(intent_ids, "post_event_engagement") or _has_intent_family(intent_ids, "testimonial"):
             draft = (
                 f"Hi {first_name}, thank you for the kind note—I really appreciate hearing that it resonated! Great connecting here."
             )
             rationale = "Post-event or testimonial note detected; warm acknowledgement."
-        elif "business_opportunity" in intent_ids:
+        elif _has_intent_family(intent_ids, "business_opportunity") or _has_intent_family(intent_ids, "consulting_request"):
             draft = (
                 f"Hi {first_name}, thanks for sharing this. If you can send a concise overview of what you have in mind and timeline, I'll review it with my team."
             )
-            rationale = "Business opportunity detected; requests concise summary."
-        elif "fan_mail" in intent_ids:
+            rationale = "Business/consulting opportunity detected; requests concise summary."
+        elif _has_intent_family(intent_ids, "fan_mail"):
             draft = (
                 f"Hi {first_name}, thank you so much for the generous message—it genuinely means a lot. Wishing you continued success!"
             )

@@ -35,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
         "--limit",
         type=int,
         default=50,
-        help="Maximum un-enriched conversations to inspect or process (default: 50)",
+        help="Maximum un-enriched conversations to inspect or process (default: 50, 0 for all)",
     )
     parser.add_argument(
         "--force",

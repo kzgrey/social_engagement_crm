@@ -164,14 +164,26 @@ class IntentClassifier:
                     )
                 )
 
-        if not matched and "other_review" in enabled_ids:
-            matched.append(
-                IntentMatch(
-                    intent_id="other_review",
-                    confidence=0.5,
-                    evidence="No specific topical rule matched; queued for review.",
-                )
+        if not matched:
+            fallback_id = (
+                "other_review.unclassified"
+                if "other_review.unclassified" in enabled_ids
+                else ("other_review" if "other_review" in enabled_ids else None)
             )
+            if fallback_id is not None:
+                preview = " ".join(transcript.split())[:180].strip()
+                matched.append(
+                    IntentMatch(
+                        intent_id=fallback_id,
+                        confidence=0.5,
+                        evidence="No specific topical rule matched; queued for review.",
+                        llm_description=(
+                            f"Rule fallback could not classify conversation ({preview})"
+                            if preview
+                            else "Rule fallback could not classify empty conversation; queued for review."
+                        ),
+                    )
+                )
 
         spam_reasons: list[str] = []
         for pattern, label in _SPAM_PATTERNS:

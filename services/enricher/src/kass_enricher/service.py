@@ -66,6 +66,7 @@ class EnricherService:
         project_id: str = "Default",
         confidence: float | None = None,
         evidence: str | None = None,
+        llm_description: str | None = None,
         model_or_rule_version: str | None = None,
     ) -> list[EnrichmentChange]:
         """Associate one or more valid intentions without deleting prior conversation intentions."""
@@ -79,6 +80,7 @@ class EnricherService:
                 project_id=project_id,
                 confidence=confidence,
                 evidence=evidence,
+                llm_description=llm_description,
                 model_or_rule_version=model_or_rule_version,
             )
             if change is not None:
@@ -119,10 +121,24 @@ class EnricherService:
                     project_id=ctx.project_id,
                     confidence=match.confidence,
                     evidence=match.evidence,
+                    llm_description=match.llm_description,
                     model_or_rule_version=classification.model_or_rule_version,
                 )
                 if change is not None:
                     emitted.append(change)
+
+            sync_fn = getattr(self.repository, "sync_non_human_intents", None)
+            if callable(sync_fn):
+                pruned_changes = sync_fn(
+                    conversation_id=ctx.conversation_id,
+                    keep_intent_ids=[m.intent_id for m in classification.intents],
+                    project_id=ctx.project_id,
+                    input_revision=ctx.revision,
+                    source=classification.assignment_source,
+                    model_or_rule_version=classification.model_or_rule_version,
+                )
+                if pruned_changes:
+                    emitted.extend(pruned_changes)
 
             spam_change = self.repository.record_spam_assessment(
                 conversation_id=ctx.conversation_id,

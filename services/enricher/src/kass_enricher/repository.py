@@ -26,6 +26,7 @@ from kass_enricher.models import (
     EventCorrelationMatch,
     SpamAssessmentResult,
     UnresolvedIdentity,
+    is_other_review_intent,
 )
 
 
@@ -88,8 +89,20 @@ class EnrichmentRepository(Protocol):
         project_id: str = "Default",
         confidence: float | None = None,
         evidence: str | None = None,
+        llm_description: str | None = None,
         model_or_rule_version: str | None = None,
     ) -> EnrichmentChange | None: ...
+
+    def sync_non_human_intents(
+        self,
+        *,
+        conversation_id: str,
+        keep_intent_ids: list[str],
+        project_id: str,
+        input_revision: int,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> list[EnrichmentChange]: ...
 
     def record_spam_assessment(
         self,
@@ -338,7 +351,7 @@ class InMemoryEnrichmentRepository:
             )
             if needs:
                 results.append(ctx)
-            if len(results) >= limit:
+            if limit > 0 and len(results) >= limit:
                 break
         return results
 
@@ -357,12 +370,18 @@ class InMemoryEnrichmentRepository:
         project_id: str = "Default",
         confidence: float | None = None,
         evidence: str | None = None,
+        llm_description: str | None = None,
         model_or_rule_version: str | None = None,
     ) -> EnrichmentChange | None:
         intent = self.intents.get(intent_id)
         if intent is None or not intent.enabled:
             raise ValueError(f"Intent '{intent_id}' is missing or disabled")
 
+        stored_llm_desc = (
+            (llm_description.strip() or None)
+            if (llm_description and is_other_review_intent(intent_id))
+            else None
+        )
         existing = self.conversation_intents.setdefault(conversation_id, [])
         for current in existing:
             if current.intent_id == intent_id:
@@ -371,11 +390,17 @@ class InMemoryEnrichmentRepository:
                     and source != AssignmentSource.HUMAN
                 ):
                     return None
-                if current.assignment_source == source.value and current.confidence == confidence:
+                if (
+                    current.assignment_source == source.value
+                    and current.confidence == confidence
+                    and current.evidence == evidence
+                    and current.llm_description == stored_llm_desc
+                ):
                     return None
                 current.assignment_source = source.value
                 current.confidence = confidence
                 current.evidence = evidence
+                current.llm_description = stored_llm_desc
                 break
         else:
             existing.append(
@@ -385,6 +410,7 @@ class InMemoryEnrichmentRepository:
                     assignment_source=source.value,
                     confidence=confidence,
                     evidence=evidence,
+                    llm_description=stored_llm_desc,
                 )
             )
 
@@ -399,9 +425,52 @@ class InMemoryEnrichmentRepository:
                 project_id=project_id,
                 confidence=confidence,
                 model_or_rule_version=model_or_rule_version,
-                evidence=evidence,
+                evidence=stored_llm_desc or evidence,
             )
         )
+
+    def sync_non_human_intents(
+        self,
+        *,
+        conversation_id: str,
+        keep_intent_ids: list[str],
+        project_id: str,
+        input_revision: int,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> list[EnrichmentChange]:
+        keep = set(keep_intent_ids)
+        current_list = self.conversation_intents.get(conversation_id, [])
+        if not current_list:
+            return []
+        retained: list[ConversationIntent] = []
+        removed: list[str] = []
+        for row in current_list:
+            if row.assignment_source == AssignmentSource.HUMAN.value or row.intent_id in keep:
+                retained.append(row)
+            else:
+                removed.append(row.intent_id)
+        if not removed:
+            return []
+        self.conversation_intents[conversation_id] = retained
+        changes: list[EnrichmentChange] = []
+        for old_id in removed:
+            changes.append(
+                self._emit(
+                    EnrichmentChange(
+                        entity_type="Conversation",
+                        entity_id=conversation_id,
+                        enrichment_type="intent",
+                        revision=self._next_rev("Conversation", conversation_id),
+                        input_revision=input_revision,
+                        assignment_source=source,
+                        project_id=project_id,
+                        model_or_rule_version=model_or_rule_version,
+                        evidence=f"removed stale intent: {old_id}",
+                    )
+                )
+            )
+        return changes
 
     def record_spam_assessment(
         self,

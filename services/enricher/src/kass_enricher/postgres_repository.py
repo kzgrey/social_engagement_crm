@@ -25,6 +25,7 @@ from kass_enricher.models import (
     EventCorrelationMatch,
     SpamAssessmentResult,
     UnresolvedIdentity,
+    is_other_review_intent,
 )
 from kass_enricher.repository import _normalize_key
 
@@ -591,7 +592,10 @@ class PostgresEnrichmentRepository:
             )
 
         where_sql = " AND ".join(filters)
-        params.append(limit)
+        limit_sql = ""
+        if limit > 0:
+            limit_sql = "LIMIT %s"
+            params.append(limit)
 
         with self._cursor() as cur:
             cur.execute(
@@ -611,7 +615,7 @@ class PostgresEnrichmentRepository:
                 ORDER BY CASE WHEN es.entity_id IS NULL THEN 0 ELSE 1 END,
                          COALESCE(msg_agg.max_msg_updated_at, c.updated_at) DESC,
                          c.id ASC
-                LIMIT %s
+                {limit_sql}
                 """,
                 params,
             )
@@ -728,9 +732,15 @@ class PostgresEnrichmentRepository:
         project_id: str = "Default",
         confidence: float | None = None,
         evidence: str | None = None,
+        llm_description: str | None = None,
         model_or_rule_version: str | None = None,
     ) -> EnrichmentChange | None:
         now = datetime.now(timezone.utc)
+        stored_llm_desc = (
+            (llm_description.strip() or None)
+            if (llm_description and is_other_review_intent(intent_id))
+            else None
+        )
         with self._cursor() as cur:
             cur.execute(
                 "SELECT id, enabled FROM enrichment.intents WHERE id = %s",
@@ -742,7 +752,7 @@ class PostgresEnrichmentRepository:
 
             cur.execute(
                 """
-                SELECT assignment_source, confidence, evidence
+                SELECT assignment_source, confidence, evidence, llm_description
                 FROM enrichment.conversation_intents
                 WHERE conversation_id = %s AND intent_id = %s
                 """,
@@ -758,6 +768,8 @@ class PostgresEnrichmentRepository:
                 if (
                     existing["assignment_source"] == source.value
                     and existing["confidence"] == confidence
+                    and existing["evidence"] == evidence
+                    and existing.get("llm_description") == stored_llm_desc
                 ):
                     return None
                 cur.execute(
@@ -766,6 +778,7 @@ class PostgresEnrichmentRepository:
                     SET assignment_source = %s,
                         confidence = %s,
                         evidence = %s,
+                        llm_description = %s,
                         input_revision = %s,
                         model_or_rule_version = %s,
                         updated_at = %s
@@ -775,6 +788,7 @@ class PostgresEnrichmentRepository:
                         source.value,
                         confidence,
                         evidence,
+                        stored_llm_desc,
                         input_revision,
                         model_or_rule_version,
                         now,
@@ -787,10 +801,10 @@ class PostgresEnrichmentRepository:
                     """
                     INSERT INTO enrichment.conversation_intents (
                         conversation_id, intent_id, project_id, assignment_source,
-                        assigned_at, confidence, evidence, input_revision,
-                        model_or_rule_version, updated_at
+                        assigned_at, confidence, evidence, llm_description,
+                        input_revision, model_or_rule_version, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         conversation_id,
@@ -800,12 +814,14 @@ class PostgresEnrichmentRepository:
                         now,
                         confidence,
                         evidence,
+                        stored_llm_desc,
                         input_revision,
                         model_or_rule_version,
                         now,
                     ),
                 )
 
+            detail = stored_llm_desc or evidence
             change = EnrichmentChange(
                 entity_type="Conversation",
                 entity_id=conversation_id,
@@ -818,11 +834,65 @@ class PostgresEnrichmentRepository:
                 project_id=project_id,
                 confidence=confidence,
                 model_or_rule_version=model_or_rule_version,
-                evidence=f"{intent_id}: {evidence}" if evidence else intent_id,
+                evidence=f"{intent_id}: {detail}" if detail else intent_id,
                 occurred_at=now,
             )
             self._record_change(cur, change)
             return change
+
+    def sync_non_human_intents(
+        self,
+        *,
+        conversation_id: str,
+        keep_intent_ids: list[str],
+        project_id: str,
+        input_revision: int,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> list[EnrichmentChange]:
+        now = datetime.now(timezone.utc)
+        with self._cursor() as cur:
+            if keep_intent_ids:
+                cur.execute(
+                    """
+                    DELETE FROM enrichment.conversation_intents
+                    WHERE conversation_id = %s
+                      AND assignment_source <> %s
+                      AND NOT (intent_id = ANY(%s))
+                    RETURNING intent_id
+                    """,
+                    (conversation_id, AssignmentSource.HUMAN.value, keep_intent_ids),
+                )
+            else:
+                cur.execute(
+                    """
+                    DELETE FROM enrichment.conversation_intents
+                    WHERE conversation_id = %s
+                      AND assignment_source <> %s
+                    RETURNING intent_id
+                    """,
+                    (conversation_id, AssignmentSource.HUMAN.value),
+                )
+            removed_rows = cur.fetchall()
+            changes: list[EnrichmentChange] = []
+            for row in removed_rows:
+                change = EnrichmentChange(
+                    entity_type="Conversation",
+                    entity_id=conversation_id,
+                    enrichment_type="intent",
+                    revision=self._next_change_revision(
+                        cur, "Conversation", conversation_id
+                    ),
+                    input_revision=input_revision,
+                    assignment_source=source,
+                    project_id=project_id,
+                    model_or_rule_version=model_or_rule_version,
+                    evidence=f"removed stale intent: {row['intent_id']}",
+                    occurred_at=now,
+                )
+                self._record_change(cur, change)
+                changes.append(change)
+            return changes
 
     def record_spam_assessment(
         self,
@@ -838,7 +908,7 @@ class PostgresEnrichmentRepository:
         with self._cursor() as cur:
             cur.execute(
                 """
-                SELECT is_spam, spam_confidence, spam_assignment_source
+                SELECT is_spam, spam_confidence, spam_reason, spam_assignment_source
                 FROM enrichment.conversation_assessments
                 WHERE conversation_id = %s
                 """,
@@ -855,6 +925,7 @@ class PostgresEnrichmentRepository:
                     bool(existing["is_spam"]) == assessment.is_spam
                     and existing["spam_assignment_source"] == source.value
                     and existing["spam_confidence"] == assessment.confidence
+                    and existing.get("spam_reason") == assessment.reason
                 ):
                     return None
 
@@ -967,7 +1038,7 @@ class PostgresEnrichmentRepository:
 
             cur.execute(
                 """
-                SELECT assignment_source, confidence
+                SELECT assignment_source, confidence, evidence
                 FROM enrichment.conversation_events
                 WHERE conversation_id = %s AND event_id = %s
                 """,
@@ -983,6 +1054,7 @@ class PostgresEnrichmentRepository:
                 if (
                     existing["assignment_source"] == source.value
                     and existing["confidence"] == match.confidence
+                    and existing.get("evidence") == match.evidence
                 ):
                     return None
                 cur.execute(

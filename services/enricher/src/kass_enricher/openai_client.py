@@ -13,6 +13,7 @@ from kass_enricher.models import (
     EventCorrelationMatch,
     IntentMatch,
     SpamAssessmentResult,
+    is_other_review_intent,
 )
 
 
@@ -125,16 +126,21 @@ class OpenAIConversationAnalyzer:
             "Allowed topical intent IDs (choose one or more ONLY from this list; never invent new IDs):\n"
             f"{vocab_lines}\n\n"
             "Important rules:\n"
-            "1. Treat spam/unsolicited commercial blasts as a META concept in the 'spam' object (`is_spam`, `confidence`, `reason`), "
+            "1. Prefer the most specific `category.subcategory` intent ID whenever a subcategory fits rather than the broad top-level category.\n"
+            "2. Treat spam/unsolicited commercial blasts as a META concept in the 'spam' object (`is_spam`, `confidence`, `reason`), "
             "separate from topical intents.\n"
-            "2. Assign multiple topical intents when a conversation covers more than one topic.\n"
-            "3. Extract concrete named conferences, events, summits, or speaking organizations if mentioned.\n"
-            "4. Always draft a short suggested reply (`reply.draft_text`) even if `is_spam` is true "
+            "3. Assign multiple topical intents when a conversation covers more than one topic.\n"
+            "4. Whenever `intent_id` is `other_review` or starts with `other_review.` "
+            "(`other_review.ambiguous`, `other_review.multi_topic`, `other_review.unclassified`), "
+            "you MUST include a concise 1-2 sentence `llm_description` explaining what the sender appears to be asking or why staff review is needed. "
+            "For all other intent IDs, set `llm_description` to null.\n"
+            "5. Extract concrete named conferences, events, summits, or speaking organizations if mentioned.\n"
+            "6. Always draft a short suggested reply (`reply.draft_text`) even if `is_spam` is true "
             "(for spam, suggest a brief polite decline or minimal acknowledgement and note it in `reply.rationale`).\n"
-            f"5. Reply tone guidance: {self.config.reply_tone_guide}\n\n"
+            f"7. Reply tone guidance: {self.config.reply_tone_guide}\n\n"
             "Required JSON schema:\n"
             "{\n"
-            '  "intents": [{"intent_id": "<allowed_id>", "confidence": 0.0-1.0, "evidence": "<short quote/reason>"}],\n'
+            '  "intents": [{"intent_id": "<allowed_id>", "confidence": 0.0-1.0, "evidence": "<short quote/reason>", "llm_description": "<required 1-2 sentence description when intent_id is other_review or other_review.*, otherwise null>"}],\n'
             '  "spam": {"is_spam": true|false, "confidence": 0.0-1.0, "reason": "<short explanation>"},\n'
             '  "events": [{"name": "<event name>", "organization": "<org or null>", "location": "<location or null>", "confidence": 0.0-1.0, "evidence": "<short quote>"}],\n'
             '  "reply": {"draft_text": "<suggested reply>", "rationale": "<why this reply>"}\n'
@@ -183,22 +189,40 @@ class OpenAIConversationAnalyzer:
             intent_id = str(item.get("intent_id") or "").strip()
             if intent_id in allowed_ids and intent_id not in seen_intents:
                 seen_intents.add(intent_id)
+                evidence_text = str(item.get("evidence") or "").strip() or None
+                raw_llm_desc = str(item.get("llm_description") or "").strip() or None
+                if is_other_review_intent(intent_id):
+                    llm_desc = (
+                        raw_llm_desc
+                        or evidence_text
+                        or "Requires human triage; intent did not map cleanly to a specific category."
+                    )
+                else:
+                    llm_desc = None
                 intents.append(
                     IntentMatch(
                         intent_id=intent_id,
                         confidence=_clamp_confidence(item.get("confidence"), 0.8),
-                        evidence=(str(item.get("evidence") or "").strip() or None),
+                        evidence=evidence_text,
+                        llm_description=llm_desc,
                     )
                 )
 
-        if not intents and "other_review" in allowed_ids:
-            intents.append(
-                IntentMatch(
-                    intent_id="other_review",
-                    confidence=0.5,
-                    evidence="No specific topical intent matched with high confidence.",
-                )
+        if not intents:
+            fallback_id = (
+                "other_review.unclassified"
+                if "other_review.unclassified" in allowed_ids
+                else ("other_review" if "other_review" in allowed_ids else None)
             )
+            if fallback_id is not None:
+                intents.append(
+                    IntentMatch(
+                        intent_id=fallback_id,
+                        confidence=0.5,
+                        evidence="No specific topical intent matched with high confidence.",
+                        llm_description="Requires human triage; no listed intent matched with high confidence.",
+                    )
+                )
 
         spam_obj = parsed.get("spam") if isinstance(parsed.get("spam"), dict) else {}
         spam = SpamAssessmentResult(
