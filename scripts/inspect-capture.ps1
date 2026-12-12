@@ -7,7 +7,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot '_common.ps1')
+
 $PythonPaths = @(
   (Join-Path $RepoRoot 'packages\contracts\src'),
   (Join-Path $RepoRoot 'packages\canonical-model\src'),
@@ -20,13 +21,6 @@ if ($env:PYTHONPATH) {
   $env:PYTHONPATH = $Joined
 }
 
-$pyCmd = Get-Command python -ErrorAction SilentlyContinue
-if (-not $pyCmd) {
-  $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue
-}
-if (-not $pyCmd) {
-  throw "Error: 'python' (or 'python3') not found on PATH."
-}
-
-& $pyCmd.Source -m kass_ingestor.cli @CliArgs
+$pySource = Resolve-RepoPython
+& $pySource -m kass_ingestor.cli @CliArgs
 exit $LASTEXITCODE

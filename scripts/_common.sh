@@ -270,3 +270,32 @@ enable_script_timing() {
   echo "[${label}] Started at $(date '+%Y-%m-%d %H:%M:%S %Z')"
   trap '_print_script_end "$?"' EXIT
 }
+
+resolve_python() {
+  if [[ -n "${VENV_PATH-}" && -x "${VENV_PATH}/bin/python" ]]; then
+    printf '%s' "${VENV_PATH}/bin/python"
+    return 0
+  fi
+  if [[ -n "${VENV_PATH-}" && -x "${VENV_PATH}/Scripts/python.exe" ]]; then
+    printf '%s' "${VENV_PATH}/Scripts/python.exe"
+    return 0
+  fi
+  if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+    printf '%s' "${REPO_ROOT}/.venv/bin/python"
+    return 0
+  fi
+  if [[ -x "${REPO_ROOT}/.venv/Scripts/python.exe" ]]; then
+    printf '%s' "${REPO_ROOT}/.venv/Scripts/python.exe"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    command -v python3
+    return 0
+  fi
+  if command -v python >/dev/null 2>&1; then
+    command -v python
+    return 0
+  fi
+  echo "Error: Python not found. Run ./scripts/setup-venv.sh first or ensure python3 is on PATH." >&2
+  exit 1
+}

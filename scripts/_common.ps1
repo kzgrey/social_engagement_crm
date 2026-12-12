@@ -386,3 +386,24 @@ function Stop-ScriptTiming {
   $elapsed = [int][Math]::Round(($end - $Context.Start).TotalSeconds)
   Write-Output "[$($Context.Label)] Finished at $($end.ToString('yyyy-MM-dd HH:mm:ss zzz')) (elapsed=${elapsed}s)"
 }
+
+function Resolve-RepoPython {
+  $venvCandidates = @()
+  if (-not [string]::IsNullOrWhiteSpace($env:VENV_PATH)) {
+    $venvCandidates += (Join-Path $env:VENV_PATH 'Scripts\python.exe')
+    $venvCandidates += (Join-Path $env:VENV_PATH 'bin\python')
+  }
+  $venvCandidates += (Join-Path $RepoRoot '.venv\Scripts\python.exe')
+  $venvCandidates += (Join-Path $RepoRoot '.venv\bin\python')
+
+  foreach ($candidate in $venvCandidates) {
+    if (Test-Path -LiteralPath $candidate) {
+      return $candidate
+    }
+  }
+  foreach ($cmdName in @('python', 'python3')) {
+    $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+  }
+  throw "Error: Python not found. Run .\scripts\setup-venv.ps1 first or ensure 'python' is on PATH."
+}

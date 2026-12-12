@@ -27,18 +27,6 @@ if ($env:PYTHONPATH) {
   $env:PYTHONPATH = $Joined
 }
 
-$VenvWinPython = Join-Path $RepoRoot '.venv\Scripts\python.exe'
-$pySource = $null
-if (Test-Path $VenvWinPython) {
-  $pySource = $VenvWinPython
-} else {
-  $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-  if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
-  if ($pyCmd) { $pySource = $pyCmd.Source }
-}
-if (-not $pySource) {
-  throw "Error: 'python' (or 'python3') not found on PATH."
-}
-
+$pySource = Resolve-RepoPython
 & $pySource -m kass_enricher.one_liners_cli @CliArgs
 exit $LASTEXITCODE
