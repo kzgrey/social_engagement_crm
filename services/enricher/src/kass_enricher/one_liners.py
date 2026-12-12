@@ -30,6 +30,28 @@ _FILLER_PREFIX_RE = re.compile(
 
 
 @dataclass(frozen=True)
+class ConversationIntentDetail:
+    intent_id: str
+    name: str
+    description: str = ""
+    llm_description: Optional[str] = None
+    evidence: Optional[str] = None
+    confidence: Optional[float] = None
+    assignment_source: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "intent_id": self.intent_id,
+            "name": self.name,
+            "description": self.description,
+            "llm_description": self.llm_description,
+            "evidence": self.evidence,
+            "confidence": self.confidence,
+            "assignment_source": self.assignment_source,
+        }
+
+
+@dataclass(frozen=True)
 class ConversationOneLinerRecord:
     conversation_id: str
     project_id: str
@@ -50,6 +72,9 @@ class ConversationOneLinerRecord:
     open_agenda_note: str
     summary: str
     one_liner: str
+    intents: tuple[ConversationIntentDetail, ...] = ()
+    intent_descriptions: tuple[str, ...] = ()
+    intent_llm_descriptions: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,6 +85,9 @@ class ConversationOneLinerRecord:
             "recipient_linkedin_url": self.recipient_linkedin_url,
             "intent_ids": list(self.intent_ids),
             "intent_names": list(self.intent_names),
+            "intent_descriptions": list(self.intent_descriptions),
+            "intent_llm_descriptions": list(self.intent_llm_descriptions),
+            "intents": [i.to_dict() for i in self.intents],
             "event_names": list(self.event_names),
             "is_spam": self.is_spam,
             "initial_contact_date": self.initial_contact_date,
@@ -81,6 +109,7 @@ class ConversationOneLinerInput:
     account_identity_ids: set[str] = field(default_factory=set)
     intent_ids: tuple[str, ...] = ()
     intent_names: tuple[str, ...] = ()
+    intents: tuple[ConversationIntentDetail, ...] = ()
     event_names: tuple[str, ...] = ()
     is_spam: bool = False
     spam_reason: Optional[str] = None
@@ -206,12 +235,38 @@ def clean_summary_text(raw: str) -> str:
     return text
 
 
+def resolve_intent_details(item: ConversationOneLinerInput) -> tuple[ConversationIntentDetail, ...]:
+    if item.intents:
+        return item.intents
+    details: list[ConversationIntentDetail] = []
+    max_len = max(len(item.intent_ids), len(item.intent_names))
+    for idx in range(max_len):
+        iid = item.intent_ids[idx] if idx < len(item.intent_ids) else ""
+        iname = item.intent_names[idx] if idx < len(item.intent_names) else iid
+        if iid or iname:
+            details.append(ConversationIntentDetail(intent_id=iid or iname, name=iname or iid))
+    return tuple(details)
+
+
 def format_context_label(item: ConversationOneLinerInput) -> str:
     parts: list[str] = []
-    if item.intent_names:
-        parts.append(", ".join(item.intent_names))
-    elif item.intent_ids:
-        parts.append(", ".join(item.intent_ids))
+    details = resolve_intent_details(item)
+    if details:
+        formatted_intents: list[str] = []
+        for d in details:
+            clean_desc = " ".join((d.description or "").split()).strip()
+            clean_llm = " ".join((d.llm_description or "").split()).strip()
+            header = f"{d.name} [{d.intent_id}]" if d.intent_id and d.name != d.intent_id else (d.name or d.intent_id)
+            desc_parts: list[str] = []
+            if clean_desc:
+                desc_parts.append(clean_desc)
+            if clean_llm:
+                desc_parts.append(f"LLM: {clean_llm}")
+            if desc_parts:
+                formatted_intents.append(f"{header}: {'; '.join(desc_parts)}")
+            else:
+                formatted_intents.append(header)
+        parts.append(" + ".join(formatted_intents))
     else:
         parts.append("Unclassified")
 
@@ -312,21 +367,35 @@ def fetch_conversations_for_one_liners(
 
         cur.execute(
             """
-            SELECT ci.conversation_id, i.id AS intent_id, i.name AS intent_name
+            SELECT
+                ci.conversation_id,
+                i.id AS intent_id,
+                i.name AS intent_name,
+                i.description AS intent_description,
+                ci.llm_description,
+                ci.evidence,
+                ci.confidence,
+                ci.assignment_source
             FROM enrichment.conversation_intents ci
             JOIN enrichment.intents i ON i.id = ci.intent_id
             WHERE ci.conversation_id = ANY(%s)
-            ORDER BY ci.confidence DESC NULLS LAST, i.name ASC
+            ORDER BY ci.confidence DESC NULLS LAST, i.id ASC
             """,
             (conv_ids,),
         )
-        intents_by_conv: dict[str, tuple[list[str], list[str]]] = {}
+        intents_by_conv: dict[str, list[ConversationIntentDetail]] = {}
         for irow in cur.fetchall():
-            ids_list, names_list = intents_by_conv.setdefault(
-                irow["conversation_id"], ([], [])
+            intents_by_conv.setdefault(irow["conversation_id"], []).append(
+                ConversationIntentDetail(
+                    intent_id=irow["intent_id"],
+                    name=irow["intent_name"],
+                    description=irow.get("intent_description") or "",
+                    llm_description=irow.get("llm_description"),
+                    evidence=irow.get("evidence"),
+                    confidence=irow.get("confidence"),
+                    assignment_source=irow.get("assignment_source"),
+                )
             )
-            ids_list.append(irow["intent_id"])
-            names_list.append(irow["intent_name"])
 
         cur.execute(
             """
@@ -349,13 +418,14 @@ def fetch_conversations_for_one_liners(
             ctx = repo._load_conversation_context(cur, cid)  # noqa: SLF001
             if ctx is None:
                 continue
-            intent_ids, intent_names = intents_by_conv.get(cid, ([], []))
+            conv_intents = tuple(intents_by_conv.get(cid, []))
             items.append(
                 ConversationOneLinerInput(
                     ctx=ctx,
                     account_identity_ids=acct_by_project.get(ctx.project_id, set()),
-                    intent_ids=tuple(intent_ids),
-                    intent_names=tuple(intent_names),
+                    intent_ids=tuple(d.intent_id for d in conv_intents),
+                    intent_names=tuple(d.name for d in conv_intents),
+                    intents=conv_intents,
                     event_names=tuple(events_by_conv.get(cid, [])),
                     is_spam=bool(r["is_spam"]),
                     spam_reason=r["spam_reason"],
@@ -445,6 +515,19 @@ class OpenAIOneLinerGenerator:
             )
 
         summary = clean_summary_text(summary)
+        details = resolve_intent_details(item)
+        intent_ids = tuple(d.intent_id for d in details) or item.intent_ids
+        intent_names = tuple(d.name for d in details) or item.intent_names
+        intent_descriptions = tuple(
+            " ".join((d.description or "").split()).strip()
+            for d in details
+            if (d.description or "").strip()
+        )
+        intent_llm_descriptions = tuple(
+            " ".join((d.llm_description or "").split()).strip()
+            for d in details
+            if (d.llm_description or "").strip()
+        )
         one_liner = format_one_liner_string(
             project_id=item.ctx.project_id,
             recipient_name=recipient_name,
@@ -462,8 +545,11 @@ class OpenAIOneLinerGenerator:
             subject=item.ctx.subject,
             recipient_name=recipient_name,
             recipient_linkedin_url=recipient_url,
-            intent_ids=item.intent_ids,
-            intent_names=item.intent_names,
+            intent_ids=intent_ids,
+            intent_names=intent_names,
+            intents=details,
+            intent_descriptions=intent_descriptions,
+            intent_llm_descriptions=intent_llm_descriptions,
             event_names=item.event_names,
             is_spam=item.is_spam,
             initial_contact_date=initial_date,
@@ -557,18 +643,24 @@ class OpenAIOneLinerGenerator:
         latest_msg = item.ctx.messages[-1]
         preview = " ".join(latest_msg.content.split())[:140]
         is_question = "?" in latest_msg.content
+        inquiry_prefixes = (
+            "speaking_request",
+            "advisory_request",
+            "media_request",
+            "business_opportunity",
+            "consulting_request",
+            "engagement_coordination",
+            "commercial_admin",
+        )
+        has_open_intent = any(
+            iid == prefix or iid.startswith(f"{prefix}.")
+            for iid in item.intent_ids
+            for prefix in inquiry_prefixes
+        )
         stale_open = (not item.is_spam) and days_since >= self.stale_days and (
             is_question
             or last_from.startswith("Recipient")
-            or bool(
-                set(item.intent_ids)
-                & {
-                    "speaking_request",
-                    "advisory_request",
-                    "media_request",
-                    "business_opportunity",
-                }
-            )
+            or has_open_intent
         )
         note = (
             f"Inactive {days_since}d with open inquiry"

@@ -14,6 +14,7 @@ from kass_enricher.models import (
     ConversationParticipantRecord,
 )
 from kass_enricher.one_liners import (
+    ConversationIntentDetail,
     ConversationOneLinerInput,
     OpenAIOneLinerGenerator,
     clean_summary_text,
@@ -258,6 +259,145 @@ class OneLinersTestCase(unittest.TestCase):
             now_utc=datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc),
         )
         self.assertEqual((initial, latest, days), ("2026-12-01", "2026-12-01", 10))
+
+    def test_includes_intent_values_taxonomy_descriptions_and_llm_descriptions(self) -> None:
+        t0 = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+        now_ref = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+
+        class _IntentFetchCursor:
+            def __init__(self) -> None:
+                self._rows: list[dict] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+            def execute(self, sql: str, params=None) -> None:
+                if "FROM canonical.conversations c" in sql:
+                    self._rows = [
+                        {"id": "conv-intent-1", "is_spam": False, "spam_reason": None}
+                    ]
+                elif "FROM canonical.platform_connections" in sql:
+                    self._rows = []
+                elif "FROM enrichment.conversation_intents ci" in sql:
+                    self._rows = [
+                        {
+                            "conversation_id": "conv-intent-1",
+                            "intent_id": "other_review.ambiguous",
+                            "intent_name": "Unclear intent",
+                            "intent_description": "The sender's purpose cannot be determined from the message.",
+                            "llm_description": "Sender wants to follow up on an unspecified Tuesday call.",
+                            "evidence": "circle back about Tuesday",
+                            "confidence": 0.72,
+                            "assignment_source": "ai",
+                        }
+                    ]
+                elif "FROM enrichment.conversation_events" in sql:
+                    self._rows = []
+                elif "FROM canonical.conversations" in sql and "WHERE id = %s" in sql:
+                    self._rows = [
+                        {
+                            "id": "conv-intent-1",
+                            "project_id": "ZackKass_LinkedIn",
+                            "platform_id": "linkedin",
+                            "subject": "Jordan Cho",
+                            "revision": 1,
+                            "updated_at": t0,
+                        }
+                    ]
+                elif "FROM canonical.conversation_participants" in sql:
+                    self._rows = [
+                        {
+                            "identity_id": "id-jordan",
+                            "person_id": None,
+                            "display_name": "Jordan Cho",
+                            "vanity_name": "jordan-cho",
+                            "profile_url": "https://www.linkedin.com/in/jordan-cho",
+                            "identity_type": "person",
+                        }
+                    ]
+                elif "FROM canonical.messages m" in sql:
+                    self._rows = [
+                        {
+                            "id": "msg-1",
+                            "content": "Let's circle back about Tuesday!",
+                            "author_identity_id": "id-jordan",
+                            "author_display_name": "Jordan Cho",
+                            "author_vanity_name": "jordan-cho",
+                            "author_profile_url": "https://www.linkedin.com/in/jordan-cho",
+                            "author_identity_type": "person",
+                            "relative_timestamp": "Nov 20",
+                            "created_at": t0,
+                            "updated_at": t0,
+                        }
+                    ]
+                else:
+                    self._rows = []
+
+            def fetchall(self) -> list[dict]:
+                return list(self._rows)
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+        class _IntentFetchConn:
+            def cursor(self):
+                return _IntentFetchCursor()
+
+            def commit(self) -> None:
+                return None
+
+            def rollback(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        repo = PostgresEnrichmentRepository(
+            "postgresql://kass:kass@localhost:5432/kass_crm",
+            connect_fn=lambda _dsn: _IntentFetchConn(),
+        )
+        items = fetch_conversations_for_one_liners(repo)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(len(items[0].intents), 1)
+        self.assertEqual(items[0].intents[0].intent_id, "other_review.ambiguous")
+        self.assertEqual(
+            items[0].intents[0].llm_description,
+            "Sender wants to follow up on an unspecified Tuesday call.",
+        )
+
+        gen = OpenAIOneLinerGenerator(OpenAIConfig(api_key="", model="gpt-4o-mini"), stale_days=14)
+        rec = gen.generate_one_liner(items[0], use_openai=False, now_utc=now_ref)
+        self.assertIn("other_review.ambiguous", rec.one_liner)
+        self.assertIn("Unclear intent", rec.one_liner)
+        self.assertIn("The sender's purpose cannot be determined from the message.", rec.one_liner)
+        self.assertIn("LLM: Sender wants to follow up on an unspecified Tuesday call.", rec.one_liner)
+
+        parsed = json.loads(render_records([rec], "json"))
+        self.assertEqual(parsed[0]["intent_ids"], ["other_review.ambiguous"])
+        self.assertEqual(
+            parsed[0]["intent_descriptions"],
+            ["The sender's purpose cannot be determined from the message."],
+        )
+        self.assertEqual(
+            parsed[0]["intent_llm_descriptions"],
+            ["Sender wants to follow up on an unspecified Tuesday call."],
+        )
+        self.assertEqual(parsed[0]["intents"][0]["evidence"], "circle back about Tuesday")
+
+        csv_rows = list(csv.DictReader(io.StringIO(render_records([rec], "csv"))))
+        self.assertEqual(csv_rows[0]["intent_ids"], "other_review.ambiguous")
+        self.assertEqual(csv_rows[0]["intents"], "Unclear intent")
+        self.assertEqual(
+            csv_rows[0]["intent_descriptions"],
+            "The sender's purpose cannot be determined from the message.",
+        )
+        self.assertEqual(
+            csv_rows[0]["intent_llm_descriptions"],
+            "Sender wants to follow up on an unspecified Tuesday call.",
+        )
 
 
 if __name__ == "__main__":

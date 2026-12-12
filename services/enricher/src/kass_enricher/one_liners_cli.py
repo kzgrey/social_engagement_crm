@@ -47,7 +47,11 @@ def _render_markdown(records: list[ConversationOneLinerRecord]) -> str:
     stale_count = sum(1 for r in records if r.stale_with_open_agenda)
     intent_counts: Counter[str] = Counter()
     for r in records:
-        if r.intent_names:
+        if r.intents:
+            for d in r.intents:
+                label = f"{d.name} [{d.intent_id}]" if d.intent_id and d.name != d.intent_id else (d.name or d.intent_id)
+                intent_counts[label] += 1
+        elif r.intent_names:
             for name in r.intent_names:
                 intent_counts[name] += 1
         else:
@@ -97,7 +101,10 @@ def render_records(records: list[ConversationOneLinerRecord], fmt: str) -> str:
                 "recipient_name",
                 "recipient_linkedin_url",
                 "context",
+                "intent_ids",
                 "intents",
+                "intent_descriptions",
+                "intent_llm_descriptions",
                 "events",
                 "is_spam",
                 "initial_contact_date",
@@ -119,7 +126,10 @@ def render_records(records: list[ConversationOneLinerRecord], fmt: str) -> str:
                     r.recipient_name,
                     r.recipient_linkedin_url or "",
                     r.context_label,
+                    ", ".join(r.intent_ids),
                     ", ".join(r.intent_names),
+                    "; ".join(r.intent_descriptions),
+                    "; ".join(r.intent_llm_descriptions),
                     ", ".join(r.event_names),
                     str(r.is_spam).lower(),
                     r.initial_contact_date,
