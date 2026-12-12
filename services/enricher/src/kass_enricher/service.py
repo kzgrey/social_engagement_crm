@@ -267,7 +267,7 @@ class EnricherService:
             except Exception as exc:
                 summary.conversations_failed += 1
                 summary.errors.append(f"conversation {ctx.conversation_id}: {exc}")
-            if idx % 25 == 0 or idx == summary.conversations_found:
+            if idx == 1 or idx % 10 == 0 or idx == summary.conversations_found:
                 logger.info(
                     "Enrichment progress: %d/%d (succeeded=%d, failed=%d)",
                     idx,

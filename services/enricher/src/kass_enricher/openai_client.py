@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any, Optional
 
@@ -24,6 +25,31 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_OPENAI_TIMEOUT_SECONDS = 90.0
+
+_NO_CUSTOM_TEMPERATURE_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
+_TEMPERATURE_LOCK = threading.Lock()
+_MODELS_WITHOUT_TEMPERATURE: set[tuple[str, str]] = set()
+_PROACTIVE_TEMP_LOGGED: set[tuple[str, str]] = set()
+
+
+def _model_disallows_custom_temperature(model: str) -> bool:
+    normalized = model.strip().lower()
+    for prefix in _NO_CUSTOM_TEMPERATURE_PREFIXES:
+        if (
+            normalized == prefix
+            or normalized.startswith(f"{prefix}-")
+            or normalized.startswith(f"{prefix}.")
+        ):
+            return True
+    return False
+
+
+def clear_openai_model_caches() -> None:
+    """Reset runtime model capability caches (intended for tests)."""
+    with _TEMPERATURE_LOCK:
+        _MODELS_WITHOUT_TEMPERATURE.clear()
+        _PROACTIVE_TEMP_LOGGED.clear()
 
 
 class OpenAIAPIError(RuntimeError):
@@ -115,7 +141,30 @@ def post_openai_chat_completion(
         "Content-Type": "application/json",
     }
     ctx_prefix = f"[{context_label}] " if context_label else ""
+    cache_key = (config.base_url.rstrip("/"), config.model.strip().lower())
     req_body = dict(body)
+
+    with _TEMPERATURE_LOCK:
+        cached_unsupported = cache_key in _MODELS_WITHOUT_TEMPERATURE
+        should_log_proactive = cache_key not in _PROACTIVE_TEMP_LOGGED
+        proactive_skip = (
+            not cached_unsupported
+            and config.temperature is None
+            and "temperature" in req_body
+            and _model_disallows_custom_temperature(config.model)
+        )
+        if proactive_skip and should_log_proactive:
+            _PROACTIVE_TEMP_LOGGED.add(cache_key)
+
+    if cached_unsupported or proactive_skip:
+        req_body.pop("temperature", None)
+        if proactive_skip and should_log_proactive:
+            logger.info(
+                "Model %s uses provider default temperature; omitting custom 'temperature' parameter.",
+                config.model,
+            )
+    elif config.temperature is not None:
+        req_body["temperature"] = config.temperature
 
     for attempt in range(2):
         t_start = time.monotonic()
@@ -165,8 +214,10 @@ def post_openai_chat_completion(
                 or "temperature" in api_err.error_message.lower()
             )
         ):
+            with _TEMPERATURE_LOCK:
+                _MODELS_WITHOUT_TEMPERATURE.add(cache_key)
             logger.warning(
-                "%s%s — retrying once without 'temperature' override.",
+                "%s%s — caching model capability and retrying once without 'temperature' override.",
                 ctx_prefix,
                 api_err,
             )
@@ -190,7 +241,8 @@ class OpenAIConfig:
     api_key: str
     model: str = DEFAULT_OPENAI_MODEL
     base_url: str = DEFAULT_OPENAI_BASE_URL
-    timeout_seconds: float = 45.0
+    timeout_seconds: float = DEFAULT_OPENAI_TIMEOUT_SECONDS
+    temperature: Optional[float] = None
     reply_tone_guide: str = (
         "Warm, concise, gracious, and practical. Avoid hype or fluff. "
         "Keep suggested replies to 2-4 clear sentences."
@@ -202,13 +254,20 @@ class OpenAIConfig:
 
     @classmethod
     def from_env(cls) -> OpenAIConfig:
+        raw_temp = os.environ.get("OPENAI_TEMPERATURE", "").strip()
+        parsed_temp: Optional[float] = None
+        if raw_temp and raw_temp.lower() not in ("auto", "default", "none"):
+            parsed_temp = float(raw_temp)
         return cls(
             api_key=os.environ.get("OPENAI_API_KEY", "").strip(),
             model=os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip()
             or DEFAULT_OPENAI_MODEL,
             base_url=os.environ.get("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL).strip()
             or DEFAULT_OPENAI_BASE_URL,
-            timeout_seconds=float(os.environ.get("OPENAI_TIMEOUT_SECONDS", "45.0")),
+            timeout_seconds=float(
+                os.environ.get("OPENAI_TIMEOUT_SECONDS", str(DEFAULT_OPENAI_TIMEOUT_SECONDS))
+            ),
+            temperature=parsed_temp,
             reply_tone_guide=os.environ.get(
                 "ENRICH_REPLY_TONE_GUIDE",
                 (

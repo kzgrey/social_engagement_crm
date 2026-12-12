@@ -1004,13 +1004,83 @@ class EnricherTestCase(unittest.TestCase):
         self.assertIn("param=response_format", state["error_message"])
         self.assertTrue(any("conv-err-400" in line and "param=response_format" in line for line in captured.output))
 
-    def test_openai_400_temperature_rejection_logs_warning_and_retries(self) -> None:
+    def test_openai_proactively_omits_temperature_for_gpt6_models(self) -> None:
+        from kass_enricher.openai_client import clear_openai_model_caches
+
+        clear_openai_model_caches()
         seen_bodies: list[dict] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             payload = json.loads(request.content.decode("utf-8"))
             seen_bodies.append(payload)
-            if len(seen_bodies) % 2 == 1:
+            self.assertNotIn("temperature", payload)
+            content = json.dumps(
+                {
+                    "intents": [
+                        {
+                            "intent_id": "speaking_request.keynote",
+                            "confidence": 0.94,
+                            "evidence": "give a keynote",
+                            "llm_description": None,
+                        }
+                    ],
+                    "spam": {"is_spam": False, "confidence": 0.02, "reason": "Genuine invitation"},
+                    "events": [],
+                    "reply": {"draft_text": "Thanks for reaching out!", "rationale": "Polite reply"},
+                }
+            )
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        analyzer = OpenAIConversationAnalyzer(
+            OpenAIConfig(api_key="test-key", model="gpt-6-luna"),
+            client=client,
+        )
+        context = ConversationContext(
+            conversation_id="conv-gpt6-no-temp",
+            project_id="ZackKass_LinkedIn",
+            platform_id="linkedin",
+            subject="Alice Example",
+            revision=1,
+            updated_at=t0,
+            participants=[
+                ConversationParticipantRecord(
+                    identity_id="id-alice",
+                    display_name="Alice Example",
+                    vanity_name="alice-example",
+                )
+            ],
+            messages=[
+                ConversationMessageRecord(
+                    id="m-1",
+                    author_identity_id="id-alice",
+                    author_display_name="Alice Example",
+                    content="Can we invite you to give a keynote next month?",
+                    updated_at=t0,
+                )
+            ],
+        )
+        intents = InMemoryEnrichmentRepository(seed_default_intents=True).list_enabled_intents()
+        with self.assertLogs("kass_enricher.openai_client", level="INFO") as captured:
+            analyzer.analyze_conversation(context, intents)
+            analyzer.analyze_conversation(context, intents)
+
+        self.assertEqual(len(seen_bodies), 2)
+        info_lines = [line for line in captured.output if "omitting custom 'temperature'" in line]
+        self.assertEqual(len(info_lines), 1)
+        self.assertFalse(any("WARNING" in line for line in captured.output))
+
+    def test_openai_400_temperature_rejection_caches_model_and_retries_once(self) -> None:
+        from kass_enricher.openai_client import clear_openai_model_caches
+
+        clear_openai_model_caches()
+        seen_bodies: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(payload)
+            if len(seen_bodies) == 1:
                 self.assertIn("temperature", payload)
                 return httpx.Response(
                     400,
@@ -1052,7 +1122,7 @@ class EnricherTestCase(unittest.TestCase):
 
         t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
         client = httpx.Client(transport=httpx.MockTransport(handler))
-        config = OpenAIConfig(api_key="test-key", model="gpt-6-luna")
+        config = OpenAIConfig(api_key="test-key", model="custom-reasoning-v1")
         analyzer = OpenAIConversationAnalyzer(config, client=client)
         context = ConversationContext(
             conversation_id="conv-temp-retry",
@@ -1085,24 +1155,22 @@ class EnricherTestCase(unittest.TestCase):
 
         self.assertEqual(len(seen_bodies), 2)
         self.assertEqual(result.intents[0].intent_id, "speaking_request.keynote")
-        self.assertTrue(any("temperature" in line.lower() and "retrying" in line.lower() for line in captured.output))
+        self.assertTrue(any("caching model capability" in line.lower() for line in captured.output))
 
-        # Verify OpenAIOneLinerGenerator shares the same OpenAI retry & error helper.
+        # Subsequent call (including OpenAIOneLinerGenerator) uses cached capability without hitting 400 again.
         from kass_enricher.one_liners import ConversationOneLinerInput, OpenAIOneLinerGenerator
 
         generator = OpenAIOneLinerGenerator(config, client=client)
-
-        with self.assertLogs("kass_enricher.openai_client", level="WARNING"):
-            one_liner = generator.generate_one_liner(
-                ConversationOneLinerInput(
-                    ctx=context,
-                    intent_ids=("speaking_request.keynote",),
-                    intent_names=("Keynote address",),
-                ),
-                use_openai=True,
-                now_utc=datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc),
-            )
-        self.assertEqual(len(seen_bodies), 4)
+        one_liner = generator.generate_one_liner(
+            ConversationOneLinerInput(
+                ctx=context,
+                intent_ids=("speaking_request.keynote",),
+                intent_names=("Keynote address",),
+            ),
+            use_openai=True,
+            now_utc=datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(len(seen_bodies), 3)
         self.assertEqual(one_liner.summary, "Keynote invite from Alice pending reply.")
         self.assertTrue(one_liner.stale_with_open_agenda)
 
