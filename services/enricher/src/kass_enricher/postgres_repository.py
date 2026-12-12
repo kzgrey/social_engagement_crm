@@ -235,13 +235,13 @@ class PostgresEnrichmentRepository:
                     )
                     people_renamed += 1
 
-        return {
-            "identities_cleaned": identities_cleaned,
-            "people_renamed": people_renamed,
-            "people_merged": people_merged,
-            **self.repair_split_connection_owner_identities(cur=cur),
-            **self.merge_duplicate_events(cur=cur),
-        }
+            return {
+                "identities_cleaned": identities_cleaned,
+                "people_renamed": people_renamed,
+                "people_merged": people_merged,
+                **self.repair_split_connection_owner_identities(cur=cur),
+                **self.merge_duplicate_events(cur=cur),
+            }
 
     def repair_split_connection_owner_identities(
         self, *, cur: Any = None
@@ -279,9 +279,9 @@ class PostgresEnrichmentRepository:
                     clauses.append("pi.username = %s")
                     params.append(conn_ext_id)
                     clauses.append(
-                        "LOWER(RTRIM(SPLIT_PART(SPLIT_PART(TRIM(pi.profile_url), '?', 1), '#', 1), '/')) LIKE %s"
+                        "SPLIT_PART(LOWER(RTRIM(SPLIT_PART(SPLIT_PART(TRIM(pi.profile_url), '?', 1), '#', 1), '/')), '/in/', 2) = %s"
                     )
-                    params.append(f"%/{conn_ext_id.lower()}")
+                    params.append(conn_ext_id.lower())
                     clauses.append(
                         """EXISTS (
                             SELECT 1

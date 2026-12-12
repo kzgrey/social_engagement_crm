@@ -9,7 +9,7 @@ ALTER TABLE enrichment.conversation_assessments
 ALTER TABLE enrichment.conversation_assessments
     ADD COLUMN IF NOT EXISTS action_summary TEXT;
 ALTER TABLE enrichment.conversation_assessments
-    ADD COLUMN IF NOT EXISTS action_evidence_message_id TEXT REFERENCES canonical.messages(id);
+    ADD COLUMN IF NOT EXISTS action_evidence_message_id TEXT REFERENCES canonical.messages(id) ON DELETE SET NULL;
 ALTER TABLE enrichment.conversation_assessments
     ADD COLUMN IF NOT EXISTS action_due_at TIMESTAMPTZ;
 ALTER TABLE enrichment.conversation_assessments

@@ -286,11 +286,18 @@ Querying the three cited multi-record contacts in `ZackKass_LinkedIn` returned *
   - `services/enricher/src/kass_enricher/openai_client.py`: Added explicit cold-outreach / spam classification rubric (`is_spam=true` for unsolicited SaaS/demo/agency/lead-gen pitches while keeping `vendor_pitch.*` intent) and canonical event series naming instructions.
   - `infra/db/006_taxonomy_additions.sql` + `services/enricher/src/kass_enricher/models.py`: Added `endorsement_request.reader_book_review` (bringing `DEFAULT_INTENTS` to 182 intents).
   - `infra/db/005_action_state_and_normalization.sql` + `services/enricher/src/kass_enricher/pipelines/event_correlator.py` + `postgres_repository.py` + `repository.py`: Added `normalize_event_name()`, `enrichment.events.normalized_name`, `enrichment.event_aliases`, alias-aware `record_event_correlation()`, and idempotent `merge_duplicate_events()`.
-- **Verified Unit Tests (2026-12-12):**
+- **Verified Unit Tests (2026-12-12, Post-Review Fix Pass):**
   - `packages/contracts/tests`: 7 passed
   - `packages/canonical-model/tests`: 4 passed
   - `services/ingestor/tests`: 9 passed
-  - `services/enricher/tests`: 21 passed
+  - `services/enricher/tests`: 22 passed (with closed-connection mock enforcement in `_FakeConnection` / `_RepairConn`)
+- **Review Fix Pass Findings (2026-12-12):**
+  - Fixed `psycopg.OperationalError: the connection is closed` in `services/enricher/src/kass_enricher/postgres_repository.py` (`repair_corrupted_person_names()` had dedented `return { ... }` outside `with self._cursor() as cur:`, calling `repair_split_connection_owner_identities(cur=cur)` and `merge_duplicate_events(cur=cur)` after connection close).
+  - Replaced unescaped `LIKE` suffix match on `pi.profile_url` with exact `/in/<id>` `SPLIT_PART` equality so `_` in LinkedIn base64url `ACoAA...` IDs cannot act as a wildcard.
+  - Updated `PostgresCanonicalRepository.upsert_connection()` (`services/ingestor/src/kass_ingestor/postgres_repository.py`) to propagate known `person_id` between differing `account_identity_id` rows sharing a `PlatformConnection`.
+  - Changed `infra/db/005_action_state_and_normalization.sql` `action_evidence_message_id` FK to `ON DELETE SET NULL`.
+  - Updated `one_liners.py` (`fetch_conversations_for_one_liners`, `generate_one_liner`, `_call_openai`) so migration `005` default (`none`/`no_action` with `last_message_direction IS NULL` and `action_confidence IS NULL`) does not mask un-enriched conversations, and secondary owner `profile_url` `/in/<id>` handles are excluded even prior to DB repair.
+  - Added `repo.ensure_schema()` to `one_liners_cli.py` so migrations and owner/event repairs run automatically before report generation.
 - **Pending Live DB Verification:** Rebuild containers, run `--force` re-enrichment on `ZackKass_LinkedIn`, and inspect remaining `other_review.*` clusters and merged `enrichment.events`.
 
 ---

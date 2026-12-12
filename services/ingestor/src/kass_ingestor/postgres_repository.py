@@ -953,6 +953,26 @@ class PostgresCanonicalRepository:
             )
             row = cur.fetchone()
             assert row is not None
+            if row["account_identity_id"] != account_identity_id:
+                cur.execute(
+                    """
+                    SELECT id, person_id
+                    FROM canonical.platform_identities
+                    WHERE id = ANY(%s)
+                    """,
+                    ([row["account_identity_id"], account_identity_id],),
+                )
+                id_rows = cur.fetchall()
+                known_pid = next((r["person_id"] for r in id_rows if r.get("person_id")), None)
+                if known_pid is not None:
+                    cur.execute(
+                        """
+                        UPDATE canonical.platform_identities
+                        SET person_id = %s
+                        WHERE id = ANY(%s) AND person_id IS NULL
+                        """,
+                        (known_pid, [row["account_identity_id"], account_identity_id]),
+                    )
             return PlatformConnection(
                 id=row["id"],
                 project_id=row["project_id"],

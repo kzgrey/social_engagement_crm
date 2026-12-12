@@ -274,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     repo = PostgresEnrichmentRepository(args.database_url)
+    repo.ensure_schema()
     project_filter = args.project.strip() or None
     conv_filter = args.conversation_id.strip() or None
     if not project_filter and not conv_filter and not args.all_projects:

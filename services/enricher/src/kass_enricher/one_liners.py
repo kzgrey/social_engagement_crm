@@ -151,6 +151,8 @@ class ConversationOneLinerInput:
     action_summary: Optional[str] = None
     action_evidence_message_id: Optional[str] = None
     last_message_direction: Optional[str] = None
+    action_assignment_source: Optional[str] = None
+    action_confidence: Optional[float] = None
 
 
 def _normalize_handle(value: Optional[str]) -> Optional[str]:
@@ -468,7 +470,9 @@ def fetch_conversations_for_one_liners(
                 ca.action_status,
                 ca.action_summary,
                 ca.action_evidence_message_id,
-                ca.last_message_direction
+                ca.last_message_direction,
+                ca.action_assignment_source,
+                ca.action_confidence
             FROM canonical.conversations c
             LEFT JOIN enrichment.conversation_assessments ca
               ON ca.conversation_id = c.id
@@ -545,19 +549,30 @@ def fetch_conversations_for_one_liners(
         for proj in list(acct_by_project.keys()):
             p_ids = list(acct_people_by_project.get(proj, set()))
             ext_ids = list(conn_ext_ids_by_project.get(proj, set()))
+            ext_ids_lower = [e.lower() for e in ext_ids]
             if not p_ids and not ext_ids:
                 continue
             cur.execute(
                 """
-                SELECT id, person_id, display_name, vanity_name, profile_url
-                FROM canonical.platform_identities
-                WHERE project_id = %s
+                SELECT pi.id, pi.person_id, pi.display_name, pi.vanity_name, pi.profile_url
+                FROM canonical.platform_identities pi
+                WHERE pi.project_id = %s
                   AND (
-                    person_id = ANY(%s)
-                    OR username = ANY(%s)
+                    pi.person_id = ANY(%s)
+                    OR pi.username = ANY(%s)
+                    OR SPLIT_PART(LOWER(RTRIM(SPLIT_PART(SPLIT_PART(TRIM(pi.profile_url), '?', 1), '#', 1), '/')), '/in/', 2) = ANY(%s)
+                    OR EXISTS (
+                        SELECT 1
+                        FROM canonical.external_references er2
+                        WHERE er2.project_id = pi.project_id
+                          AND er2.platform_id = pi.platform_id
+                          AND er2.entity_type = 'PlatformIdentity'
+                          AND er2.entity_id = pi.id
+                          AND er2.external_id = ANY(%s)
+                    )
                   )
                 """,
-                (proj, p_ids or [""], ext_ids or [""]),
+                (proj, p_ids or [""], ext_ids or [""], ext_ids_lower or [""], ext_ids or [""]),
             )
             for srow in cur.fetchall():
                 acct_by_project.setdefault(proj, set()).add(srow["id"])
@@ -667,6 +682,8 @@ def fetch_conversations_for_one_liners(
                     action_summary=r.get("action_summary"),
                     action_evidence_message_id=r.get("action_evidence_message_id"),
                     last_message_direction=r.get("last_message_direction"),
+                    action_assignment_source=r.get("action_assignment_source"),
+                    action_confidence=r.get("action_confidence"),
                 )
             )
     return items
@@ -753,21 +770,21 @@ class OpenAIOneLinerGenerator:
             )
 
         summary = clean_summary_text(summary)
-        action_owner = item.action_owner or (
-            "none" if item.is_spam else ("owner" if stale_open else "none")
+        has_persisted_action = (
+            item.last_message_direction is not None
+            or item.action_summary is not None
+            or item.action_assignment_source in ("ai", "human")
+            or item.action_confidence is not None
         )
-        action_status = item.action_status or (
-            "no_action"
-            if item.is_spam
-            else ("awaiting_our_reply" if stale_open else "no_action")
-        )
-        action_summary = item.action_summary or open_note
-        last_dir = item.last_message_direction or (
-            "outbound"
-            if last_from.startswith("Owner")
-            else ("inbound" if last_from.startswith("Recipient") else "unknown")
-        )
-        if item.action_owner is not None and item.action_status is not None:
+        if has_persisted_action:
+            action_owner = item.action_owner or "none"
+            action_status = item.action_status or "no_action"
+            action_summary = item.action_summary or open_note
+            last_dir = item.last_message_direction or (
+                "outbound"
+                if last_from.startswith("Owner")
+                else ("inbound" if last_from.startswith("Recipient") else "unknown")
+            )
             stale_open = (
                 action_owner in ("owner", "staff")
                 and action_status == "awaiting_our_reply"
@@ -777,6 +794,19 @@ class OpenAIOneLinerGenerator:
                 f"{action_owner}:{action_status}"
                 if not item.action_summary
                 else f"{action_owner}:{action_status} - {item.action_summary}"
+            )
+        else:
+            action_owner = "none" if item.is_spam else ("owner" if stale_open else "none")
+            action_status = (
+                "no_action"
+                if item.is_spam
+                else ("awaiting_our_reply" if stale_open else "no_action")
+            )
+            action_summary = open_note
+            last_dir = (
+                "outbound"
+                if last_from.startswith("Owner")
+                else ("inbound" if last_from.startswith("Recipient") else "unknown")
             )
         details = resolve_intent_details(item)
         intent_ids = tuple(d.intent_id for d in details) or item.intent_ids
@@ -878,10 +908,23 @@ class OpenAIOneLinerGenerator:
             "- Set stale_with_open_agenda=true ONLY when there is an unanswered question, pending intro/scheduling, or unresolved ask AND the thread has stalled (>= stale threshold days or awaiting reply).\n"
             "- Set stale_with_open_agenda=false if unsolicited spam/pitch with no action needed, a concluded thread, or active recent outreach."
         )
+        action_context_line = ""
+        if (
+            item.last_message_direction is not None
+            or item.action_summary is not None
+            or item.action_assignment_source in ("ai", "human")
+            or item.action_confidence is not None
+        ):
+            action_context_line = (
+                f"Persisted Action State: owner={item.action_owner or 'none'}, "
+                f"status={item.action_status or 'no_action'}, "
+                f"summary={item.action_summary or 'N/A'}\n"
+            )
         user_prompt = (
             f"Recipient: {recipient_name}\n"
             f"LinkedIn URL: {recipient_url or 'N/A'}\n"
             f"Schema Context (enrichment.intents / events / spam): {context_label}\n"
+            f"{action_context_line}"
             f"Initial Contact: {initial_date}\n"
             f"Latest Message: {latest_date} ({days_since} days ago, last speaker: {last_from})\n\n"
             f"Transcript:\n{transcript}"

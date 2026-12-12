@@ -36,6 +36,8 @@ class _FakeCursor:
         return None
 
     def execute(self, sql: str, params=None) -> None:
+        if self._conn.closed:
+            raise RuntimeError("the connection is closed")
         self._conn.queries.append((sql, params))
         if "SELECT c.id" in sql:
             self._rows = list(self._conn.conv_id_rows)
@@ -69,6 +71,8 @@ class _FakeConnection:
         self.closed = False
 
     def cursor(self) -> _FakeCursor:
+        if self.closed:
+            raise RuntimeError("the connection is closed")
         return _FakeCursor(self)
 
     def commit(self) -> None:
@@ -435,35 +439,40 @@ class EnricherTestCase(unittest.TestCase):
         )
 
     def test_postgres_repository_auto_detection_queries(self) -> None:
-        fake_conn = _FakeConnection()
-        fake_conn.conv_id_rows = [{"id": "conv-pg-1"}]
-        fake_conn.conv_detail_rows = [
-            {
-                "id": "conv-pg-1",
-                "project_id": "ZackKass",
-                "platform_id": "linkedin",
-                "subject": "Advisory chat",
-                "revision": 1,
-                "updated_at": datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc),
-            }
-        ]
-        fake_conn.identity_rows = [
-            {
-                "identity_id": "id-pg-1",
-                "project_id": "ZackKass",
-                "platform_id": "linkedin",
-                "person_id": None,
-                "identity_type": "person",
-                "username": "jdoe",
-                "vanity_name": "jdoe",
-                "display_name": "Jane Doe",
-                "profile_url": "https://www.linkedin.com/in/jdoe",
-            }
-        ]
+        recorded_queries: list[tuple[str, object]] = []
+
+        def make_conn(_dsn: str) -> _FakeConnection:
+            fc = _FakeConnection()
+            fc.queries = recorded_queries
+            fc.conv_id_rows = [{"id": "conv-pg-1"}]
+            fc.conv_detail_rows = [
+                {
+                    "id": "conv-pg-1",
+                    "project_id": "ZackKass",
+                    "platform_id": "linkedin",
+                    "subject": "Advisory chat",
+                    "revision": 1,
+                    "updated_at": datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc),
+                }
+            ]
+            fc.identity_rows = [
+                {
+                    "identity_id": "id-pg-1",
+                    "project_id": "ZackKass",
+                    "platform_id": "linkedin",
+                    "person_id": None,
+                    "identity_type": "person",
+                    "username": "jdoe",
+                    "vanity_name": "jdoe",
+                    "display_name": "Jane Doe",
+                    "profile_url": "https://www.linkedin.com/in/jdoe",
+                }
+            ]
+            return fc
 
         repo = PostgresEnrichmentRepository(
             "postgresql://kass:kass@localhost:5432/kass_crm",
-            connect_fn=lambda _dsn: fake_conn,
+            connect_fn=make_conn,
         )
         convs = repo.find_conversations_needing_enrichment()
         idents = repo.find_identities_needing_resolution()
@@ -474,14 +483,14 @@ class EnricherTestCase(unittest.TestCase):
         self.assertEqual(idents[0].identity_id, "id-pg-1")
 
         conv_sql = next(
-            sql for sql, _ in fake_conn.queries if "SELECT c.id" in sql
+            sql for sql, _ in recorded_queries if "SELECT c.id" in sql
         )
         self.assertIn("es.entity_id IS NULL", conv_sql)
         self.assertIn("c.revision > es.last_enriched_input_revision", conv_sql)
         self.assertIn("msg_agg.max_msg_updated_at", conv_sql)
 
         ident_sql = next(
-            sql for sql, _ in fake_conn.queries if "FROM canonical.platform_identities pi" in sql
+            sql for sql, _ in recorded_queries if "FROM canonical.platform_identities pi" in sql
         )
         self.assertIn("pi.identity_type = 'person'", ident_sql)
         self.assertIn("pi.person_id IS NULL", ident_sql)
@@ -584,9 +593,11 @@ class EnricherTestCase(unittest.TestCase):
 
         # 2. Repairing existing corrupted rows in Postgres
         class _RepairCursor:
-            def __init__(self, state: dict) -> None:
+            def __init__(self, conn: "_RepairConn", state: dict) -> None:
+                self._conn = conn
                 self._state = state
                 self._rows: list[dict] = []
+                self.rowcount = 0
 
             def __enter__(self):
                 return self
@@ -595,7 +606,10 @@ class EnricherTestCase(unittest.TestCase):
                 return None
 
             def execute(self, sql: str, params=None) -> None:
+                if self._conn.closed:
+                    raise RuntimeError("the connection is closed")
                 self._state["queries"].append((sql, params))
+                self.rowcount = 0
                 if "FROM canonical.platform_identities" in sql and "display_name ~*" in sql:
                     self._rows = list(self._state["bad_idents"])
                 elif "UPDATE canonical.platform_identities" in sql and "SET display_name = %s" in sql:
@@ -605,9 +619,26 @@ class EnricherTestCase(unittest.TestCase):
                     self._rows = list(self._state["bad_people"])
                 elif "FROM canonical.platform_identities" in sql and "WHERE person_id = %s" in sql:
                     self._rows = list(self._state["linked_idents"].get(params[0], []))
+                elif "FROM canonical.platform_connections pc" in sql:
+                    self._rows = list(self._state.get("conn_rows", []))
+                elif "FROM canonical.platform_identities pi" in sql and "LEFT JOIN canonical.people p" in sql:
+                    self._rows = list(self._state.get("owner_idents", []))
+                elif "UPDATE canonical.platform_identities" in sql and "SET person_id = %s" in sql:
+                    self.rowcount = len(params[1])
+                    self._state["repointed_owners"].append(params)
+                elif "SELECT 1 FROM canonical.platform_identities WHERE person_id = %s" in sql:
+                    self._rows = []
+                elif "DELETE FROM canonical.people WHERE id = %s" in sql:
+                    self._state["deleted_people"].append(params[0])
+                elif "FROM enrichment.events" in sql and "ORDER BY created_at ASC" in sql:
+                    self._rows = list(self._state.get("events", []))
+                elif "DELETE FROM enrichment.events WHERE id = %s" in sql:
+                    self._state["deleted_events"].append(params[0])
                 elif "JOIN canonical.people p" in sql:
                     self._rows = []
                 elif "UPDATE canonical.people SET name = %s WHERE id = %s" in sql:
+                    self._state["renamed_people"][params[1]] = params[0]
+                elif "UPDATE canonical.people" in sql and "SET name = %s" in sql:
                     self._state["renamed_people"][params[1]] = params[0]
                 else:
                     self._rows = []
@@ -621,9 +652,12 @@ class EnricherTestCase(unittest.TestCase):
         class _RepairConn:
             def __init__(self, state: dict) -> None:
                 self._state = state
+                self.closed = False
 
             def cursor(self):
-                return _RepairCursor(self._state)
+                if self.closed:
+                    raise RuntimeError("the connection is closed")
+                return _RepairCursor(self, self._state)
 
             def commit(self) -> None:
                 return None
@@ -632,7 +666,7 @@ class EnricherTestCase(unittest.TestCase):
                 return None
 
             def close(self) -> None:
-                return None
+                self.closed = True
 
         state = {
             "queries": [],
@@ -665,6 +699,55 @@ class EnricherTestCase(unittest.TestCase):
                 ]
             },
             "renamed_people": {},
+            "conn_rows": [
+                {
+                    "project_id": "ZackKass_LinkedIn",
+                    "platform_id": "linkedin",
+                    "account_identity_id": "552ffc30-vanity",
+                    "conn_external_id": "ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY",
+                }
+            ],
+            "owner_idents": [
+                {
+                    "id": "552ffc30-vanity",
+                    "person_id": "fe4913a4-slug",
+                    "display_name": "zackkass",
+                    "vanity_name": "zackkass",
+                    "username": None,
+                    "profile_url": "https://www.linkedin.com/in/zackkass",
+                    "person_name": "zackkass",
+                },
+                {
+                    "id": "67c3346f-native",
+                    "person_id": "f001727e-full",
+                    "display_name": "Zack Kass",
+                    "vanity_name": None,
+                    "username": None,
+                    "profile_url": "https://www.linkedin.com/in/ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY",
+                    "person_name": "Zack Kass",
+                },
+            ],
+            "repointed_owners": [],
+            "deleted_people": [],
+            "events": [
+                {
+                    "id": "ev-1",
+                    "project_id": "ZackKass_LinkedIn",
+                    "name": "Digital Now",
+                    "organization": None,
+                    "location": None,
+                    "normalized_name": None,
+                },
+                {
+                    "id": "ev-2",
+                    "project_id": "ZackKass_LinkedIn",
+                    "name": "Digital Now, 6th edition",
+                    "organization": None,
+                    "location": None,
+                    "normalized_name": None,
+                },
+            ],
+            "deleted_events": [],
         }
         pg_repo = PostgresEnrichmentRepository(
             "postgresql://kass:kass@localhost:5432/kass_crm",
@@ -674,6 +757,10 @@ class EnricherTestCase(unittest.TestCase):
         self.assertEqual(repaired["identities_cleaned"], 1)
         self.assertEqual(repaired["people_renamed"], 1)
         self.assertEqual(repaired["people_merged"], 0)
+        self.assertEqual(repaired["owner_people_merged"], 1)
+        self.assertEqual(state["deleted_people"], ["fe4913a4-slug"])
+        self.assertEqual(repaired["events_merged"], 1)
+        self.assertEqual(state["deleted_events"], ["ev-2"])
         self.assertEqual(
             state["updated_idents"]["ident-bad-1"],
             (None, "https://www.linkedin.com/in/julia-bösch", "julia-bösch"),

@@ -479,6 +479,103 @@ class OneLinersTestCase(unittest.TestCase):
         self.assertFalse(rec.stale_with_open_agenda)
         self.assertIn("Ref: conv=conv-zack-split thread=9020480d-9f0d-4492-a0f6-c06456057029 msgs=msg-init..msg-last", rec.one_liner)
 
+    def test_migration_default_action_state_does_not_mask_unenriched_threads(self) -> None:
+        t0 = datetime(2026, 3, 1, 10, 0, tzinfo=timezone.utc)
+        now_ref = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+        ctx = ConversationContext(
+            conversation_id="conv-mig-default",
+            project_id="ZackKass_LinkedIn",
+            platform_id="linkedin",
+            subject="Alex Rivera",
+            revision=1,
+            updated_at=t0,
+            participants=[
+                ConversationParticipantRecord(
+                    identity_id="id-alex",
+                    display_name="Alex Rivera",
+                )
+            ],
+            messages=[
+                ConversationMessageRecord(
+                    id="m-1",
+                    author_identity_id="id-alex",
+                    author_display_name="Alex Rivera",
+                    content="Can we confirm your speaking fee for June?",
+                    created_at=t0,
+                    updated_at=t0,
+                )
+            ],
+        )
+        # Simulates pre-Phase-3 migration default: action_owner='none', action_status='no_action',
+        # last_message_direction=None, action_assignment_source='rule', action_confidence=None.
+        default_row_item = ConversationOneLinerInput(
+            ctx=ctx,
+            account_identity_ids={"id-zack"},
+            intent_ids=("engagement_coordination.fee_negotiation",),
+            intent_names=("Fees and negotiation",),
+            action_owner="none",
+            action_status="no_action",
+            action_summary=None,
+            last_message_direction=None,
+            action_assignment_source="rule",
+            action_confidence=None,
+        )
+        gen = OpenAIOneLinerGenerator(OpenAIConfig(api_key="", model="gpt-4o-mini"), stale_days=14)
+        fallback_rec = gen.generate_one_liner(default_row_item, use_openai=False, now_utc=now_ref)
+        self.assertTrue(fallback_rec.stale_with_open_agenda)
+        self.assertEqual(fallback_rec.action_owner, "owner")
+        self.assertEqual(fallback_rec.action_status, "awaiting_our_reply")
+
+        # Once Phase 3 enriches action_owner='correspondent', last_message_direction='outbound',
+        # OpenAIOneLinerGenerator uses persisted DB action state and passes it in user_prompt.
+        captured_prompts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            captured_prompts.append(payload["messages"][1]["content"])
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "summary": "Awaiting Alex's email confirmation.",
+                                        "stale_with_open_agenda": True,
+                                        "open_agenda_note": "Ignored when persisted",
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        ai_gen = OpenAIOneLinerGenerator(
+            OpenAIConfig(api_key="sk-test", model="gpt-6-luna"),
+            client=client,
+            stale_days=14,
+        )
+        enriched_item = ConversationOneLinerInput(
+            ctx=ctx,
+            account_identity_ids={"id-zack"},
+            intent_ids=("engagement_coordination.fee_negotiation",),
+            intent_names=("Fees and negotiation",),
+            action_owner="correspondent",
+            action_status="awaiting_their_reply",
+            action_summary="Waiting for Alex to send agenda details.",
+            last_message_direction="outbound",
+            action_assignment_source="ai",
+            action_confidence=0.9,
+        )
+        ai_rec = ai_gen.generate_one_liner(enriched_item, use_openai=True, now_utc=now_ref)
+        self.assertFalse(ai_rec.stale_with_open_agenda)
+        self.assertEqual(ai_rec.action_owner, "correspondent")
+        self.assertEqual(ai_rec.action_status, "awaiting_their_reply")
+        self.assertIn("Persisted Action State: owner=correspondent, status=awaiting_their_reply", captured_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()
