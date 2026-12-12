@@ -399,6 +399,86 @@ class OneLinersTestCase(unittest.TestCase):
             "Sender wants to follow up on an unspecified Tuesday call.",
         )
 
+    def test_excludes_secondary_owner_by_person_id_and_emits_provenance_and_action_state(self) -> None:
+        t0 = datetime(2026, 4, 3, 14, 2, tzinfo=timezone.utc)
+        t1 = datetime(2026, 4, 10, 16, 0, tzinfo=timezone.utc)
+        ctx = ConversationContext(
+            conversation_id="conv-zack-split",
+            project_id="ZackKass_LinkedIn",
+            platform_id="linkedin",
+            subject="Diogo Silva",
+            revision=1,
+            updated_at=t1,
+            participants=[
+                ConversationParticipantRecord(
+                    identity_id="67c3346f-secondary-zack",
+                    person_id="person-zack-unified",
+                    display_name="Zack Kass",
+                    profile_url="https://www.linkedin.com/in/ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY",
+                ),
+                ConversationParticipantRecord(
+                    identity_id="id-diogo",
+                    person_id="person-diogo",
+                    display_name="Diogo Silva",
+                    vanity_name="diogo-silva",
+                    profile_url="https://www.linkedin.com/in/diogo-silva",
+                ),
+            ],
+            messages=[
+                ConversationMessageRecord(
+                    id="msg-init",
+                    author_identity_id="67c3346f-secondary-zack",
+                    author_display_name="Zack Kass",
+                    author_profile_url="https://www.linkedin.com/in/ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY",
+                    content="Congrats on the launch Diogo!",
+                    created_at=t0,
+                    updated_at=t0,
+                ),
+                ConversationMessageRecord(
+                    id="msg-last",
+                    author_identity_id="67c3346f-secondary-zack",
+                    author_display_name="Zack Kass",
+                    author_profile_url="https://www.linkedin.com/in/ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY",
+                    content="Let me know once you have the schedule.",
+                    created_at=t1,
+                    updated_at=t1,
+                ),
+            ],
+            owner_identity_ids=frozenset({"552ffc30-conn-zack", "67c3346f-secondary-zack"}),
+        )
+        item = ConversationOneLinerInput(
+            ctx=ctx,
+            account_identity_ids={"552ffc30-conn-zack"},
+            account_person_ids={"person-zack-unified"},
+            account_handles={"https://www.linkedin.com/in/zackkass"},
+            account_names={"zack kass"},
+            thread_external_id="9020480d-9f0d-4492-a0f6-c06456057029",
+            thread_external_namespace="linkedin:thread",
+            intent_ids=("fan_mail.congratulations",),
+            intent_names=("Congratulations",),
+            action_owner="correspondent",
+            action_status="awaiting_their_reply",
+            action_summary="Waiting for Diogo to send schedule.",
+            action_evidence_message_id="msg-last",
+            last_message_direction="outbound",
+        )
+        gen = OpenAIOneLinerGenerator(OpenAIConfig(api_key="", model="gpt-4o-mini"), stale_days=14)
+        rec = gen.generate_one_liner(
+            item,
+            use_openai=False,
+            now_utc=datetime(2026, 12, 12, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(rec.recipient_name, "Diogo Silva")
+        self.assertEqual(rec.recipient_person_id, "person-diogo")
+        self.assertEqual(rec.thread_external_id, "9020480d-9f0d-4492-a0f6-c06456057029")
+        self.assertEqual(rec.initial_message_id, "msg-init")
+        self.assertEqual(rec.latest_message_id, "msg-last")
+        # Correspondent owes reply, so owner does NOT have a stale open agenda item.
+        self.assertEqual(rec.action_owner, "correspondent")
+        self.assertEqual(rec.action_status, "awaiting_their_reply")
+        self.assertFalse(rec.stale_with_open_agenda)
+        self.assertIn("Ref: conv=conv-zack-split thread=9020480d-9f0d-4492-a0f6-c06456057029 msgs=msg-init..msg-last", rec.one_liner)
+
 
 if __name__ == "__main__":
     unittest.main()

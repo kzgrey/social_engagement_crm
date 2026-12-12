@@ -2,7 +2,7 @@
 
 **Document Purpose:** Living specification, root-cause diagnosis, and phased execution tracker for resolving the 9 data-quality issues identified in the LinkedIn `one-liners5.txt` export (882 conversations) prior to Monday.com publishing.  
 **Created:** 2026-12-12  
-**Overall Status:** `Planned` (awaiting execution approval)
+**Overall Status:** `Code & Unit Tests Complete (2026-12-12); Pending Live DB Migration, Re-Enrichment & Report Verification`
 
 ---
 
@@ -10,10 +10,10 @@
 
 | Phase | Scope | Audit Issues Covered | Status | Verification State |
 | - | - | - | - | - |
-| **Phase 1** | Owner Identity Unification, Recipient Resolution & Project Isolation | **#1** Participant ID (51 Zack Kass records), **#4** Mixed accounts | `Pending` | Not started |
-| **Phase 2** | Thread/Contact Model Clarity & End-to-End Provenance | **#2** Multi-thread URLs, **#6** Missing IDs & source evidence | `Pending` | Not started |
-| **Phase 3** | Structured Action Ownership & State in Enrichment DB | **#3** `Stale Open Agenda` conflicts, **#5** Action ownership | `Pending` | Not started |
-| **Phase 4** | Spam Rubric, Taxonomy Expansion & Event Canonicalization | **#7** Spam consistency, **#8** `other_review.*` gaps, **#9** Event names | `Pending` | Not started |
+| **Phase 1** | Owner Identity Unification, Recipient Resolution & Project Isolation | **#1** Participant ID (51 Zack Kass records), **#4** Mixed accounts | `Implemented` | Unit tests pass; pending live DB backfill |
+| **Phase 2** | Thread/Contact Model Clarity & End-to-End Provenance | **#2** Multi-thread URLs, **#6** Missing IDs & source evidence | `Implemented` | Unit tests pass; pending live DB audit |
+| **Phase 3** | Structured Action Ownership & State in Enrichment DB | **#3** `Stale Open Agenda` conflicts, **#5** Action ownership | `Implemented` | Unit tests pass; pending `--force` re-enrich |
+| **Phase 4** | Spam Rubric, Taxonomy Expansion & Event Canonicalization | **#7** Spam consistency, **#8** `other_review.*` gaps, **#9** Event names | `Implemented` | Unit tests pass; pending `--force` re-enrich |
 
 ---
 
@@ -112,7 +112,12 @@ Querying the three cited multi-record contacts in `ZackKass_LinkedIn` returned *
 - Unit tests in `test_enricher.py`, `test_one_liners.py`, and `test_ingestor.py` pass.
 
 ### Phase 1 Findings & Execution Notes
-*(To be recorded when Phase 1 is executed.)*
+- **Implemented (2026-12-12):**
+  - `services/ingestor/src/kass_ingestor/normalizers/linkedin.py`: Feed `identity-self-profile` / `identity-module` now preserves `native_profile_id = conn_id` (`viewerProfileId` / `currentUserNonIterableProfileId`) on the self identity.
+  - `services/enricher/src/kass_enricher/postgres_repository.py`: Added `repair_split_connection_owner_identities()` (invoked via `ensure_schema()` / `repair_corrupted_person_names()`) to merge split owner `canonical.people` rows matching `platform_connections` and updated `resolve_identity_to_person()` to match `PlatformConnection` external references.
+  - `services/enricher/src/kass_enricher/one_liners.py`: Expanded `fetch_conversations_for_one_liners()` owner exclusion across `account_identity_ids`, `account_person_ids`, `account_handles`, and `account_names`; `_resolve_recipient_record()` now skips all owner identities/persons/handles and scans non-owner message authors before falling back to `subject`.
+  - `services/enricher/src/kass_enricher/one_liners_cli.py`: Added `--all-projects` guardrail; refuses to mix multiple projects when `--project` is omitted.
+- **Pending Live DB Verification:** Run `ensure_schema()` / `./scripts/enrich.sh --project ZackKass_LinkedIn --force --limit 0` on the live Postgres instance and verify Query #1 collapses to 1 `person_id` and 0 exported records have Zack Kass as recipient.
 
 ---
 
@@ -154,7 +159,10 @@ Querying the three cited multi-record contacts in `ZackKass_LinkedIn` returned *
 - Multi-thread contacts report matches verified DB counts with 0 unresolved same-thread duplicates.
 
 ### Phase 2 Findings & Execution Notes
-*(To be recorded when Phase 2 is executed.)*
+- **Implemented (2026-12-12):**
+  - `services/enricher/src/kass_enricher/one_liners.py`: Added `extract_message_dates_with_provenance()` returning `(initial_date, latest_date, days_since, initial_message_id, latest_message_id)`, fetched `thread_external_id` / `thread_external_namespace` from `canonical.external_references`, and added `recipient_person_id`, `recipient_identity_id`, and `intent_evidence` to `ConversationOneLinerRecord`, JSON, CSV, and `--format text` (`Ref: conv=... thread=... msgs=...`).
+  - `services/enricher/src/kass_enricher/one_liners_cli.py`: Added `thread_external_id`, `recipient_person_id`, `intent_evidence`, `initial_message_id`, and `latest_message_id` to CSV output.
+- **Pending Live DB Verification:** Run multi-thread grouping query across all 11 repeated non-Zack URLs in `ZackKass_LinkedIn` to confirm all are distinct native `linkedin:thread` UUIDs.
 
 ---
 
@@ -216,7 +224,12 @@ Querying the three cited multi-record contacts in `ZackKass_LinkedIn` returned *
 - `awaiting_their_reply` threads never show up as overdue actions owed by Zack/staff.
 
 ### Phase 3 Findings & Execution Notes
-*(To be recorded when Phase 3 is executed.)*
+- **Implemented (2026-12-12):**
+  - `infra/db/005_action_state_and_normalization.sql`: Added `action_owner`, `action_status`, `action_summary`, `action_evidence_message_id`, `action_due_at`, `last_message_direction`, `action_assignment_source`, `action_confidence`, and `action_updated_at` to `enrichment.conversation_assessments`.
+  - `services/enricher/src/kass_enricher/pipelines/action_classifier.py` + `models.py` + `openai_client.py`: Added `ActionAssessmentResult`, `ActionClassifier`, indexed message transcripts (`[idx] (OWNER|CORRESPONDENT)`) for `evidence_message_index` provenance, and structured `action` extraction in `OpenAIConversationAnalyzer`.
+  - `services/enricher/src/kass_enricher/repository.py` + `postgres_repository.py` + `service.py`: Added `record_action_assessment()` with `AssignmentSource.HUMAN` override protection and `EnrichmentChange` audit emission; populated `owner_identity_ids` in `_load_conversation_context()`.
+  - `services/enricher/src/kass_enricher/one_liners.py` + `one_liners_cli.py`: Exported persisted `action_owner`, `action_status`, `action_summary`, `action_evidence_message_id`, and `last_message_direction`; derived `stale_with_open_agenda` deterministically when `action_owner in ('owner', 'staff') and action_status == 'awaiting_our_reply' and days_since >= stale_days`.
+- **Verified:** `test_action_classifier_and_event_canonicalization` and `test_excludes_secondary_owner_by_person_id_and_emits_provenance_and_action_state` pass. Pending live `--force` re-enrichment.
 
 ---
 
@@ -267,6 +280,18 @@ Querying the three cited multi-record contacts in `ZackKass_LinkedIn` returned *
 - Unsolicited cold product/agency pitches are flagged consistently (`is_spam = true` + `vendor_pitch.*`).
 - `other_review.*` volume drops cleanly to only genuinely ambiguous/multi-topic/novel outreach, with identified clusters promoted to `enrichment.intents`.
 - Duplicate variants (`Digital Now` / `Digital Now, 6th edition`, `Accelerate conference` / `Pattern's Accelerate conference`, `Vartech` / `Vartech conference`) map to a single canonical `event_id` per project.
+
+### Phase 4 Findings & Execution Notes
+- **Implemented (2026-12-12):**
+  - `services/enricher/src/kass_enricher/openai_client.py`: Added explicit cold-outreach / spam classification rubric (`is_spam=true` for unsolicited SaaS/demo/agency/lead-gen pitches while keeping `vendor_pitch.*` intent) and canonical event series naming instructions.
+  - `infra/db/006_taxonomy_additions.sql` + `services/enricher/src/kass_enricher/models.py`: Added `endorsement_request.reader_book_review` (bringing `DEFAULT_INTENTS` to 182 intents).
+  - `infra/db/005_action_state_and_normalization.sql` + `services/enricher/src/kass_enricher/pipelines/event_correlator.py` + `postgres_repository.py` + `repository.py`: Added `normalize_event_name()`, `enrichment.events.normalized_name`, `enrichment.event_aliases`, alias-aware `record_event_correlation()`, and idempotent `merge_duplicate_events()`.
+- **Verified Unit Tests (2026-12-12):**
+  - `packages/contracts/tests`: 7 passed
+  - `packages/canonical-model/tests`: 4 passed
+  - `services/ingestor/tests`: 9 passed
+  - `services/enricher/tests`: 21 passed
+- **Pending Live DB Verification:** Rebuild containers, run `--force` re-enrichment on `ZackKass_LinkedIn`, and inspect remaining `other_review.*` clusters and merged `enrichment.events`.
 
 ---
 

@@ -671,7 +671,9 @@ class EnricherTestCase(unittest.TestCase):
             connect_fn=lambda _dsn: _RepairConn(state),
         )
         repaired = pg_repo.repair_corrupted_person_names()
-        self.assertEqual(repaired, {"identities_cleaned": 1, "people_renamed": 1, "people_merged": 0})
+        self.assertEqual(repaired["identities_cleaned"], 1)
+        self.assertEqual(repaired["people_renamed"], 1)
+        self.assertEqual(repaired["people_merged"], 0)
         self.assertEqual(
             state["updated_idents"]["ident-bad-1"],
             (None, "https://www.linkedin.com/in/julia-bösch", "julia-bösch"),
@@ -681,7 +683,7 @@ class EnricherTestCase(unittest.TestCase):
     def test_extended_taxonomy_other_review_llm_description_and_idempotent_reprocessing(self) -> None:
         repo = InMemoryEnrichmentRepository(seed_default_intents=True)
         # Verify all 9 legacy intents + 172 extended dotted intents = 181 enabled intents
-        self.assertEqual(len(repo.intents), 181)
+        self.assertEqual(len(repo.intents), 182)
         self.assertIn("speaking_request", repo.intents)
         self.assertIn("speaking_request.keynote", repo.intents)
         self.assertIn("vendor_pitch.software_sales", repo.intents)
@@ -1173,6 +1175,137 @@ class EnricherTestCase(unittest.TestCase):
         self.assertEqual(len(seen_bodies), 3)
         self.assertEqual(one_liner.summary, "Keynote invite from Alice pending reply.")
         self.assertTrue(one_liner.stale_with_open_agenda)
+
+    def test_action_classifier_and_event_canonicalization(self) -> None:
+        from kass_enricher.pipelines.event_correlator import normalize_event_name
+
+        self.assertEqual(
+            normalize_event_name("Digital Now, 6th edition"),
+            ("Digital Now", "digital now", None),
+        )
+        self.assertEqual(
+            normalize_event_name("Pattern's Accelerate conference"),
+            ("Accelerate conference", "accelerate", "Pattern"),
+        )
+        self.assertEqual(
+            normalize_event_name("Vartech conference")[1],
+            normalize_event_name("Vartech")[1],
+        )
+
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        repo = InMemoryEnrichmentRepository(seed_default_intents=True)
+        self.assertIn("endorsement_request.reader_book_review", repo.intents)
+
+        ctx = ConversationContext(
+            conversation_id="conv-act-1",
+            project_id="ZackKass_LinkedIn",
+            platform_id="linkedin",
+            subject="Eva Bandelj",
+            revision=1,
+            updated_at=t0,
+            participants=[
+                ConversationParticipantRecord(
+                    identity_id="id-zack",
+                    display_name="Zack Kass",
+                ),
+                ConversationParticipantRecord(
+                    identity_id="id-eva",
+                    display_name="Eva Bandelj",
+                ),
+            ],
+            messages=[
+                ConversationMessageRecord(
+                    id="m-in",
+                    author_identity_id="id-eva",
+                    author_display_name="Eva Bandelj",
+                    content="Could we confirm your speaking fee for Digital Now, 6th edition?",
+                    updated_at=t0,
+                ),
+                ConversationMessageRecord(
+                    id="m-out",
+                    author_identity_id="id-zack",
+                    author_display_name="Zack Kass",
+                    content="I'll check with my team and send the quote shortly.",
+                    updated_at=t0 + timedelta(hours=1),
+                ),
+            ],
+            owner_identity_ids=frozenset({"id-zack"}),
+        )
+        repo.add_conversation(ctx)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            content = json.dumps(
+                {
+                    "intents": [
+                        {
+                            "intent_id": "engagement_coordination.fee_negotiation",
+                            "confidence": 0.92,
+                            "evidence": "confirm your speaking fee",
+                            "llm_description": None,
+                        }
+                    ],
+                    "spam": {"is_spam": False, "confidence": 0.05, "reason": "Direct event inquiry"},
+                    "events": [
+                        {
+                            "name": "Digital Now, 6th edition",
+                            "organization": None,
+                            "location": None,
+                            "confidence": 0.9,
+                            "evidence": "Digital Now, 6th edition",
+                        }
+                    ],
+                    "action": {
+                        "owner": "owner",
+                        "status": "awaiting_our_reply",
+                        "summary": "Send speaking fee quote to Eva.",
+                        "evidence_message_index": 1,
+                        "due_at_iso": None,
+                        "confidence": 0.91,
+                    },
+                    "reply": {"draft_text": "Here is our fee schedule...", "rationale": "Provide quote"},
+                }
+            )
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        analyzer = OpenAIConversationAnalyzer(
+            OpenAIConfig(api_key="test-key", model="gpt-6-luna"),
+            client=client,
+        )
+        service = EnricherService(repo, openai_analyzer=analyzer)
+        summary = service.run_backfill_scan(force=True)
+        self.assertEqual(summary.conversations_enriched, 1)
+
+        action_row = repo.conversation_actions["conv-act-1"]
+        self.assertEqual(action_row["action_owner"], "owner")
+        self.assertEqual(action_row["action_status"], "awaiting_our_reply")
+        self.assertEqual(action_row["action_evidence_message_id"], "m-out")
+        self.assertEqual(action_row["last_message_direction"], "outbound")
+
+        # Event was canonicalized to "Digital Now" without ", 6th edition"
+        self.assertEqual(len(repo.events), 1)
+        self.assertEqual(next(iter(repo.events.values())).name, "Digital Now")
+
+        # Human override on action_assessment is preserved on re-enrichment
+        from kass_enricher.models import ActionAssessmentResult
+
+        repo.record_action_assessment(
+            conversation_id="conv-act-1",
+            project_id="ZackKass_LinkedIn",
+            input_revision=1,
+            action=ActionAssessmentResult(
+                action_owner="staff",
+                action_status="completed",
+                action_summary="Quote sent by assistant.",
+                action_evidence_message_id="m-out",
+                last_message_direction="outbound",
+            ),
+            source=AssignmentSource.HUMAN,
+            model_or_rule_version="human",
+        )
+        service.run_backfill_scan(force=True)
+        self.assertEqual(repo.conversation_actions["conv-act-1"]["action_owner"], "staff")
+        self.assertEqual(repo.conversation_actions["conv-act-1"]["action_status"], "completed")
 
 
 if __name__ == "__main__":

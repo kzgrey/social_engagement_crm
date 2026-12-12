@@ -19,6 +19,7 @@ from kass_contracts import (
 from kass_enricher.models import (
     CONVERSATION_ENRICHMENT_PIPELINE,
     PERSON_RESOLUTION_PIPELINE,
+    ActionAssessmentResult,
     ConversationContext,
     ConversationMessageRecord,
     ConversationParticipantRecord,
@@ -27,6 +28,7 @@ from kass_enricher.models import (
     UnresolvedIdentity,
     is_other_review_intent,
 )
+from kass_enricher.pipelines.event_correlator import normalize_event_name
 from kass_enricher.repository import _normalize_key
 
 
@@ -237,7 +239,166 @@ class PostgresEnrichmentRepository:
             "identities_cleaned": identities_cleaned,
             "people_renamed": people_renamed,
             "people_merged": people_merged,
+            **self.repair_split_connection_owner_identities(cur=cur),
+            **self.merge_duplicate_events(cur=cur),
         }
+
+    def repair_split_connection_owner_identities(
+        self, *, cur: Any = None
+    ) -> dict[str, int]:
+        """Unify owner identities linked to the same PlatformConnection across separate Person rows."""
+
+        def _run(c: Any) -> dict[str, int]:
+            owner_people_merged = 0
+            owner_identities_linked = 0
+            c.execute(
+                """
+                SELECT DISTINCT
+                    pc.project_id,
+                    pc.platform_id,
+                    pc.account_identity_id,
+                    er.external_id AS conn_external_id
+                FROM canonical.platform_connections pc
+                LEFT JOIN canonical.external_references er
+                  ON er.project_id = pc.project_id
+                 AND er.platform_id = pc.platform_id
+                 AND er.entity_type = 'PlatformConnection'
+                 AND er.entity_id = pc.id
+                """
+            )
+            conn_rows = c.fetchall()
+            for crow in conn_rows:
+                proj = crow["project_id"]
+                plat = crow["platform_id"]
+                acct_id = crow["account_identity_id"]
+                conn_ext_id = (crow.get("conn_external_id") or "").strip()
+
+                clauses = ["pi.id = %s"]
+                params: list[Any] = [proj, plat, acct_id]
+                if conn_ext_id:
+                    clauses.append("pi.username = %s")
+                    params.append(conn_ext_id)
+                    clauses.append(
+                        "LOWER(RTRIM(SPLIT_PART(SPLIT_PART(TRIM(pi.profile_url), '?', 1), '#', 1), '/')) LIKE %s"
+                    )
+                    params.append(f"%/{conn_ext_id.lower()}")
+                    clauses.append(
+                        """EXISTS (
+                            SELECT 1
+                            FROM canonical.external_references er2
+                            WHERE er2.project_id = pi.project_id
+                              AND er2.platform_id = pi.platform_id
+                              AND er2.entity_type = 'PlatformIdentity'
+                              AND er2.entity_id = pi.id
+                              AND er2.external_id = %s
+                        )"""
+                    )
+                    params.append(conn_ext_id)
+
+                c.execute(
+                    f"""
+                    SELECT
+                        pi.id,
+                        pi.person_id,
+                        pi.display_name,
+                        pi.vanity_name,
+                        pi.username,
+                        pi.profile_url,
+                        p.name AS person_name
+                    FROM canonical.platform_identities pi
+                    LEFT JOIN canonical.people p ON p.id = pi.person_id
+                    WHERE pi.project_id = %s
+                      AND pi.platform_id = %s
+                      AND ({" OR ".join(clauses)})
+                    ORDER BY pi.id ASC
+                    """,
+                    params,
+                )
+                owner_idents = c.fetchall()
+                if not owner_idents:
+                    continue
+
+                distinct_person_ids = [
+                    r["person_id"] for r in owner_idents if r.get("person_id")
+                ]
+                if len(set(distinct_person_ids)) <= 1 and all(
+                    r.get("person_id") for r in owner_idents
+                ):
+                    continue
+
+                # Choose the best human-readable Person row (prefer multi-word display name over slug/ID)
+                best_person_id: Optional[str] = None
+                best_score = (-1, "")
+                for r in owner_idents:
+                    pid = r.get("person_id")
+                    if not pid:
+                        continue
+                    pname = sanitize_display_name(r.get("person_name")) or ""
+                    dname = sanitize_display_name(r.get("display_name")) or ""
+                    candidate = dname or pname
+                    score = (
+                        2
+                        if (" " in candidate and not is_url_like(candidate))
+                        else (1 if candidate and not is_url_like(candidate) else 0)
+                    )
+                    if (score, candidate) > best_score:
+                        best_score = (score, candidate)
+                        best_person_id = pid
+
+                if best_person_id is None:
+                    continue
+
+                # Promote cleaner display name onto the surviving Person if needed
+                best_display: Optional[str] = None
+                for r in owner_idents:
+                    cand = sanitize_display_name(r.get("display_name"))
+                    if cand and " " in cand and not is_url_like(cand):
+                        best_display = cand
+                        break
+                if best_display:
+                    c.execute(
+                        """
+                        UPDATE canonical.people
+                        SET name = %s
+                        WHERE id = %s
+                          AND (name IS NULL OR TRIM(name) = '' OR POSITION(' ' IN TRIM(name)) = 0)
+                        """,
+                        (best_display, best_person_id),
+                    )
+
+                ident_ids = [r["id"] for r in owner_idents]
+                c.execute(
+                    """
+                    UPDATE canonical.platform_identities
+                    SET person_id = %s
+                    WHERE id = ANY(%s)
+                      AND (person_id IS NULL OR person_id <> %s)
+                    """,
+                    (best_person_id, ident_ids, best_person_id),
+                )
+                owner_identities_linked += c.rowcount or 0
+
+                obsolete_person_ids = [
+                    pid for pid in set(distinct_person_ids) if pid != best_person_id
+                ]
+                for old_pid in obsolete_person_ids:
+                    c.execute(
+                        "SELECT 1 FROM canonical.platform_identities WHERE person_id = %s LIMIT 1",
+                        (old_pid,),
+                    )
+                    if c.fetchone() is None:
+                        c.execute("DELETE FROM canonical.people WHERE id = %s", (old_pid,))
+                        owner_people_merged += 1
+
+            return {
+                "owner_people_merged": owner_people_merged,
+                "owner_identities_linked": owner_identities_linked,
+            }
+
+        if cur is not None:
+            return _run(cur)
+        with self._cursor() as managed_cur:
+            return _run(managed_cur)
 
     def list_enabled_intents(self) -> list[Intent]:
         with self._cursor() as cur:
@@ -482,6 +643,36 @@ class PostgresEnrichmentRepository:
                 )
                 matched_person = cur.fetchone()
 
+            if matched_person is None and (identity.external_ids or identity.username):
+                conn_lookup_ids = list(
+                    dict.fromkeys(
+                        [
+                            *(identity.external_ids or ()),
+                            *([identity.username] if identity.username else ()),
+                        ]
+                    )
+                )
+                cur.execute(
+                    """
+                    SELECT p.id, p.project_id, p.name
+                    FROM canonical.external_references er
+                    JOIN canonical.platform_connections pc
+                      ON pc.id = er.entity_id
+                    JOIN canonical.platform_identities owner_pi
+                      ON owner_pi.id = pc.account_identity_id
+                    JOIN canonical.people p
+                      ON p.id = owner_pi.person_id
+                    WHERE er.project_id = %s
+                      AND er.platform_id = %s
+                      AND er.entity_type = 'PlatformConnection'
+                      AND er.external_id = ANY(%s)
+                      AND owner_pi.person_id IS NOT NULL
+                    LIMIT 1
+                    """,
+                    (row["project_id"], identity.platform_id, conn_lookup_ids),
+                )
+                matched_person = cur.fetchone()
+
             if matched_person is not None:
                 person = Person(
                     id=matched_person["id"],
@@ -711,6 +902,30 @@ class PostgresEnrichmentRepository:
             for row in cur.fetchall()
         ]
 
+        cur.execute(
+            """
+            SELECT DISTINCT pi_all.id
+            FROM canonical.platform_connections pc
+            LEFT JOIN canonical.platform_identities pi_conn
+              ON pi_conn.id = pc.account_identity_id
+            LEFT JOIN canonical.external_references er
+              ON er.project_id = pc.project_id
+             AND er.platform_id = pc.platform_id
+             AND er.entity_type = 'PlatformConnection'
+             AND er.entity_id = pc.id
+            JOIN canonical.platform_identities pi_all
+              ON pi_all.project_id = pc.project_id
+             AND (
+                pi_all.id = pc.account_identity_id
+                OR (pi_conn.person_id IS NOT NULL AND pi_all.person_id = pi_conn.person_id)
+                OR (er.external_id IS NOT NULL AND pi_all.username = er.external_id)
+             )
+            WHERE pc.project_id = %s
+            """,
+            (conv["project_id"],),
+        )
+        owner_identity_ids = frozenset(r["id"] for r in cur.fetchall() if r.get("id"))
+
         return ConversationContext(
             conversation_id=conv["id"],
             project_id=conv["project_id"],
@@ -720,6 +935,7 @@ class PostgresEnrichmentRepository:
             updated_at=conv["updated_at"],
             participants=participants,
             messages=messages,
+            owner_identity_ids=owner_identity_ids,
         )
 
     def assign_intent(
@@ -977,6 +1193,192 @@ class PostgresEnrichmentRepository:
             self._record_change(cur, change)
             return change
 
+    def record_action_assessment(
+        self,
+        *,
+        conversation_id: str,
+        project_id: str,
+        input_revision: int,
+        action: ActionAssessmentResult,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> EnrichmentChange | None:
+        now = datetime.now(timezone.utc)
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    action_owner,
+                    action_status,
+                    action_summary,
+                    action_evidence_message_id,
+                    last_message_direction,
+                    action_assignment_source
+                FROM enrichment.conversation_assessments
+                WHERE conversation_id = %s
+                """,
+                (conversation_id,),
+            )
+            existing = cur.fetchone()
+            if existing is not None:
+                if (
+                    existing.get("action_assignment_source") == AssignmentSource.HUMAN.value
+                    and source != AssignmentSource.HUMAN
+                ):
+                    return None
+                if (
+                    existing.get("action_owner") == action.action_owner
+                    and existing.get("action_status") == action.action_status
+                    and existing.get("action_summary") == action.action_summary
+                    and existing.get("action_evidence_message_id") == action.action_evidence_message_id
+                    and existing.get("last_message_direction") == action.last_message_direction
+                    and existing.get("action_assignment_source") == source.value
+                ):
+                    return None
+
+            cur.execute(
+                """
+                INSERT INTO enrichment.conversation_assessments (
+                    conversation_id, project_id, is_spam, spam_assignment_source,
+                    input_revision, model_or_rule_version, assessed_at, updated_at,
+                    action_owner, action_status, action_summary, action_evidence_message_id,
+                    action_due_at, last_message_direction, action_assignment_source,
+                    action_confidence, action_updated_at
+                )
+                VALUES (%s, %s, FALSE, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (conversation_id) DO UPDATE SET
+                    action_owner = EXCLUDED.action_owner,
+                    action_status = EXCLUDED.action_status,
+                    action_summary = EXCLUDED.action_summary,
+                    action_evidence_message_id = EXCLUDED.action_evidence_message_id,
+                    action_due_at = EXCLUDED.action_due_at,
+                    last_message_direction = EXCLUDED.last_message_direction,
+                    action_assignment_source = EXCLUDED.action_assignment_source,
+                    action_confidence = EXCLUDED.action_confidence,
+                    action_updated_at = EXCLUDED.action_updated_at,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (
+                    conversation_id,
+                    project_id,
+                    source.value,
+                    input_revision,
+                    model_or_rule_version,
+                    now,
+                    now,
+                    action.action_owner,
+                    action.action_status,
+                    action.action_summary,
+                    action.action_evidence_message_id,
+                    action.action_due_at,
+                    action.last_message_direction,
+                    source.value,
+                    action.confidence,
+                    now,
+                ),
+            )
+            change = EnrichmentChange(
+                entity_type="Conversation",
+                entity_id=conversation_id,
+                enrichment_type="action_assessment",
+                revision=self._next_change_revision(
+                    cur, "Conversation", conversation_id
+                ),
+                input_revision=input_revision,
+                assignment_source=source,
+                project_id=project_id,
+                confidence=action.confidence,
+                model_or_rule_version=model_or_rule_version,
+                evidence=action.action_summary,
+                occurred_at=now,
+            )
+            self._record_change(cur, change)
+            return change
+
+    def merge_duplicate_events(self, *, cur: Any = None) -> dict[str, int]:
+        """Collapse duplicate enrichment.events rows that share a normalized_name within a project."""
+
+        def _run(c: Any) -> dict[str, int]:
+            events_merged = 0
+            c.execute(
+                """
+                SELECT id, project_id, name, organization, location, normalized_name
+                FROM enrichment.events
+                ORDER BY created_at ASC, id ASC
+                """
+            )
+            rows = c.fetchall()
+            canonical_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            for row in rows:
+                canon_name, norm_key, resolved_org = normalize_event_name(
+                    row["name"], row.get("organization")
+                )
+                if not norm_key:
+                    continue
+                if row.get("normalized_name") != norm_key or (
+                    resolved_org and not row.get("organization")
+                ):
+                    c.execute(
+                        """
+                        UPDATE enrichment.events
+                        SET normalized_name = %s,
+                            organization = COALESCE(organization, %s)
+                        WHERE id = %s
+                        """,
+                        (norm_key, resolved_org, row["id"]),
+                    )
+                raw_alias = " ".join((row["name"] or "").split()).strip().lower()
+                group_key = (row["project_id"], norm_key)
+                keeper = canonical_by_key.get(group_key)
+                if keeper is None:
+                    canonical_by_key[group_key] = row
+                    target_id = row["id"]
+                else:
+                    target_id = keeper["id"]
+                    c.execute(
+                        """
+                        INSERT INTO enrichment.conversation_events (
+                            conversation_id, event_id, project_id, assignment_source,
+                            confidence, evidence, input_revision, model_or_rule_version, assigned_at
+                        )
+                        SELECT
+                            conversation_id, %s, project_id, assignment_source,
+                            confidence, evidence, input_revision, model_or_rule_version, assigned_at
+                        FROM enrichment.conversation_events
+                        WHERE event_id = %s
+                        ON CONFLICT (conversation_id, event_id) DO NOTHING
+                        """,
+                        (target_id, row["id"]),
+                    )
+                    c.execute(
+                        "DELETE FROM enrichment.conversation_events WHERE event_id = %s",
+                        (row["id"],),
+                    )
+                    c.execute(
+                        "UPDATE enrichment.event_aliases SET event_id = %s WHERE event_id = %s",
+                        (target_id, row["id"]),
+                    )
+                    c.execute("DELETE FROM enrichment.events WHERE id = %s", (row["id"],))
+                    events_merged += 1
+
+                for alias_val in {raw_alias, norm_key}:
+                    if alias_val:
+                        c.execute(
+                            """
+                            INSERT INTO enrichment.event_aliases (project_id, normalized_alias, event_id)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT (project_id, normalized_alias) DO NOTHING
+                            """,
+                            (row["project_id"], alias_val, target_id),
+                        )
+
+            return {"events_merged": events_merged}
+
+        if cur is not None:
+            return _run(cur)
+        with self._cursor() as managed_cur:
+            return _run(managed_cur)
+
     def record_event_correlation(
         self,
         *,
@@ -988,53 +1390,84 @@ class PostgresEnrichmentRepository:
         model_or_rule_version: str,
     ) -> EnrichmentChange | None:
         now = datetime.now(timezone.utc)
-        event_name = match.name.strip()
-        if not event_name:
+        raw_name = " ".join((match.name or "").split()).strip()
+        canon_name, norm_key, resolved_org = normalize_event_name(
+            raw_name, match.organization
+        )
+        if not canon_name or not norm_key:
             return None
 
+        raw_alias = raw_name.lower()
         with self._cursor() as cur:
             cur.execute(
                 """
-                SELECT id
-                FROM enrichment.events
-                WHERE project_id = %s AND LOWER(TRIM(name)) = LOWER(TRIM(%s))
+                SELECT e.id
+                FROM enrichment.event_aliases ea
+                JOIN enrichment.events e ON e.id = ea.event_id
+                WHERE ea.project_id = %s
+                  AND ea.normalized_alias = ANY(%s)
                 LIMIT 1
                 """,
-                (project_id, event_name),
+                (project_id, [raw_alias, norm_key]),
             )
             ev_row = cur.fetchone()
+            if ev_row is None:
+                cur.execute(
+                    """
+                    SELECT id
+                    FROM enrichment.events
+                    WHERE project_id = %s
+                      AND (normalized_name = %s OR LOWER(TRIM(name)) = ANY(%s))
+                    LIMIT 1
+                    """,
+                    (project_id, norm_key, [raw_alias, norm_key, canon_name.lower()]),
+                )
+                ev_row = cur.fetchone()
+
             if ev_row is not None:
                 event_id = ev_row["id"]
-                if match.organization or match.location:
-                    cur.execute(
-                        """
-                        UPDATE enrichment.events
-                        SET organization = COALESCE(organization, %s),
-                            location = COALESCE(location, %s),
-                            updated_at = %s
-                        WHERE id = %s
-                        """,
-                        (match.organization, match.location, now, event_id),
-                    )
+                cur.execute(
+                    """
+                    UPDATE enrichment.events
+                    SET normalized_name = COALESCE(normalized_name, %s),
+                        organization = COALESCE(organization, %s),
+                        location = COALESCE(location, %s),
+                        updated_at = %s
+                    WHERE id = %s
+                    """,
+                    (norm_key, resolved_org, match.location, now, event_id),
+                )
             else:
                 event_id = str(uuid.uuid4())
                 cur.execute(
                     """
                     INSERT INTO enrichment.events (
-                        id, project_id, name, organization, location, created_at, updated_at
+                        id, project_id, name, normalized_name, organization, location, created_at, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         event_id,
                         project_id,
-                        event_name,
-                        match.organization,
+                        canon_name,
+                        norm_key,
+                        resolved_org,
                         match.location,
                         now,
                         now,
                     ),
                 )
+
+            for alias_val in {raw_alias, norm_key}:
+                if alias_val:
+                    cur.execute(
+                        """
+                        INSERT INTO enrichment.event_aliases (project_id, normalized_alias, event_id)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (project_id, normalized_alias) DO NOTHING
+                        """,
+                        (project_id, alias_val, event_id),
+                    )
 
             cur.execute(
                 """

@@ -22,12 +22,14 @@ from kass_enricher.models import (
     CONVERSATION_ENRICHMENT_PIPELINE,
     DEFAULT_INTENTS,
     PERSON_RESOLUTION_PIPELINE,
+    ActionAssessmentResult,
     ConversationContext,
     EventCorrelationMatch,
     SpamAssessmentResult,
     UnresolvedIdentity,
     is_other_review_intent,
 )
+from kass_enricher.pipelines.event_correlator import normalize_event_name
 
 
 def _normalize_key(value: Optional[str]) -> Optional[str]:
@@ -115,6 +117,17 @@ class EnrichmentRepository(Protocol):
         model_or_rule_version: str,
     ) -> EnrichmentChange | None: ...
 
+    def record_action_assessment(
+        self,
+        *,
+        conversation_id: str,
+        project_id: str,
+        input_revision: int,
+        action: ActionAssessmentResult,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> EnrichmentChange | None: ...
+
     def record_event_correlation(
         self,
         *,
@@ -155,6 +168,7 @@ class InMemoryEnrichmentRepository:
         self.intents: dict[str, Intent] = {}
         self.conversation_intents: dict[str, list[ConversationIntent]] = {}
         self.conversation_assessments: dict[str, ConversationAssessment] = {}
+        self.conversation_actions: dict[str, dict[str, Any]] = {}
         self.events: dict[str, Event] = {}
         self.conversation_events: dict[str, list[ConversationEvent]] = {}
         self.reply_suggestions: dict[str, list[ReplySuggestion]] = {}
@@ -519,6 +533,60 @@ class InMemoryEnrichmentRepository:
             )
         )
 
+    def record_action_assessment(
+        self,
+        *,
+        conversation_id: str,
+        project_id: str,
+        input_revision: int,
+        action: ActionAssessmentResult,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> EnrichmentChange | None:
+        current = self.conversation_actions.get(conversation_id)
+        if current is not None:
+            if (
+                current.get("action_assignment_source") == AssignmentSource.HUMAN.value
+                and source != AssignmentSource.HUMAN
+            ):
+                return None
+            if (
+                current.get("action_owner") == action.action_owner
+                and current.get("action_status") == action.action_status
+                and current.get("action_summary") == action.action_summary
+                and current.get("action_evidence_message_id") == action.action_evidence_message_id
+                and current.get("last_message_direction") == action.last_message_direction
+                and current.get("action_assignment_source") == source.value
+            ):
+                return None
+
+        self.conversation_actions[conversation_id] = {
+            "conversation_id": conversation_id,
+            "project_id": project_id,
+            "action_owner": action.action_owner,
+            "action_status": action.action_status,
+            "action_summary": action.action_summary,
+            "action_evidence_message_id": action.action_evidence_message_id,
+            "action_due_at": action.action_due_at,
+            "last_message_direction": action.last_message_direction,
+            "action_assignment_source": source.value,
+            "action_confidence": action.confidence,
+        }
+        return self._emit(
+            EnrichmentChange(
+                entity_type="Conversation",
+                entity_id=conversation_id,
+                enrichment_type="action_assessment",
+                revision=self._next_rev("Conversation", conversation_id),
+                input_revision=input_revision,
+                assignment_source=source,
+                project_id=project_id,
+                confidence=action.confidence,
+                model_or_rule_version=model_or_rule_version,
+                evidence=action.action_summary,
+            )
+        )
+
     def record_event_correlation(
         self,
         *,
@@ -529,19 +597,23 @@ class InMemoryEnrichmentRepository:
         source: AssignmentSource,
         model_or_rule_version: str,
     ) -> EnrichmentChange | None:
-        normalized_name = match.name.strip().lower()
+        canon_name, norm_key, resolved_org = normalize_event_name(
+            match.name, match.organization
+        )
+        if not canon_name or not norm_key:
+            return None
         event = next(
             (
                 ev
                 for ev in self.events.values()
-                if ev.name.strip().lower() == normalized_name
+                if normalize_event_name(ev.name, ev.organization)[1] == norm_key
             ),
             None,
         )
         if event is None:
             event = Event(
-                name=match.name.strip(),
-                organization=match.organization,
+                name=canon_name,
+                organization=resolved_org,
                 location=match.location,
             )
             self.events[event.id] = event

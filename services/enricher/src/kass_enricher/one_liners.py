@@ -79,27 +79,51 @@ class ConversationOneLinerRecord:
     intents: tuple[ConversationIntentDetail, ...] = ()
     intent_descriptions: tuple[str, ...] = ()
     intent_llm_descriptions: tuple[str, ...] = ()
+    thread_external_id: Optional[str] = None
+    thread_external_namespace: Optional[str] = None
+    recipient_person_id: Optional[str] = None
+    recipient_identity_id: Optional[str] = None
+    initial_message_id: Optional[str] = None
+    latest_message_id: Optional[str] = None
+    intent_evidence: tuple[str, ...] = ()
+    action_owner: str = "none"
+    action_status: str = "no_action"
+    action_summary: Optional[str] = None
+    action_evidence_message_id: Optional[str] = None
+    last_message_direction: str = "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "conversation_id": self.conversation_id,
             "project_id": self.project_id,
+            "thread_external_id": self.thread_external_id,
+            "thread_external_namespace": self.thread_external_namespace,
             "subject": self.subject,
             "recipient_name": self.recipient_name,
             "recipient_linkedin_url": self.recipient_linkedin_url,
+            "recipient_person_id": self.recipient_person_id,
+            "recipient_identity_id": self.recipient_identity_id,
             "intent_ids": list(self.intent_ids),
             "intent_names": list(self.intent_names),
             "intent_descriptions": list(self.intent_descriptions),
             "intent_llm_descriptions": list(self.intent_llm_descriptions),
+            "intent_evidence": list(self.intent_evidence),
             "intents": [i.to_dict() for i in self.intents],
             "event_names": list(self.event_names),
             "is_spam": self.is_spam,
             "initial_contact_date": self.initial_contact_date,
+            "initial_message_id": self.initial_message_id,
             "latest_message_date": self.latest_message_date,
+            "latest_message_id": self.latest_message_id,
             "days_since_latest": self.days_since_latest,
             "last_message_from": self.last_message_from,
+            "last_message_direction": self.last_message_direction,
             "message_count": self.message_count,
             "context_label": self.context_label,
+            "action_owner": self.action_owner,
+            "action_status": self.action_status,
+            "action_summary": self.action_summary,
+            "action_evidence_message_id": self.action_evidence_message_id,
             "stale_with_open_agenda": self.stale_with_open_agenda,
             "open_agenda_note": self.open_agenda_note,
             "summary": self.summary,
@@ -111,12 +135,48 @@ class ConversationOneLinerRecord:
 class ConversationOneLinerInput:
     ctx: ConversationContext
     account_identity_ids: set[str] = field(default_factory=set)
+    account_person_ids: set[str] = field(default_factory=set)
+    account_handles: set[str] = field(default_factory=set)
+    account_names: set[str] = field(default_factory=set)
+    thread_external_id: Optional[str] = None
+    thread_external_namespace: Optional[str] = None
     intent_ids: tuple[str, ...] = ()
     intent_names: tuple[str, ...] = ()
     intents: tuple[ConversationIntentDetail, ...] = ()
     event_names: tuple[str, ...] = ()
     is_spam: bool = False
     spam_reason: Optional[str] = None
+    action_owner: Optional[str] = None
+    action_status: Optional[str] = None
+    action_summary: Optional[str] = None
+    action_evidence_message_id: Optional[str] = None
+    last_message_direction: Optional[str] = None
+
+
+def _normalize_handle(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    norm = normalize_linkedin_profile_url(value)
+    if norm and ("://" in norm or "/" in value):
+        return norm.lower().rstrip("/")
+    cleaned = value.strip().lower().rstrip("/")
+    return cleaned or None
+
+
+def _is_owner_participant(
+    participant: ConversationParticipantRecord, item: ConversationOneLinerInput
+) -> bool:
+    if participant.identity_id in item.account_identity_ids:
+        return True
+    if participant.person_id and participant.person_id in item.account_person_ids:
+        return True
+    norm_url = _normalize_handle(participant.profile_url)
+    if norm_url and norm_url in item.account_handles:
+        return True
+    norm_vanity = _normalize_handle(participant.vanity_name)
+    if norm_vanity and norm_vanity in item.account_handles:
+        return True
+    return False
 
 
 def _build_linkedin_url(participant: ConversationParticipantRecord) -> Optional[str]:
@@ -132,19 +192,18 @@ def _build_linkedin_url(participant: ConversationParticipantRecord) -> Optional[
 
 def _resolve_recipient_record(
     item: ConversationOneLinerInput,
-) -> tuple[str, Optional[str], Optional[str]]:
-    """Select (recipient_name, recipient_url, recipient_identity_id)."""
+) -> tuple[str, Optional[str], Optional[str], Optional[str]]:
+    """Select (recipient_name, recipient_url, recipient_identity_id, recipient_person_id)."""
     candidates = [
         p
         for p in item.ctx.participants
-        if p.identity_id not in item.account_identity_ids
-        and p.identity_type == "person"
+        if not _is_owner_participant(p, item) and p.identity_type == "person"
     ]
     if not candidates:
         candidates = [
             p
             for p in item.ctx.participants
-            if p.identity_id not in item.account_identity_ids
+            if not _is_owner_participant(p, item)
         ]
 
     clean_subject = sanitize_display_name(item.ctx.subject)
@@ -164,23 +223,52 @@ def _resolve_recipient_record(
             profile_url=chosen.profile_url,
             fallback_id=clean_subject or chosen.identity_id,
         )
-        return name, _build_linkedin_url(chosen), chosen.identity_id
+        return name, _build_linkedin_url(chosen), chosen.identity_id, chosen.person_id
 
-    return clean_subject or "Unknown Recipient", None, None
+    # Fallback: scan message authors for a non-owner sender before falling back to subject
+    for msg in item.ctx.messages:
+        if msg.author_identity_id and msg.author_identity_id in item.account_identity_ids:
+            continue
+        norm_url = _normalize_handle(msg.author_profile_url)
+        norm_vanity = _normalize_handle(msg.author_vanity_name)
+        if (norm_url and norm_url in item.account_handles) or (
+            norm_vanity and norm_vanity in item.account_handles
+        ):
+            continue
+        author_name = sanitize_display_name(msg.author_display_name)
+        if author_name and author_name.lower() in item.account_names:
+            continue
+        if author_name or norm_url or norm_vanity:
+            url = normalize_linkedin_profile_url(msg.author_profile_url) or (
+                normalize_linkedin_profile_url(f"https://www.linkedin.com/in/{msg.author_vanity_name.strip()}")
+                if msg.author_vanity_name
+                else None
+            )
+            name = best_person_display_name(
+                display_name=msg.author_display_name,
+                vanity_name=msg.author_vanity_name,
+                profile_url=msg.author_profile_url,
+                fallback_id=clean_subject or msg.author_identity_id or "Unknown Recipient",
+            )
+            return name, url, msg.author_identity_id, None
+
+    if clean_subject and clean_subject.lower() not in item.account_names:
+        return clean_subject, None, None, None
+    return "Unknown Recipient", None, None, None
 
 
 def resolve_recipient(item: ConversationOneLinerInput) -> tuple[str, Optional[str]]:
     """Select the primary external recipient name and LinkedIn profile URL."""
-    name, url, _ = _resolve_recipient_record(item)
+    name, url, _, _ = _resolve_recipient_record(item)
     return name, url
 
 
-def extract_message_dates(
+def extract_message_dates_with_provenance(
     ctx: ConversationContext, *, now_utc: Optional[datetime] = None
-) -> tuple[str, str, int]:
-    """Return (initial_contact_date, latest_message_date, days_since_latest), recovering dates from relative_timestamp."""
+) -> tuple[str, str, int, Optional[str], Optional[str]]:
+    """Return (initial_contact_date, latest_message_date, days_since_latest, initial_message_id, latest_message_id)."""
     ref_now = now_utc or datetime.now(timezone.utc)
-    resolved_dts: list[datetime] = []
+    resolved_entries: list[tuple[datetime, str]] = []
 
     for msg in ctx.messages:
         msg_dt = msg.created_at
@@ -198,21 +286,39 @@ def extract_message_dates(
                 msg_dt = parsed_rel
 
         if msg_dt is not None:
-            resolved_dts.append(msg_dt)
+            resolved_entries.append((msg_dt, msg.id))
 
-    if resolved_dts:
-        first_dt = min(resolved_dts)
-        last_dt = max(resolved_dts)
+    if resolved_entries:
+        first_dt, first_msg_id = min(resolved_entries, key=lambda pair: (pair[0], pair[1]))
+        last_dt, last_msg_id = max(resolved_entries, key=lambda pair: (pair[0], pair[1]))
     else:
         first_dt = ctx.updated_at
         last_dt = ctx.updated_at
+        first_msg_id = None
+        last_msg_id = None
         if first_dt.tzinfo is None:
             first_dt = first_dt.replace(tzinfo=timezone.utc)
         if last_dt.tzinfo is None:
             last_dt = last_dt.replace(tzinfo=timezone.utc)
 
     days_since = max(0, (ref_now.date() - last_dt.date()).days)
-    return first_dt.strftime("%Y-%m-%d"), last_dt.strftime("%Y-%m-%d"), days_since
+    return (
+        first_dt.strftime("%Y-%m-%d"),
+        last_dt.strftime("%Y-%m-%d"),
+        days_since,
+        first_msg_id,
+        last_msg_id,
+    )
+
+
+def extract_message_dates(
+    ctx: ConversationContext, *, now_utc: Optional[datetime] = None
+) -> tuple[str, str, int]:
+    """Return (initial_contact_date, latest_message_date, days_since_latest), recovering dates from relative_timestamp."""
+    initial_date, latest_date, days_since, _, _ = extract_message_dates_with_provenance(
+        ctx, now_utc=now_utc
+    )
+    return initial_date, latest_date, days_since
 
 
 def determine_last_message_from(
@@ -223,6 +329,12 @@ def determine_last_message_from(
     last_msg = item.ctx.messages[-1]
     author_id = last_msg.author_identity_id
     if author_id and author_id in item.account_identity_ids:
+        return "Owner (outbound)"
+    norm_url = _normalize_handle(last_msg.author_profile_url)
+    norm_vanity = _normalize_handle(last_msg.author_vanity_name)
+    if (norm_url and norm_url in item.account_handles) or (
+        norm_vanity and norm_vanity in item.account_handles
+    ):
         return "Owner (outbound)"
     if recipient_identity_id and author_id == recipient_identity_id:
         return "Recipient (inbound)"
@@ -292,17 +404,29 @@ def format_one_liner_string(
     stale_with_open_agenda: bool,
     open_agenda_note: str,
     summary: str,
+    conversation_id: Optional[str] = None,
+    thread_external_id: Optional[str] = None,
+    initial_message_id: Optional[str] = None,
+    latest_message_id: Optional[str] = None,
 ) -> str:
     url_part = recipient_url or "N/A"
     stale_flag = "Yes" if stale_with_open_agenda else "No"
     clean_note = " ".join(open_agenda_note.split()).strip()
     clean_summary = clean_summary_text(summary)
     stale_text = f"{stale_flag} ({clean_note})" if clean_note else stale_flag
+    ref_parts: list[str] = []
+    if conversation_id:
+        ref_parts.append(f"conv={conversation_id}")
+    if thread_external_id:
+        ref_parts.append(f"thread={thread_external_id}")
+    if initial_message_id or latest_message_id:
+        ref_parts.append(f"msgs={initial_message_id or '?'}..{latest_message_id or '?'}")
+    ref_segment = f" | Ref: {' '.join(ref_parts)}" if ref_parts else ""
     return (
         f"[{project_id}] {recipient_name} ({url_part}) | "
         f"Context: {context_label} | "
         f"Initial: {initial_date} | Latest: {latest_date} | "
-        f"Stale Open Agenda: {stale_text} | {clean_summary}"
+        f"Stale Open Agenda: {stale_text} | {clean_summary}{ref_segment}"
     )
 
 
@@ -339,7 +463,12 @@ def fetch_conversations_for_one_liners(
             SELECT
                 c.id,
                 COALESCE(ca.is_spam, FALSE) AS is_spam,
-                ca.spam_reason
+                ca.spam_reason,
+                ca.action_owner,
+                ca.action_status,
+                ca.action_summary,
+                ca.action_evidence_message_id,
+                ca.last_message_direction
             FROM canonical.conversations c
             LEFT JOIN enrichment.conversation_assessments ca
               ON ca.conversation_id = c.id
@@ -359,15 +488,109 @@ def fetch_conversations_for_one_liners(
             return []
 
         cur.execute(
-            "SELECT project_id, account_identity_id FROM canonical.platform_connections"
+            """
+            SELECT
+                pc.project_id,
+                pc.platform_id,
+                pc.account_identity_id,
+                er.external_id AS conn_external_id,
+                pi.person_id AS acct_person_id,
+                pi.display_name AS acct_display_name,
+                pi.vanity_name AS acct_vanity_name,
+                pi.profile_url AS acct_profile_url,
+                p.name AS acct_person_name
+            FROM canonical.platform_connections pc
+            LEFT JOIN canonical.platform_identities pi
+              ON pi.id = pc.account_identity_id
+            LEFT JOIN canonical.people p
+              ON p.id = pi.person_id
+            LEFT JOIN canonical.external_references er
+              ON er.project_id = pc.project_id
+             AND er.platform_id = pc.platform_id
+             AND er.entity_type = 'PlatformConnection'
+             AND er.entity_id = pc.id
+            """
         )
         acct_by_project: dict[str, set[str]] = {}
+        acct_people_by_project: dict[str, set[str]] = {}
+        acct_handles_by_project: dict[str, set[str]] = {}
+        acct_names_by_project: dict[str, set[str]] = {}
+        conn_ext_ids_by_project: dict[str, set[str]] = {}
         for conn_row in cur.fetchall():
-            acct_by_project.setdefault(conn_row["project_id"], set()).add(
-                conn_row["account_identity_id"]
+            proj = conn_row["project_id"]
+            acct_by_project.setdefault(proj, set()).add(conn_row["account_identity_id"])
+            if conn_row.get("acct_person_id"):
+                acct_people_by_project.setdefault(proj, set()).add(conn_row["acct_person_id"])
+            for raw_handle in (
+                conn_row.get("acct_profile_url"),
+                conn_row.get("acct_vanity_name"),
+                conn_row.get("conn_external_id"),
+            ):
+                norm = _normalize_handle(raw_handle)
+                if norm:
+                    acct_handles_by_project.setdefault(proj, set()).add(norm)
+            if conn_row.get("conn_external_id"):
+                conn_ext_ids_by_project.setdefault(proj, set()).add(conn_row["conn_external_id"])
+                norm_conn_url = _normalize_handle(
+                    f"https://www.linkedin.com/in/{conn_row['conn_external_id']}"
+                )
+                if norm_conn_url:
+                    acct_handles_by_project.setdefault(proj, set()).add(norm_conn_url)
+            for raw_name in (conn_row.get("acct_display_name"), conn_row.get("acct_person_name")):
+                clean_n = sanitize_display_name(raw_name)
+                if clean_n:
+                    acct_names_by_project.setdefault(proj, set()).add(clean_n.lower())
+
+        # Expand owner identity sets with any secondary platform_identities sharing owner person_id or conn_external_id
+        for proj in list(acct_by_project.keys()):
+            p_ids = list(acct_people_by_project.get(proj, set()))
+            ext_ids = list(conn_ext_ids_by_project.get(proj, set()))
+            if not p_ids and not ext_ids:
+                continue
+            cur.execute(
+                """
+                SELECT id, person_id, display_name, vanity_name, profile_url
+                FROM canonical.platform_identities
+                WHERE project_id = %s
+                  AND (
+                    person_id = ANY(%s)
+                    OR username = ANY(%s)
+                  )
+                """,
+                (proj, p_ids or [""], ext_ids or [""]),
             )
+            for srow in cur.fetchall():
+                acct_by_project.setdefault(proj, set()).add(srow["id"])
+                if srow.get("person_id"):
+                    acct_people_by_project.setdefault(proj, set()).add(srow["person_id"])
+                for raw_handle in (srow.get("profile_url"), srow.get("vanity_name")):
+                    norm = _normalize_handle(raw_handle)
+                    if norm:
+                        acct_handles_by_project.setdefault(proj, set()).add(norm)
+                clean_n = sanitize_display_name(srow.get("display_name"))
+                if clean_n:
+                    acct_names_by_project.setdefault(proj, set()).add(clean_n.lower())
 
         conv_ids = [r["id"] for r in rows]
+
+        cur.execute(
+            """
+            SELECT entity_id AS conversation_id, external_namespace, external_id
+            FROM canonical.external_references
+            WHERE entity_type = 'Conversation'
+              AND entity_id = ANY(%s)
+            ORDER BY last_synced_at DESC, external_namespace ASC
+            """,
+            (conv_ids,),
+        )
+        thread_ref_by_conv: dict[str, tuple[str, str]] = {}
+        for tref in cur.fetchall():
+            cid_ref = tref["conversation_id"]
+            if cid_ref not in thread_ref_by_conv:
+                thread_ref_by_conv[cid_ref] = (
+                    tref["external_namespace"],
+                    tref["external_id"],
+                )
 
         cur.execute(
             """
@@ -423,16 +646,27 @@ def fetch_conversations_for_one_liners(
             if ctx is None:
                 continue
             conv_intents = tuple(intents_by_conv.get(cid, []))
+            thread_ns, thread_ext_id = thread_ref_by_conv.get(cid, (None, None))
             items.append(
                 ConversationOneLinerInput(
                     ctx=ctx,
                     account_identity_ids=acct_by_project.get(ctx.project_id, set()),
+                    account_person_ids=acct_people_by_project.get(ctx.project_id, set()),
+                    account_handles=acct_handles_by_project.get(ctx.project_id, set()),
+                    account_names=acct_names_by_project.get(ctx.project_id, set()),
+                    thread_external_id=thread_ext_id,
+                    thread_external_namespace=thread_ns,
                     intent_ids=tuple(d.intent_id for d in conv_intents),
                     intent_names=tuple(d.name for d in conv_intents),
                     intents=conv_intents,
                     event_names=tuple(events_by_conv.get(cid, [])),
                     is_spam=bool(r["is_spam"]),
                     spam_reason=r["spam_reason"],
+                    action_owner=r.get("action_owner"),
+                    action_status=r.get("action_status"),
+                    action_summary=r.get("action_summary"),
+                    action_evidence_message_id=r.get("action_evidence_message_id"),
+                    last_message_direction=r.get("last_message_direction"),
                 )
             )
     return items
@@ -490,8 +724,8 @@ class OpenAIOneLinerGenerator:
         now_utc: Optional[datetime] = None,
     ) -> ConversationOneLinerRecord:
         ref_now = now_utc or datetime.now(timezone.utc)
-        recipient_name, recipient_url, recipient_id = _resolve_recipient_record(item)
-        initial_date, latest_date, days_since = extract_message_dates(
+        recipient_name, recipient_url, recipient_id, recipient_person_id = _resolve_recipient_record(item)
+        initial_date, latest_date, days_since, initial_msg_id, latest_msg_id = extract_message_dates_with_provenance(
             item.ctx, now_utc=ref_now
         )
         last_from = determine_last_message_from(item, recipient_id)
@@ -519,6 +753,31 @@ class OpenAIOneLinerGenerator:
             )
 
         summary = clean_summary_text(summary)
+        action_owner = item.action_owner or (
+            "none" if item.is_spam else ("owner" if stale_open else "none")
+        )
+        action_status = item.action_status or (
+            "no_action"
+            if item.is_spam
+            else ("awaiting_our_reply" if stale_open else "no_action")
+        )
+        action_summary = item.action_summary or open_note
+        last_dir = item.last_message_direction or (
+            "outbound"
+            if last_from.startswith("Owner")
+            else ("inbound" if last_from.startswith("Recipient") else "unknown")
+        )
+        if item.action_owner is not None and item.action_status is not None:
+            stale_open = (
+                action_owner in ("owner", "staff")
+                and action_status == "awaiting_our_reply"
+                and days_since >= self.stale_days
+            )
+            open_note = (
+                f"{action_owner}:{action_status}"
+                if not item.action_summary
+                else f"{action_owner}:{action_status} - {item.action_summary}"
+            )
         details = resolve_intent_details(item)
         intent_ids = tuple(d.intent_id for d in details) or item.intent_ids
         intent_names = tuple(d.name for d in details) or item.intent_names
@@ -532,6 +791,11 @@ class OpenAIOneLinerGenerator:
             for d in details
             if (d.llm_description or "").strip()
         )
+        intent_evidence = tuple(
+            " ".join((d.evidence or "").split()).strip()
+            for d in details
+            if (d.evidence or "").strip()
+        )
         one_liner = format_one_liner_string(
             project_id=item.ctx.project_id,
             recipient_name=recipient_name,
@@ -542,26 +806,42 @@ class OpenAIOneLinerGenerator:
             stale_with_open_agenda=stale_open,
             open_agenda_note=open_note,
             summary=summary,
+            conversation_id=item.ctx.conversation_id,
+            thread_external_id=item.thread_external_id,
+            initial_message_id=initial_msg_id,
+            latest_message_id=latest_msg_id,
         )
         return ConversationOneLinerRecord(
             conversation_id=item.ctx.conversation_id,
             project_id=item.ctx.project_id,
+            thread_external_id=item.thread_external_id,
+            thread_external_namespace=item.thread_external_namespace,
             subject=item.ctx.subject,
             recipient_name=recipient_name,
             recipient_linkedin_url=recipient_url,
+            recipient_person_id=recipient_person_id,
+            recipient_identity_id=recipient_id,
             intent_ids=intent_ids,
             intent_names=intent_names,
             intents=details,
             intent_descriptions=intent_descriptions,
             intent_llm_descriptions=intent_llm_descriptions,
+            intent_evidence=intent_evidence,
             event_names=item.event_names,
             is_spam=item.is_spam,
             initial_contact_date=initial_date,
+            initial_message_id=initial_msg_id,
             latest_message_date=latest_date,
+            latest_message_id=latest_msg_id,
             days_since_latest=days_since,
             last_message_from=last_from,
+            last_message_direction=last_dir,
             message_count=len(item.ctx.messages),
             context_label=context_label,
+            action_owner=action_owner,
+            action_status=action_status,
+            action_summary=action_summary,
+            action_evidence_message_id=item.action_evidence_message_id,
             stale_with_open_agenda=stale_open,
             open_agenda_note=open_note,
             summary=summary,

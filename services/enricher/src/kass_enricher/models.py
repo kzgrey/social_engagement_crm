@@ -132,6 +132,7 @@ DEFAULT_INTENTS: tuple[tuple[str, str, str], ...] = (
     ("endorsement_request.linkedin_recommendation", "LinkedIn recommendation", "Requests a written recommendation on LinkedIn."),
     ("endorsement_request.public_statement", "Public statement of support", "Seeks public support for a position, person, or initiative."),
     ("endorsement_request.social_amplification", "Social media promotion", "Asks the recipient to share or promote an existing post."),
+    ("endorsement_request.reader_book_review", "Reader book review", "Asks the recipient or readers to post a book review or rating on Amazon, Goodreads, or a retail platform."),
     ("introduction_request.investor_introduction", "Investor introduction", "Requests an introduction to a potential investor."),
     ("introduction_request.executive_introduction", "Executive introduction", "Requests access to a business leader or decision-maker."),
     ("introduction_request.media_introduction", "Media introduction", "Requests an introduction to a journalist, producer, or host."),
@@ -275,6 +276,7 @@ class ConversationContext:
     updated_at: datetime
     participants: list[ConversationParticipantRecord] = field(default_factory=list)
     messages: list[ConversationMessageRecord] = field(default_factory=list)
+    owner_identity_ids: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def latest_source_updated_at(self) -> datetime:
@@ -336,6 +338,27 @@ class SpamAssessmentResult:
     is_spam: bool
     confidence: Optional[float] = None
     reason: Optional[str] = None
+
+
+VALID_ACTION_OWNERS = ("owner", "correspondent", "staff", "external", "none")
+VALID_ACTION_STATUSES = (
+    "awaiting_our_reply",
+    "awaiting_their_reply",
+    "scheduled",
+    "completed",
+    "no_action",
+)
+
+
+@dataclass(frozen=True)
+class ActionAssessmentResult:
+    action_owner: str = "none"
+    action_status: str = "no_action"
+    action_summary: Optional[str] = None
+    action_evidence_message_id: Optional[str] = None
+    action_due_at: Optional[datetime] = None
+    last_message_direction: str = "unknown"
+    confidence: Optional[float] = None
 
 
 @dataclass(frozen=True)

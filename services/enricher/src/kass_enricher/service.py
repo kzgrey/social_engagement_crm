@@ -18,6 +18,7 @@ from kass_enricher.openai_client import (
     OpenAIConversationAnalysis,
     OpenAIConversationAnalyzer,
 )
+from kass_enricher.pipelines.action_classifier import ActionClassifier
 from kass_enricher.pipelines.event_correlator import EventCorrelator
 from kass_enricher.pipelines.intent_classifier import IntentClassifier, RULE_MODEL_VERSION
 from kass_enricher.pipelines.person_resolver import (
@@ -40,6 +41,7 @@ class EnricherService:
         person_resolver: Optional[PersonResolver] = None,
         event_correlator: Optional[EventCorrelator] = None,
         reply_suggester: Optional[ReplySuggester] = None,
+        action_classifier: Optional[ActionClassifier] = None,
     ) -> None:
         self.repository = repository
         self.openai_analyzer = openai_analyzer
@@ -47,6 +49,7 @@ class EnricherService:
         self.person_resolver = person_resolver or PersonResolver()
         self.event_correlator = event_correlator or EventCorrelator()
         self.reply_suggester = reply_suggester or ReplySuggester()
+        self.action_classifier = action_classifier or ActionClassifier()
 
     @classmethod
     def from_env(cls, repository: EnrichmentRepository) -> EnricherService:
@@ -154,6 +157,25 @@ class EnricherService:
             )
             if spam_change is not None:
                 emitted.append(spam_change)
+
+            action_out = self.action_classifier.classify(
+                ctx,
+                spam=classification.spam,
+                ai_action=ai_analysis.action if ai_analysis is not None else None,
+                ai_model=ai_analysis.model if ai_analysis is not None else None,
+            )
+            record_action_fn = getattr(self.repository, "record_action_assessment", None)
+            if callable(record_action_fn):
+                action_change = record_action_fn(
+                    conversation_id=ctx.conversation_id,
+                    project_id=ctx.project_id,
+                    input_revision=ctx.revision,
+                    action=action_out.action,
+                    source=action_out.assignment_source,
+                    model_or_rule_version=action_out.model_or_rule_version,
+                )
+                if action_change is not None:
+                    emitted.append(action_change)
 
             event_result = self.event_correlator.correlate(ctx, ai_analysis=ai_analysis)
             for ev in event_result.events:

@@ -68,8 +68,8 @@ def _render_markdown(records: list[ConversationOneLinerRecord]) -> str:
         "- **By Intent:** "
         + ", ".join(f"{k}: {v}" for k, v in intent_counts.most_common()),
         "",
-        "| Recipient | LinkedIn | Context | Initial | Latest | Stale Open Agenda | Summary |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| Recipient | LinkedIn | Context | Initial | Latest | Action Owner | Action Status | Stale (Our Action) | Summary |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in records:
         link_cell = (
@@ -82,7 +82,8 @@ def _render_markdown(records: list[ConversationOneLinerRecord]) -> str:
         context_cell = r.context_label.replace("|", "/")
         lines.append(
             f"| {r.recipient_name.replace('|', '/')} | {link_cell} | {context_cell} | "
-            f"{r.initial_contact_date} | {r.latest_message_date} | {stale_cell.replace('|', '/')} | {summary_cell} |"
+            f"{r.initial_contact_date} | {r.latest_message_date} | {r.action_owner} | {r.action_status} | "
+            f"{stale_cell.replace('|', '/')} | {summary_cell} |"
         )
     return "\n".join(lines)
 
@@ -99,20 +100,30 @@ def render_records(records: list[ConversationOneLinerRecord], fmt: str) -> str:
             [
                 "project_id",
                 "conversation_id",
+                "thread_external_id",
                 "recipient_name",
                 "recipient_linkedin_url",
+                "recipient_person_id",
                 "context",
                 "intent_ids",
                 "intents",
                 "intent_descriptions",
                 "intent_llm_descriptions",
+                "intent_evidence",
                 "events",
                 "is_spam",
                 "initial_contact_date",
+                "initial_message_id",
                 "latest_message_date",
+                "latest_message_id",
                 "days_since_latest",
                 "last_message_from",
+                "last_message_direction",
                 "message_count",
+                "action_owner",
+                "action_status",
+                "action_summary",
+                "action_evidence_message_id",
                 "stale_with_open_agenda",
                 "open_agenda_note",
                 "summary",
@@ -124,20 +135,30 @@ def render_records(records: list[ConversationOneLinerRecord], fmt: str) -> str:
                 [
                     r.project_id,
                     r.conversation_id,
+                    r.thread_external_id or "",
                     r.recipient_name,
                     r.recipient_linkedin_url or "",
+                    r.recipient_person_id or "",
                     r.context_label,
                     ", ".join(r.intent_ids),
                     ", ".join(r.intent_names),
                     "; ".join(r.intent_descriptions),
                     "; ".join(r.intent_llm_descriptions),
+                    "; ".join(r.intent_evidence),
                     ", ".join(r.event_names),
                     str(r.is_spam).lower(),
                     r.initial_contact_date,
+                    r.initial_message_id or "",
                     r.latest_message_date,
+                    r.latest_message_id or "",
                     r.days_since_latest,
                     r.last_message_from,
+                    r.last_message_direction,
                     r.message_count,
+                    r.action_owner,
+                    r.action_status,
+                    r.action_summary or "",
+                    r.action_evidence_message_id or "",
                     str(r.stale_with_open_agenda).lower(),
                     r.open_agenda_note,
                     r.summary,
@@ -168,6 +189,11 @@ def main(argv: list[str] | None = None) -> int:
         "--project",
         default="",
         help="Optional project_id filter (e.g., ZackKass_LinkedIn)",
+    )
+    parser.add_argument(
+        "--all-projects",
+        action="store_true",
+        help="Explicitly allow exporting conversations across all project_id values when multiple projects exist",
     )
     parser.add_argument(
         "--conversation-id",
@@ -248,10 +274,24 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     repo = PostgresEnrichmentRepository(args.database_url)
+    project_filter = args.project.strip() or None
+    conv_filter = args.conversation_id.strip() or None
+    if not project_filter and not conv_filter and not args.all_projects:
+        with repo._cursor() as cur:  # noqa: SLF001
+            cur.execute("SELECT DISTINCT project_id FROM canonical.conversations ORDER BY project_id ASC")
+            found_projects = [r["project_id"] for r in cur.fetchall()]
+        if len(found_projects) > 1:
+            print(
+                f"Error: Multiple projects found in database ({', '.join(found_projects)}). "
+                "Pass --project <PROJECT_ID> to isolate one account, or --all-projects to include all.",
+                file=sys.stderr,
+            )
+            return 2
+
     items = fetch_conversations_for_one_liners(
         repo,
-        project_id=args.project.strip() or None,
-        conversation_id=args.conversation_id.strip() or None,
+        project_id=project_filter,
+        conversation_id=conv_filter,
         exclude_spam=args.exclude_spam,
         limit=args.limit,
     )

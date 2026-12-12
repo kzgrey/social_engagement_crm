@@ -1646,12 +1646,24 @@ class LinkedInNormalizer:
                 non_iter_id = _as_opt_str(
                     _find_first_prop(elem, ("currentUserNonIterableProfileId",), record_table)
                 )
-                self_identity = register_identity(
-                    _extract_identity_from_subtree(elem, record_table)
-                )
+                conn_id = viewer_id or non_iter_id
+                raw_self = _extract_identity_from_subtree(elem, record_table)
+                if raw_self is not None and conn_id and not raw_self.native_profile_id:
+                    raw_self = NormalizedIdentity(
+                        external_id=raw_self.external_id,
+                        external_namespace=raw_self.external_namespace,
+                        identity_type=raw_self.identity_type,
+                        native_profile_id=conn_id,
+                        entity_urn=raw_self.entity_urn,
+                        vanity_name=raw_self.vanity_name,
+                        display_name=raw_self.display_name,
+                        profile_url=raw_self.profile_url,
+                        image_url=raw_self.image_url,
+                        description=raw_self.description,
+                    )
+                self_identity = register_identity(raw_self)
                 if vn == "identity-self-profile" and self_identity is not None:
                     self_profile_identity = self_identity
-                conn_id = viewer_id or non_iter_id
                 if conn_id and conn_id not in connections:
                     connections[conn_id] = NormalizedConnection(
                         platform_id="linkedin",

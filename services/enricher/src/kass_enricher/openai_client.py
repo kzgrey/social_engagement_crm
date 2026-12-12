@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -12,6 +13,9 @@ import httpx
 
 from kass_canonical import Intent
 from kass_enricher.models import (
+    VALID_ACTION_OWNERS,
+    VALID_ACTION_STATUSES,
+    ActionAssessmentResult,
     ConversationContext,
     EventCorrelationMatch,
     IntentMatch,
@@ -286,6 +290,7 @@ class OpenAIConversationAnalysis:
     reply_draft: str
     reply_rationale: Optional[str]
     model: str
+    action: Optional[ActionAssessmentResult] = None
     raw_payload: dict[str, Any] = field(default_factory=dict)
 
 
@@ -339,7 +344,29 @@ class OpenAIConversationAnalyzer:
             f"- {intent.id}: {intent.name} — {intent.description}"
             for intent in enabled_intents
         )
-        transcript = ctx.format_transcript()
+        if ctx.messages:
+            indexed_lines: list[str] = []
+            if ctx.subject:
+                indexed_lines.append(f"Subject: {ctx.subject}")
+            for idx, msg in enumerate(ctx.messages):
+                role_tag = (
+                    "OWNER"
+                    if (ctx.owner_identity_ids and msg.author_identity_id in ctx.owner_identity_ids)
+                    else "CORRESPONDENT"
+                )
+                author = (
+                    msg.author_display_name
+                    or msg.author_vanity_name
+                    or msg.author_identity_id
+                    or "Unknown"
+                )
+                ts = f" [{msg.relative_timestamp}]" if msg.relative_timestamp else ""
+                indexed_lines.append(f"[{idx}] ({role_tag}) {author}{ts}: {msg.content}")
+            transcript = "\n".join(indexed_lines).strip()
+            if len(transcript) > 12000:
+                transcript = transcript[-12000:]
+        else:
+            transcript = ctx.format_transcript()
         if not transcript:
             transcript = "(empty conversation transcript; no message body captured yet)"
 
@@ -350,22 +377,30 @@ class OpenAIConversationAnalyzer:
             f"{vocab_lines}\n\n"
             "Important rules:\n"
             "1. Prefer the most specific `category.subcategory` intent ID whenever a subcategory fits rather than the broad top-level category.\n"
-            "2. Treat spam/unsolicited commercial blasts as a META concept in the 'spam' object (`is_spam`, `confidence`, `reason`), "
-            "separate from topical intents.\n"
+            "2. Spam rubric (orthogonal META concept in `spam`):\n"
+            "   - Set `is_spam=true` for unsolicited cold B2B sales pitches, SaaS product demos, lead-gen/appointment-setting offers, agency pitches, automated sequence follow-ups, or irrelevant blasts with no warm intro or prior relationship (still assign the matching `vendor_pitch.*` intent).\n"
+            "   - Set `is_spam=false` for genuine inbound speaking/media/advisory/book/consulting inquiries, warm mutual introductions, event attendee follow-ups, or threads where the OWNER replied positively.\n"
             "3. Assign multiple topical intents when a conversation covers more than one topic.\n"
             "4. Whenever `intent_id` is `other_review` or starts with `other_review.` "
             "(`other_review.ambiguous`, `other_review.multi_topic`, `other_review.unclassified`), "
             "you MUST include a concise 1-2 sentence `llm_description` explaining what the sender appears to be asking or why staff review is needed. "
             "For all other intent IDs, set `llm_description` to null.\n"
-            "5. Extract concrete named conferences, events, summits, or speaking organizations if mentioned.\n"
-            "6. Always draft a short suggested reply (`reply.draft_text`) even if `is_spam` is true "
-            "(for spam, suggest a brief polite decline or minimal acknowledgement and note it in `reply.rationale`).\n"
-            f"7. Reply tone guidance: {self.config.reply_tone_guide}\n\n"
+            "5. Events normalization: Extract concrete named conferences, summits, or events. Put ONLY the canonical event series name in `events[].name` (strip edition/year suffixes like ', 6th edition' or '2026', and strip possessive sponsor prefixes like 'Pattern\\'s '—put the sponsor in `organization`).\n"
+            "6. Action ownership (`action`): Distinguish clearly who owes the next step:\n"
+            "   - `owner`: Zack/inbox owner owes a reply, quote, decision, or intro (`status`: `awaiting_our_reply`).\n"
+            "   - `staff`: Zack's team/assistant needs to coordinate logistics (`status`: `awaiting_our_reply` or `scheduled`).\n"
+            "   - `correspondent`: The other person owes a reply, email, or deliverable (`status`: `awaiting_their_reply`).\n"
+            "   - `external`: A third party owes a follow-up (`status`: `awaiting_their_reply`).\n"
+            "   - `none`: Spam, polite closing, or no pending ask (`status`: `completed` or `no_action`).\n"
+            "   Set `evidence_message_index` to the integer `[idx]` of the message supporting the action state (or null).\n"
+            "7. Always draft a short suggested reply (`reply.draft_text`) even if `is_spam` is true.\n"
+            f"8. Reply tone guidance: {self.config.reply_tone_guide}\n\n"
             "Required JSON schema:\n"
             "{\n"
             '  "intents": [{"intent_id": "<allowed_id>", "confidence": 0.0-1.0, "evidence": "<short quote/reason>", "llm_description": "<required 1-2 sentence description when intent_id is other_review or other_review.*, otherwise null>"}],\n'
             '  "spam": {"is_spam": true|false, "confidence": 0.0-1.0, "reason": "<short explanation>"},\n'
-            '  "events": [{"name": "<event name>", "organization": "<org or null>", "location": "<location or null>", "confidence": 0.0-1.0, "evidence": "<short quote>"}],\n'
+            '  "events": [{"name": "<canonical event name>", "organization": "<org or null>", "location": "<location or null>", "confidence": 0.0-1.0, "evidence": "<short quote>"}],\n'
+            '  "action": {"owner": "owner|correspondent|staff|external|none", "status": "awaiting_our_reply|awaiting_their_reply|scheduled|completed|no_action", "summary": "<concise next step or null>", "evidence_message_index": 0, "due_at_iso": "<YYYY-MM-DD or null>", "confidence": 0.0-1.0},\n'
             '  "reply": {"draft_text": "<suggested reply>", "rationale": "<why this reply>"}\n'
             "}"
         )
@@ -471,6 +506,37 @@ class OpenAIConversationAnalyzer:
                 )
             )
 
+        action_obj = parsed.get("action") if isinstance(parsed.get("action"), dict) else None
+        action_result: Optional[ActionAssessmentResult] = None
+        if action_obj is not None:
+            raw_owner = str(action_obj.get("owner") or "none").strip().lower()
+            raw_status = str(action_obj.get("status") or "no_action").strip().lower()
+            owner = raw_owner if raw_owner in VALID_ACTION_OWNERS else "none"
+            status = raw_status if raw_status in VALID_ACTION_STATUSES else "no_action"
+            ev_idx = action_obj.get("evidence_message_index")
+            ev_msg_id: Optional[str] = None
+            if isinstance(ev_idx, int) and 0 <= ev_idx < len(ctx.messages):
+                ev_msg_id = ctx.messages[ev_idx].id
+            elif ctx.messages:
+                ev_msg_id = ctx.messages[-1].id
+            due_dt: Optional[datetime] = None
+            raw_due = str(action_obj.get("due_at_iso") or "").strip()
+            if raw_due:
+                try:
+                    due_dt = datetime.fromisoformat(raw_due.replace("Z", "+00:00"))
+                    if due_dt.tzinfo is None:
+                        due_dt = due_dt.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    due_dt = None
+            action_result = ActionAssessmentResult(
+                action_owner=owner,
+                action_status=status,
+                action_summary=(str(action_obj.get("summary") or "").strip() or None),
+                action_evidence_message_id=ev_msg_id,
+                action_due_at=due_dt,
+                confidence=_clamp_confidence(action_obj.get("confidence"), 0.75),
+            )
+
         reply_obj = parsed.get("reply") if isinstance(parsed.get("reply"), dict) else {}
         draft_text = str(reply_obj.get("draft_text") or "").strip()
         rationale = str(reply_obj.get("rationale") or "").strip() or None
@@ -482,5 +548,6 @@ class OpenAIConversationAnalyzer:
             reply_draft=draft_text,
             reply_rationale=rationale,
             model=self.config.model,
+            action=action_result,
             raw_payload=parsed,
         )
