@@ -369,7 +369,7 @@ function Start-ScriptTiming {
   )
 
   $start = Get-Date
-  Write-Output "[$Label] Started at $($start.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+  Write-Host "[$Label] Started at $($start.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
   return [PSCustomObject]@{
     Label = $Label
     Start = $start
@@ -384,7 +384,7 @@ function Stop-ScriptTiming {
 
   $end = Get-Date
   $elapsed = [int][Math]::Round(($end - $Context.Start).TotalSeconds)
-  Write-Output "[$($Context.Label)] Finished at $($end.ToString('yyyy-MM-dd HH:mm:ss zzz')) (elapsed=${elapsed}s)"
+  Write-Host "[$($Context.Label)] Finished at $($end.ToString('yyyy-MM-dd HH:mm:ss zzz')) (elapsed=${elapsed}s)"
 }
 
 function Resolve-RepoPython {
