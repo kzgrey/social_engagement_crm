@@ -1,0 +1,467 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+from typing import Any, Optional
+
+import httpx
+
+from kass_contracts import (
+    best_person_display_name,
+    normalize_linkedin_profile_url,
+    sanitize_display_name,
+)
+from kass_enricher.models import ConversationContext, ConversationParticipantRecord
+from kass_enricher.openai_client import OpenAIConfig, _strip_json_fences
+from kass_enricher.postgres_repository import PostgresEnrichmentRepository
+
+
+@dataclass(frozen=True)
+class ConversationOneLinerRecord:
+    conversation_id: str
+    project_id: str
+    subject: Optional[str]
+    recipient_name: str
+    recipient_linkedin_url: Optional[str]
+    intent_ids: tuple[str, ...]
+    intent_names: tuple[str, ...]
+    event_names: tuple[str, ...]
+    is_spam: bool
+    initial_contact_date: str
+    latest_message_date: str
+    days_since_latest: int
+    message_count: int
+    context_label: str
+    stale_with_open_agenda: bool
+    open_agenda_note: str
+    summary: str
+    one_liner: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "conversation_id": self.conversation_id,
+            "project_id": self.project_id,
+            "subject": self.subject,
+            "recipient_name": self.recipient_name,
+            "recipient_linkedin_url": self.recipient_linkedin_url,
+            "intent_ids": list(self.intent_ids),
+            "intent_names": list(self.intent_names),
+            "event_names": list(self.event_names),
+            "is_spam": self.is_spam,
+            "initial_contact_date": self.initial_contact_date,
+            "latest_message_date": self.latest_message_date,
+            "days_since_latest": self.days_since_latest,
+            "message_count": self.message_count,
+            "context_label": self.context_label,
+            "stale_with_open_agenda": self.stale_with_open_agenda,
+            "open_agenda_note": self.open_agenda_note,
+            "summary": self.summary,
+            "one_liner": self.one_liner,
+        }
+
+
+@dataclass
+class ConversationOneLinerInput:
+    ctx: ConversationContext
+    account_identity_ids: set[str] = field(default_factory=set)
+    intent_ids: tuple[str, ...] = ()
+    intent_names: tuple[str, ...] = ()
+    event_names: tuple[str, ...] = ()
+    is_spam: bool = False
+    spam_reason: Optional[str] = None
+
+
+def _build_linkedin_url(participant: ConversationParticipantRecord) -> Optional[str]:
+    clean = normalize_linkedin_profile_url(participant.profile_url)
+    if clean:
+        return clean
+    if participant.vanity_name:
+        return normalize_linkedin_profile_url(
+            f"https://www.linkedin.com/in/{participant.vanity_name.strip()}"
+        )
+    return None
+
+
+def resolve_recipient(item: ConversationOneLinerInput) -> tuple[str, Optional[str]]:
+    """Select the primary external recipient name and LinkedIn profile URL."""
+    candidates = [
+        p
+        for p in item.ctx.participants
+        if p.identity_id not in item.account_identity_ids
+        and p.identity_type == "person"
+    ]
+    if not candidates:
+        candidates = [
+            p
+            for p in item.ctx.participants
+            if p.identity_id not in item.account_identity_ids
+        ]
+
+    clean_subject = sanitize_display_name(item.ctx.subject)
+    if candidates:
+        chosen = candidates[0]
+        if clean_subject:
+            subj_lower = clean_subject.lower()
+            for cand in candidates:
+                c_name = sanitize_display_name(cand.display_name)
+                if c_name and c_name.lower() == subj_lower:
+                    chosen = cand
+                    break
+
+        name = best_person_display_name(
+            display_name=chosen.display_name,
+            vanity_name=chosen.vanity_name,
+            profile_url=chosen.profile_url,
+            fallback_id=clean_subject or chosen.identity_id,
+        )
+        return name, _build_linkedin_url(chosen)
+
+    return clean_subject or "Unknown Recipient", None
+
+
+def extract_message_dates(
+    ctx: ConversationContext, *, now_utc: Optional[datetime] = None
+) -> tuple[str, str, int]:
+    """Return (initial_contact_date, latest_message_date, days_since_latest)."""
+    ref_now = now_utc or datetime.now(timezone.utc)
+    dated = [m.created_at for m in ctx.messages if m.created_at is not None]
+    if dated:
+        first_dt = min(dated)
+        last_dt = max(dated)
+    else:
+        first_dt = ctx.updated_at
+        last_dt = ctx.updated_at
+
+    if first_dt.tzinfo is None:
+        first_dt = first_dt.replace(tzinfo=timezone.utc)
+    if last_dt.tzinfo is None:
+        last_dt = last_dt.replace(tzinfo=timezone.utc)
+
+    days_since = max(0, (ref_now.date() - last_dt.date()).days)
+    return first_dt.strftime("%Y-%m-%d"), last_dt.strftime("%Y-%m-%d"), days_since
+
+
+def format_context_label(item: ConversationOneLinerInput) -> str:
+    parts: list[str] = []
+    if item.intent_names:
+        parts.append(", ".join(item.intent_names))
+    elif item.intent_ids:
+        parts.append(", ".join(item.intent_ids))
+    else:
+        parts.append("Unclassified")
+
+    if item.event_names:
+        parts.append(f"Events: {', '.join(item.event_names)}")
+    if item.is_spam:
+        parts.append("SPAM")
+    return " | ".join(parts)
+
+
+def format_one_liner_string(
+    *,
+    project_id: str,
+    recipient_name: str,
+    recipient_url: Optional[str],
+    context_label: str,
+    initial_date: str,
+    latest_date: str,
+    stale_with_open_agenda: bool,
+    open_agenda_note: str,
+    summary: str,
+) -> str:
+    url_part = recipient_url or "N/A"
+    stale_flag = "Yes" if stale_with_open_agenda else "No"
+    clean_note = " ".join(open_agenda_note.split()).strip()
+    clean_summary = " ".join(summary.split()).strip()
+    stale_text = f"{stale_flag} ({clean_note})" if clean_note else stale_flag
+    return (
+        f"[{project_id}] {recipient_name} ({url_part}) | "
+        f"Context: {context_label} | "
+        f"Initial: {initial_date} | Latest: {latest_date} | "
+        f"Stale Open Agenda: {stale_text} | {clean_summary}"
+    )
+
+
+def fetch_conversations_for_one_liners(
+    repo: PostgresEnrichmentRepository,
+    *,
+    project_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    exclude_spam: bool = False,
+    limit: int = 100,
+) -> list[ConversationOneLinerInput]:
+    """Load canonical conversations + schema enrichment context from PostgreSQL."""
+    filters = ["1=1"]
+    params: list[Any] = []
+    if project_id:
+        filters.append("c.project_id = %s")
+        params.append(project_id)
+    if conversation_id:
+        filters.append("c.id = %s")
+        params.append(conversation_id)
+    if exclude_spam:
+        filters.append("COALESCE(ca.is_spam, FALSE) = FALSE")
+
+    where_sql = " AND ".join(filters)
+    params.append(limit)
+
+    items: list[ConversationOneLinerInput] = []
+    with repo._cursor() as cur:  # noqa: SLF001
+        cur.execute(
+            f"""
+            SELECT
+                c.id,
+                COALESCE(ca.is_spam, FALSE) AS is_spam,
+                ca.spam_reason
+            FROM canonical.conversations c
+            LEFT JOIN enrichment.conversation_assessments ca
+              ON ca.conversation_id = c.id
+            LEFT JOIN (
+                SELECT conversation_id, MAX(created_at) AS max_msg_created_at
+                FROM canonical.messages
+                GROUP BY conversation_id
+            ) msg_agg ON msg_agg.conversation_id = c.id
+            WHERE {where_sql}
+            ORDER BY COALESCE(msg_agg.max_msg_created_at, c.updated_at) DESC, c.id ASC
+            LIMIT %s
+            """,
+            params,
+        )
+        rows = cur.fetchall()
+        if not rows:
+            return []
+
+        cur.execute(
+            "SELECT project_id, account_identity_id FROM canonical.platform_connections"
+        )
+        acct_by_project: dict[str, set[str]] = {}
+        for conn_row in cur.fetchall():
+            acct_by_project.setdefault(conn_row["project_id"], set()).add(
+                conn_row["account_identity_id"]
+            )
+
+        conv_ids = [r["id"] for r in rows]
+
+        cur.execute(
+            """
+            SELECT ci.conversation_id, i.id AS intent_id, i.name AS intent_name
+            FROM enrichment.conversation_intents ci
+            JOIN enrichment.intents i ON i.id = ci.intent_id
+            WHERE ci.conversation_id = ANY(%s)
+            ORDER BY ci.confidence DESC NULLS LAST, i.name ASC
+            """,
+            (conv_ids,),
+        )
+        intents_by_conv: dict[str, tuple[list[str], list[str]]] = {}
+        for irow in cur.fetchall():
+            ids_list, names_list = intents_by_conv.setdefault(
+                irow["conversation_id"], ([], [])
+            )
+            ids_list.append(irow["intent_id"])
+            names_list.append(irow["intent_name"])
+
+        cur.execute(
+            """
+            SELECT ce.conversation_id, e.name AS event_name
+            FROM enrichment.conversation_events ce
+            JOIN enrichment.events e ON e.id = ce.event_id
+            WHERE ce.conversation_id = ANY(%s)
+            ORDER BY e.name ASC
+            """,
+            (conv_ids,),
+        )
+        events_by_conv: dict[str, list[str]] = {}
+        for erow in cur.fetchall():
+            events_by_conv.setdefault(erow["conversation_id"], []).append(
+                erow["event_name"]
+            )
+
+        for r in rows:
+            cid = r["id"]
+            ctx = repo._load_conversation_context(cur, cid)  # noqa: SLF001
+            if ctx is None:
+                continue
+            intent_ids, intent_names = intents_by_conv.get(cid, ([], []))
+            items.append(
+                ConversationOneLinerInput(
+                    ctx=ctx,
+                    account_identity_ids=acct_by_project.get(ctx.project_id, set()),
+                    intent_ids=tuple(intent_ids),
+                    intent_names=tuple(intent_names),
+                    event_names=tuple(events_by_conv.get(cid, [])),
+                    is_spam=bool(r["is_spam"]),
+                    spam_reason=r["spam_reason"],
+                )
+            )
+    return items
+
+
+class OpenAIOneLinerGenerator:
+    """Generates executive one-line conversation summaries using PostgreSQL state and OpenAI."""
+
+    def __init__(
+        self,
+        config: OpenAIConfig,
+        *,
+        client: Optional[httpx.Client] = None,
+        stale_days: int = 14,
+    ) -> None:
+        self.config = config
+        self.stale_days = stale_days
+        self._owns_client = client is None
+        self._client = client or httpx.Client(timeout=config.timeout_seconds)
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def generate_one_liner(
+        self,
+        item: ConversationOneLinerInput,
+        *,
+        use_openai: bool = True,
+        now_utc: Optional[datetime] = None,
+    ) -> ConversationOneLinerRecord:
+        ref_now = now_utc or datetime.now(timezone.utc)
+        recipient_name, recipient_url = resolve_recipient(item)
+        initial_date, latest_date, days_since = extract_message_dates(
+            item.ctx, now_utc=ref_now
+        )
+        context_label = format_context_label(item)
+
+        if use_openai:
+            if not self.config.enabled:
+                raise RuntimeError(
+                    "OPENAI_API_KEY is not configured (set it in .env or environment, or pass --offline)."
+                )
+            summary, stale_open, open_note = self._call_openai(
+                item=item,
+                recipient_name=recipient_name,
+                recipient_url=recipient_url,
+                context_label=context_label,
+                initial_date=initial_date,
+                latest_date=latest_date,
+                days_since=days_since,
+                today_iso=ref_now.strftime("%Y-%m-%d"),
+            )
+        else:
+            summary, stale_open, open_note = self._fallback_summary(
+                item=item, days_since=days_since
+            )
+
+        one_liner = format_one_liner_string(
+            project_id=item.ctx.project_id,
+            recipient_name=recipient_name,
+            recipient_url=recipient_url,
+            context_label=context_label,
+            initial_date=initial_date,
+            latest_date=latest_date,
+            stale_with_open_agenda=stale_open,
+            open_agenda_note=open_note,
+            summary=summary,
+        )
+        return ConversationOneLinerRecord(
+            conversation_id=item.ctx.conversation_id,
+            project_id=item.ctx.project_id,
+            subject=item.ctx.subject,
+            recipient_name=recipient_name,
+            recipient_linkedin_url=recipient_url,
+            intent_ids=item.intent_ids,
+            intent_names=item.intent_names,
+            event_names=item.event_names,
+            is_spam=item.is_spam,
+            initial_contact_date=initial_date,
+            latest_message_date=latest_date,
+            days_since_latest=days_since,
+            message_count=len(item.ctx.messages),
+            context_label=context_label,
+            stale_with_open_agenda=stale_open,
+            open_agenda_note=open_note,
+            summary=summary,
+            one_liner=one_liner,
+        )
+
+    def _call_openai(
+        self,
+        *,
+        item: ConversationOneLinerInput,
+        recipient_name: str,
+        recipient_url: Optional[str],
+        context_label: str,
+        initial_date: str,
+        latest_date: str,
+        days_since: int,
+        today_iso: str,
+    ) -> tuple[str, bool, str]:
+        transcript = item.ctx.format_transcript(max_chars=10000) or "(no messages)"
+        system_prompt = (
+            "You summarize LinkedIn conversations for an executive team.\n"
+            "Return ONLY valid JSON with these exact keys:\n"
+            "{\n"
+            '  "summary": "<one concise single-line sentence describing what the conversation is about>",\n'
+            '  "stale_with_open_agenda": true|false,\n'
+            '  "open_agenda_note": "<short 3-10 word status, e.g. Awaiting reply on keynote dates or Closed cleanly>"\n'
+            "}\n\n"
+            "Rules for stale_with_open_agenda:\n"
+            f"- Today's date is {today_iso}. Latest message was {days_since} day(s) ago (stale threshold: {self.stale_days} days).\n"
+            "- Set stale_with_open_agenda=true ONLY if there is an unanswered ask, pending scheduling, promised follow-up, or open action item AND the thread has stalled (typically >= stale threshold days old or waiting on someone's reply).\n"
+            "- Set stale_with_open_agenda=false if the thread concluded cleanly, is unsolicited spam with no action needed, or is still actively in progress."
+        )
+        user_prompt = (
+            f"Recipient: {recipient_name}\n"
+            f"LinkedIn URL: {recipient_url or 'N/A'}\n"
+            f"Schema Context (enrichment.intents / events / spam): {context_label}\n"
+            f"Initial Contact: {initial_date}\n"
+            f"Latest Message: {latest_date} ({days_since} days ago)\n\n"
+            f"Transcript:\n{transcript}"
+        )
+        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.config.api_key}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": self.config.model,
+            "temperature": 0.2,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        resp = self._client.post(url, headers=headers, json=body)
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_content = (payload.get("choices") or [{}])[0].get("message", {}).get("content", "")
+        if not raw_content:
+            raise ValueError("OpenAI returned empty content")
+        parsed = json.loads(_strip_json_fences(raw_content))
+
+        summary = " ".join(str(parsed.get("summary") or "").split()).strip() or "No summary."
+        stale_open = bool(parsed.get("stale_with_open_agenda", False))
+        open_note = " ".join(str(parsed.get("open_agenda_note") or "").split()).strip() or (
+            "Open follow-up stalled" if stale_open else "No open agenda"
+        )
+        return summary, stale_open, open_note
+
+    def _fallback_summary(
+        self,
+        *,
+        item: ConversationOneLinerInput,
+        days_since: int,
+    ) -> tuple[str, bool, str]:
+        if not item.ctx.messages:
+            return "No message content captured.", False, "No messages"
+        latest_msg = item.ctx.messages[-1]
+        preview = " ".join(latest_msg.content.split())[:140]
+        is_question = "?" in latest_msg.content
+        stale_open = (not item.is_spam) and days_since >= self.stale_days and (
+            is_question or bool(set(item.intent_ids) & {"speaking_request", "advisory_request", "media_request", "business_opportunity"})
+        )
+        note = (
+            f"Inactive {days_since}d with open inquiry"
+            if stale_open
+            else (f"Inactive {days_since}d" if days_since >= self.stale_days else "Recent / closed")
+        )
+        return f"Latest: {preview}", stale_open, note
