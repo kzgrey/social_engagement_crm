@@ -12,6 +12,7 @@ from kass_canonical import Intent
 from kass_contracts import AssignmentSource, load_repo_env
 from kass_enricher.audit import (
     ConversationAuditReport,
+    ConversationAuditTarget,
     OpenAIConversationAuditor,
     apply_audit_correction,
     fetch_audit_snapshots,
@@ -255,9 +256,15 @@ def main(argv: list[str] | None = None) -> int:
         enricher = EnricherService.from_env(repo)
         try:
             enabled_intents = repo.list_enabled_intents()
-            for snap in snapshots:
+            for idx, snap in enumerate(snapshots, start=1):
                 enricher.enrich_conversation(snap.ctx, enabled_intents=enabled_intents)
                 reprocessed_ids.add(snap.ctx.conversation_id)
+                logger.info(
+                    "Re-processed %d/%d (%s)",
+                    idx,
+                    len(snapshots),
+                    snap.ctx.conversation_id,
+                )
         finally:
             if enricher.openai_analyzer is not None:
                 enricher.openai_analyzer.close()

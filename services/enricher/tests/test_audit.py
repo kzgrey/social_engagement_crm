@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -357,6 +360,131 @@ class AuditTestCase(unittest.TestCase):
         self.assertIn("correspondent", upsert_call)
         self.assertIn("awaiting_their_reply", upsert_call)
         self.assertIn("human", upsert_call)
+
+    def test_audit_cli_main_reprocess_and_apply_fixes_end_to_end(self) -> None:
+        from kass_enricher import audit_cli
+
+        t0 = datetime(2026, 5, 1, 10, 0, tzinfo=timezone.utc)
+        cid = "1fbe1856-e902-4018-91f2-5abd1045be3a"
+        snap = ConversationAuditSnapshot(
+            ctx=ConversationContext(
+                conversation_id=cid,
+                project_id="ZackKass_LinkedIn",
+                platform_id="linkedin",
+                subject="Morgan Lee",
+                revision=1,
+                updated_at=t0,
+                messages=[
+                    ConversationMessageRecord(
+                        id="msg-0",
+                        author_identity_id="id-zack",
+                        author_display_name="Zack Kass",
+                        content="Please send over your dates.",
+                        created_at=t0,
+                        updated_at=t0,
+                    )
+                ],
+                owner_identity_ids=frozenset({"id-zack"}),
+            ),
+            action_owner="owner",
+            action_status="awaiting_our_reply",
+            action_summary="Zack owes dates.",
+            suspected_issue="Possible reversal of action ownership",
+        )
+        intents = [
+            Intent(id=iid, name=iname, description=idesc, enabled=True)
+            for iid, iname, idesc in DEFAULT_INTENTS
+        ]
+        reproc_calls: list[str] = []
+        apply_calls: list[str] = []
+
+        class _FakeRepo:
+            def __init__(self, _dsn: str) -> None:
+                pass
+
+            def ensure_schema(self) -> None:
+                return None
+
+            def list_enabled_intents(self):
+                return intents
+
+        class _FakeEnricher:
+            openai_analyzer = None
+
+            def enrich_conversation(self, ctx, *, enabled_intents=None):
+                reproc_calls.append(ctx.conversation_id)
+                return []
+
+        class _FakeAuditor:
+            def __init__(self, _cfg) -> None:
+                pass
+
+            def close(self) -> None:
+                return None
+
+            def audit_many(self, snapshots, *, allowed_intents, use_openai=True, workers=4):
+                from kass_enricher.audit import AuditCorrectionProposal, ConversationAuditReport
+
+                return [
+                    ConversationAuditReport(
+                        conversation_id=snapshots[0].ctx.conversation_id,
+                        project_id="ZackKass_LinkedIn",
+                        subject="Morgan Lee",
+                        source_namespace="linkedin:thread",
+                        thread_external_id="t-1",
+                        message_types=("direct_message",),
+                        recipient_name="Morgan Lee",
+                        recipient_profile_url="https://www.linkedin.com/in/morgan-lee",
+                        suspected_issue=snapshots[0].suspected_issue,
+                        verdict="demonstrable_error",
+                        specific_issue="Zack asked Morgan for dates.",
+                        findings=(),
+                        proposed_correction=AuditCorrectionProposal(
+                            action_owner="correspondent",
+                            action_status="awaiting_their_reply",
+                            action_summary="Awaiting Morgan Lee dates.",
+                            rationale="Outbound ask.",
+                        ),
+                        current_analysis={},
+                        model_used="gpt-6-luna",
+                    )
+                ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_path = Path(tmpdir) / "suspects.md"
+            out_path = Path(tmpdir) / "report.md"
+            in_path.write_text(f"| `{cid}` | Possible reversal of action ownership |\n", encoding="utf-8")
+
+            with (
+                patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test", "OPENAI_MODEL": "gpt-6-luna"}),
+                patch.object(audit_cli, "PostgresEnrichmentRepository", _FakeRepo),
+                patch.object(audit_cli, "fetch_audit_snapshots", return_value=([snap], [])),
+                patch.object(audit_cli.EnricherService, "from_env", return_value=_FakeEnricher()),
+                patch.object(audit_cli, "OpenAIConversationAuditor", _FakeAuditor),
+                patch.object(
+                    audit_cli,
+                    "apply_audit_correction",
+                    side_effect=lambda _r, _s, rep, **_kw: (apply_calls.append(rep.conversation_id) or True),
+                ),
+            ):
+                rc = audit_cli.main(
+                    [
+                        "--input-file",
+                        str(in_path),
+                        "--reprocess",
+                        "--apply-fixes",
+                        "--format",
+                        "markdown",
+                        "--output",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(reproc_calls, [cid])
+            self.assertEqual(apply_calls, [cid])
+            md_text = out_path.read_text(encoding="utf-8")
+            self.assertIn("demonstrable_error", md_text)
+            self.assertIn(cid, md_text)
 
 
 if __name__ == "__main__":
