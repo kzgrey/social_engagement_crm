@@ -1271,6 +1271,194 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertEqual(summary.skipped_count, 1)
         self.assertEqual(inp.hotkeys, ["ctrl+r"])  # Never triggered ctrl+shift+y!
 
+    def test_uia_skips_stale_elements_raising_com_error_on_properties(self) -> None:
+        class COMError(Exception):
+            pass
+
+        class _RectObj:
+            def __init__(self, left, top, right, bottom):
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _StaleNode:
+            @property
+            def ControlTypeName(self):
+                raise COMError(-2147220991, "An event was unable to invoke any of the subscribers")
+
+            @property
+            def Name(self):
+                raise COMError(-2147220991, "stale")
+
+            @property
+            def AriaProperties(self):
+                raise COMError(-2147220991, "stale")
+
+            @property
+            def AutomationId(self):
+                raise COMError(-2147220991, "stale")
+
+            @property
+            def ClassName(self):
+                raise COMError(-2147220991, "stale")
+
+            def GetChildren(self):
+                raise COMError(-2147220991, "stale")
+
+        class _Node:
+            def __init__(
+                self,
+                ctype: str,
+                name: str = "",
+                rect: tuple[int, int, int, int] | None = None,
+                children=(),
+                *,
+                class_name: str = "",
+                automation_id: str = "",
+                value: str = "",
+            ) -> None:
+                self.ControlTypeName = ctype
+                self.Name = name
+                self.BoundingRectangle = _RectObj(*rect) if rect else None
+                self._children = list(children)
+                self.ClassName = class_name
+                self.AutomationId = automation_id
+                self._value = value
+                self.AriaProperties = ""
+
+            def GetChildren(self):
+                return self._children
+
+            def GetValuePattern(self):
+                if not self._value:
+                    return None
+
+                class _VP:
+                    Value = self._value
+
+                return _VP()
+
+        omnibox = _Node(
+            "EditControl",
+            "Address and search bar",
+            (100, 40, 900, 75),
+            automation_id="OmniboxViewViews",
+            value="https://www.linkedin.com/messaging/thread/abc/",
+        )
+        row_ctrl = _Node(
+            "ListItemControl",
+            "Jane Doe Today. Active conversation. Press return to go to conversation details",
+            (100, 330, 420, 420),
+        )
+        conv_list = _Node(
+            "ListControl",
+            "Conversation List",
+            (100, 320, 420, 800),
+            children=[_StaleNode(), row_ctrl],
+        )
+        focused_btn = _Node("ButtonControl", "Focused", (110, 240, 200, 275))
+        doc = _Node(
+            "DocumentControl",
+            "Messaging | LinkedIn",
+            (0, 120, 1920, 1080),
+            children=[_StaleNode(), focused_btn, conv_list],
+        )
+        win = _Node(
+            "WindowControl",
+            "Messaging | LinkedIn - Google Chrome",
+            (0, 0, 1920, 1080),
+            children=[_StaleNode(), omnibox, doc],
+            class_name="Chrome_WidgetWin_1",
+        )
+        root = _Node("PaneControl", "Desktop", (0, 0, 1920, 1080), children=[_StaleNode(), win])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return root
+
+        uia = WindowsChromeMessagingUIA(_auto=_FakeAuto())
+        snap = uia.inspect_messaging()
+        self.assertEqual(snap.page_url, "https://www.linkedin.com/messaging/thread/abc/")
+        self.assertEqual(len(snap.rows), 1)
+        self.assertTrue(snap.rows[0].is_active)
+        self.assertEqual([f.canonical_key for f in snap.filters], ["focused"])
+
+    def test_sync_uncaptured_does_not_skip_new_row_on_stale_previous_url(self) -> None:
+        list_rect = ScreenRect(100, 320, 420, 750)
+        f_focused = FilterControl("Focused", "focused", ScreenRect(110, 250, 190, 285), is_selected=True)
+        r0 = ConversationRow(0, "Amelia Today", True, ScreenRect(100, 330, 420, 410), "Amelia")
+        r1 = ConversationRow(1, "Anthony Today", False, ScreenRect(100, 415, 420, 495), "Anthony")
+        r2 = ConversationRow(2, "Known Three", False, ScreenRect(100, 500, 420, 580), "Known")
+
+        r0_done = ConversationRow(0, "Amelia Today", False, ScreenRect(100, 330, 420, 410), "Amelia")
+        r1_active = ConversationRow(1, "Anthony Today", True, ScreenRect(100, 415, 420, 495), "Anthony")
+        r1_done = ConversationRow(1, "Anthony Today", False, ScreenRect(100, 415, 420, 495), "Anthony")
+        r2_active = ConversationRow(2, "Known Three", True, ScreenRect(100, 500, 420, 580), "Known")
+
+        class _ReceiverWithKnown(_FakeReceiver):
+            def get_known_captures(self, project=None) -> KnownCaptures:
+                return KnownCaptures(thread_ids=frozenset({"uuid-known-three"}), titles=frozenset())
+
+        receiver = _ReceiverWithKnown(
+            [
+                CaptureReceipt("cap-1", "0001.html", "/tmp/0001.html", "linkedin-conversation", "uuid-amelia", "Amelia", 1, "2026-12-16T00:00:00Z"),
+                CaptureReceipt("cap-2", "0002.html", "/tmp/0002.html", "linkedin-conversation", "uuid-anthony", "Anthony", 1, "2026-12-16T00:00:10Z"),
+            ]
+        )
+
+        # Simulate Omnibox URL lagging on Amelia's UUID for Anthony, then settling to uuid-known-three on r2
+        snapshots = [
+            # reload_messaging before/after + _select_filter + first while loop
+            MessagingSnapshot("Messaging | LinkedIn", (r0, r1, r2), 0, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            MessagingSnapshot("Messaging | LinkedIn", (r0, r1, r2), 0, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            MessagingSnapshot("Messaging | LinkedIn", (r0, r1, r2), 0, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            MessagingSnapshot("Messaging | LinkedIn", (r0, r1, r2), 0, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            # Next iteration sees r0 checkpointed, moves to r1, clicks r1; Omnibox NEVER leaves uuid-amelia
+            MessagingSnapshot("Messaging | LinkedIn", (r0, r1, r2), 0, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            MessagingSnapshot("Messaging | LinkedIn", (r0_done, r1_active, r2), 1, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            # Note: _wait_for_active_change polls ~1.2s waiting for URL settle (~4 polls)
+            MessagingSnapshot("Messaging | LinkedIn", (r0_done, r1_active, r2), 1, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            MessagingSnapshot("Messaging | LinkedIn", (r0_done, r1_active, r2), 1, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            MessagingSnapshot("Messaging | LinkedIn", (r0_done, r1_active, r2), 1, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            MessagingSnapshot("Messaging | LinkedIn", (r0_done, r1_active, r2), 1, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            # Next iteration captures r1 (must NOT be skipped!), then moves to r2
+            MessagingSnapshot("Messaging | LinkedIn", (r0_done, r1_active, r2), 1, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            # Clicks r2: first poll active changes while URL is still stale uuid-amelia, second poll settles to uuid-known-three!
+            MessagingSnapshot("Messaging | LinkedIn", (r0_done, r1_done, r2_active), 2, list_rect, "https://www.linkedin.com/messaging/thread/uuid-amelia/", filters=(f_focused,)),
+            MessagingSnapshot("Messaging | LinkedIn", (r0_done, r1_done, r2_active), 2, list_rect, "https://www.linkedin.com/messaging/thread/uuid-known-three/", filters=(f_focused,)),
+        ]
+        ui = _FakeUI(snapshots)
+        inp = _FakeInput()
+        orig_press = inp.press_hotkey
+
+        def _press(hk: str) -> None:
+            orig_press(hk)
+            if hk == "ctrl+shift+y":
+                receiver.trigger_next()
+
+        inp.press_hotkey = _press
+        clock = [0.0]
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=receiver,
+            config=WalkConfig(
+                max_conversations=10,
+                filters=("Focused",),
+                skip_known_threads=True,
+                seen_streak_limit=1,
+                min_delay_s=0.0,
+                max_delay_s=0.0,
+                reload_settle_min_s=0.01,
+                reload_settle_max_s=0.01,
+                wander_probability=0.0,
+            ),
+            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + max(dt, 0.01)),
+            monotonic_fn=lambda: clock[0],
+            rng=random.Random(1),
+        )
+        summary = walker.sync_uncaptured(log=lambda _: None)
+        self.assertEqual(summary.captured_thread_ids, ("uuid-amelia", "uuid-anthony"))
+        self.assertEqual(summary.skipped_count, 1)  # r2 skipped via settled uuid-known-three!
+
 
 if __name__ == "__main__":
     unittest.main()

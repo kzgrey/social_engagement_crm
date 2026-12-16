@@ -193,6 +193,29 @@ def _safe_value(ctrl: Any) -> str:
     return ""
 
 
+def _safe_control_type(ctrl: Any) -> Optional[str]:
+    try:
+        ctype = getattr(ctrl, "ControlTypeName", None)
+        return str(ctype) if ctype else None
+    except Exception:
+        return None
+
+
+def _safe_attr(ctrl: Any, attr_name: str, default: str = "") -> str:
+    try:
+        val = getattr(ctrl, attr_name, default)
+        return str(val) if val is not None else default
+    except Exception:
+        return default
+
+
+def _safe_children(ctrl: Any) -> Any:
+    try:
+        return ctrl.GetChildren() or ()
+    except Exception:
+        return ()
+
+
 def _safe_name(ctrl: Any) -> str:
     try:
         return str(ctrl.Name or "").strip()
@@ -222,7 +245,7 @@ def _safe_is_selected(ctrl: Any, raw_name: str) -> bool:
                 return True
         except Exception:
             pass
-    aria = str(getattr(ctrl, "AriaProperties", "") or "").lower()
+    aria = _safe_attr(ctrl, "AriaProperties").lower()
     if any(tok in aria for tok in ("selected=true", "pressed=true", "checked=true")):
         return True
     lowered = (raw_name or "").lower()
@@ -323,10 +346,10 @@ class WindowsChromeMessagingUIA:
     def _find_chrome_window(self):
         root = self._auto.GetRootControl()
         fallback = None
-        for win in root.GetChildren():
-            if win.ClassName != "Chrome_WidgetWin_1":
+        for win in _safe_children(root):
+            if _safe_attr(win, "ClassName") != "Chrome_WidgetWin_1":
                 continue
-            title = (win.Name or "").strip()
+            title = _safe_name(win)
             if not title or "devtools" in title.lower():
                 continue
             if "chrome" not in title.lower():
@@ -350,7 +373,7 @@ class WindowsChromeMessagingUIA:
                 win.SetFocus()
             except Exception:
                 pass
-        return str(win.Name or "Google Chrome")
+        return _safe_name(win) or "Google Chrome"
 
     def _find_document_root(self, win: Any) -> Any:
         # Chrome enables its renderer accessibility tree lazily on first UIA query.
@@ -358,11 +381,8 @@ class WindowsChromeMessagingUIA:
         for attempt in range(4):
             docs: list[Any] = []
             for ctrl in _iter_controls(win, max_depth=8, max_nodes=1500):
-                try:
-                    if getattr(ctrl, "ControlTypeName", None) == "DocumentControl":
-                        docs.append(ctrl)
-                except Exception:
-                    continue
+                if _safe_control_type(ctrl) == "DocumentControl":
+                    docs.append(ctrl)
             if docs:
                 for doc in docs:
                     doc_name = _safe_name(doc).lower()
@@ -394,10 +414,7 @@ class WindowsChromeMessagingUIA:
                 pass
 
         for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
-            try:
-                if getattr(ctrl, "ControlTypeName", None) != "ListControl":
-                    continue
-            except Exception:
+            if _safe_control_type(ctrl) != "ListControl":
                 continue
             if "conversation list" in _safe_name(ctrl).lower():
                 return ctrl
@@ -415,7 +432,7 @@ class WindowsChromeMessagingUIA:
         menu_btn: Optional[FilterControl] = None
 
         for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
-            ctype = getattr(ctrl, "ControlTypeName", None)
+            ctype = _safe_control_type(ctrl)
             if ctype not in _FILTER_CONTROL_TYPES:
                 continue
             raw_name = _safe_name(ctrl)
@@ -481,7 +498,7 @@ class WindowsChromeMessagingUIA:
         seen_keys: set[str] = set()
 
         for ctrl in _iter_controls(doc_root or win, max_nodes=self.max_walk_nodes):
-            ctype = getattr(ctrl, "ControlTypeName", None)
+            ctype = _safe_control_type(ctrl)
             if ctype not in _MENU_ITEM_CONTROL_TYPES:
                 continue
             raw_name = _safe_name(ctrl)
@@ -540,10 +557,7 @@ class WindowsChromeMessagingUIA:
     ) -> list[ConversationRow]:
         rows: list[ConversationRow] = []
         seen_rects: set[tuple[int, int, int, int]] = set()
-        try:
-            children = list_ctrl.GetChildren() or ()
-        except Exception:
-            children = ()
+        children = _safe_children(list_ctrl)
 
         for child in children:
             raw_rect = self._effective_row_rect(child)
@@ -605,7 +619,7 @@ class WindowsChromeMessagingUIA:
                     ):
                         row_ctrl = ancestor
                         row_rect = a_rect
-                        if getattr(ancestor, "ControlTypeName", None) == "ListItemControl":
+                        if _safe_control_type(ancestor) == "ListItemControl":
                             break
 
             if row_rect is None or row_rect.width < 80 or row_rect.height < 30:
@@ -641,31 +655,25 @@ class WindowsChromeMessagingUIA:
         docs = [
             f"{_safe_name(c) or '<unnamed>'} ({_safe_rect(c)})"
             for c in _iter_controls(win, max_depth=8, max_nodes=1500)
-            if getattr(c, "ControlTypeName", None) == "DocumentControl"
+            if _safe_control_type(c) == "DocumentControl"
         ]
         lines.append(f"DocumentControls found (depth<=8): {len(docs)} -> {docs[:5]}")
         search_root = self._find_document_root(win) or win
         lists = []
         conv_list = None
         for c in _iter_controls(search_root, max_nodes=min(self.max_walk_nodes, 3000)):
-            if getattr(c, "ControlTypeName", None) == "ListControl":
+            if _safe_control_type(c) == "ListControl":
                 cname = _safe_name(c)
-                try:
-                    n_children = len(c.GetChildren() or ())
-                except Exception:
-                    n_children = -1
+                n_children = len(_safe_children(c))
                 lists.append(f"{cname or '<unnamed>'} (children={n_children})")
                 if conv_list is None and "conversation list" in cname.lower():
                     conv_list = c
         lines.append(f"ListControls sampled: {lists[:8]}")
         if conv_list is not None:
-            try:
-                children = list(conv_list.GetChildren() or ())[:5]
-            except Exception:
-                children = []
+            children = list(_safe_children(conv_list))[:5]
             for idx, ch in enumerate(children):
                 lines.append(
-                    f"  Conversation List child[{idx}]: type={getattr(ch, 'ControlTypeName', '?')} "
+                    f"  Conversation List child[{idx}]: type={_safe_control_type(ch) or '?'} "
                     f"rect={_safe_rect(ch)} offscreen={_safe_is_offscreen(ch)} "
                     f"name={_safe_name(ch)[:50]!r} text={_collect_control_text(ch, max_nodes=40)[:90]!r}"
                 )
@@ -685,13 +693,13 @@ class WindowsChromeMessagingUIA:
         while queue and visited < 500:
             ctrl, depth = queue.popleft()
             visited += 1
-            ctype = getattr(ctrl, "ControlTypeName", None)
+            ctype = _safe_control_type(ctrl)
             if ctype == "DocumentControl":
                 continue
 
             if ctype == "EditControl":
                 cname = _safe_name(ctrl).lower()
-                aid = str(getattr(ctrl, "AutomationId", "") or "").lower()
+                aid = _safe_attr(ctrl, "AutomationId").lower()
                 val = _safe_value(ctrl)
                 if val and ("address" in cname or "omnibox" in aid or "url" in cname):
                     return val
@@ -712,11 +720,8 @@ class WindowsChromeMessagingUIA:
         """Detect a visible CAPTCHA/challenge iframe without tripping on hidden 0x0 reCAPTCHA."""
         docs: list[Any] = []
         for ctrl in _iter_controls(win, max_depth=18, max_nodes=2500):
-            try:
-                if getattr(ctrl, "ControlTypeName", None) == "DocumentControl":
-                    docs.append(ctrl)
-            except Exception:
-                continue
+            if _safe_control_type(ctrl) == "DocumentControl":
+                docs.append(ctrl)
 
         for dctrl in docs:
             dname = _safe_name(dctrl)
@@ -746,7 +751,7 @@ class WindowsChromeMessagingUIA:
             desc_parts: list[str] = []
             for desc in _iter_controls(dctrl, max_nodes=80):
                 if (
-                    getattr(desc, "ControlTypeName", None) == "ListControl"
+                    _safe_control_type(desc) == "ListControl"
                     and "conversation list" in _safe_name(desc).lower()
                 ):
                     has_conv_list = True
@@ -768,7 +773,7 @@ class WindowsChromeMessagingUIA:
 
     def inspect_messaging(self) -> MessagingSnapshot:
         win = self._find_chrome_window()
-        win_title = str(win.Name or "Google Chrome")
+        win_title = _safe_name(win) or "Google Chrome"
 
         doc_root = self._find_document_root(win)
         search_root = doc_root or win

@@ -173,18 +173,51 @@ class LinkedInConversationWalker:
                         return after.rows[idx + 1]
         return None
 
-    def _wait_for_active_change(self, previous_title: str) -> Optional[MessagingSnapshot]:
+    def _inspect_resilient(self, *, retries: int = 3) -> MessagingSnapshot:
+        """Call ui.inspect_messaging() while retrying transient Win32 UIA COMError glitches."""
+        for attempt in range(retries):
+            try:
+                return self.ui.inspect_messaging()
+            except Exception as exc:
+                if "COMError" in type(exc).__name__ and attempt + 1 < retries:
+                    self.sleep(0.25)
+                    continue
+                raise
+        return self.ui.inspect_messaging()
+
+    def _wait_for_active_change(
+        self, previous_title: str, *, previous_url: Optional[str] = None
+    ) -> Optional[MessagingSnapshot]:
         deadline = self.monotonic() + self.config.transition_timeout_s
+        prev_tid = extract_thread_id_from_url(previous_url)
+        settled_snap: Optional[MessagingSnapshot] = None
+        url_wait_deadline: Optional[float] = None
         while self.monotonic() < deadline:
-            snap = self.ui.inspect_messaging()
+            snap = self._inspect_resilient()
             if snap.safety_stop_reason:
                 return snap
+            cur_tid = extract_thread_id_from_url(snap.page_url)
+            title_changed = False
             if snap.active_index is not None:
                 active_row = snap.rows[snap.active_index]
                 if active_row.title and active_row.title != previous_title:
+                    title_changed = True
+            url_changed = bool(cur_tid and prev_tid and cur_tid != prev_tid)
+            if title_changed or url_changed:
+                if not prev_tid or not cur_tid or cur_tid != prev_tid:
                     return snap
+                # Active row updated before Chrome's Omnibox URL settled; wait briefly
+                # so callers (e.g. --skip-known-threads) do not read the previous URL.
+                settled_snap = snap
+                if url_wait_deadline is None:
+                    url_wait_deadline = min(deadline, self.monotonic() + 1.2)
+                elif self.monotonic() >= url_wait_deadline:
+                    return snap
+            elif settled_snap is not None and url_wait_deadline is not None:
+                if self.monotonic() >= url_wait_deadline:
+                    return settled_snap
             self.sleep(0.35)
-        return None
+        return settled_snap
 
     def _load_checkpoint_state(self) -> tuple[list[str], list[str], str, str]:
         existing = self.checkpoint_store.get(
@@ -397,14 +430,14 @@ class LinkedInConversationWalker:
         self.sleep(settle_s)
 
         deadline = self.monotonic() + self.config.reload_timeout_s
-        last_snap = self.ui.inspect_messaging()
+        last_snap = self._inspect_resilient()
         while self.monotonic() < deadline:
             if last_snap.safety_stop_reason:
                 return last_snap
             if last_snap.rows:
                 return last_snap
             self.sleep(0.5)
-            last_snap = self.ui.inspect_messaging()
+            last_snap = self._inspect_resilient()
         return last_snap
 
     def _wait_for_filter_settled(
@@ -412,7 +445,7 @@ class LinkedInConversationWalker:
     ) -> MessagingSnapshot:
         self.sleep(self.rng.uniform(1.2, 2.2))
         deadline = self.monotonic() + min(self.config.transition_timeout_s, 5.0)
-        snap = self.ui.inspect_messaging()
+        snap = self._inspect_resilient()
         while self.monotonic() < deadline:
             if snap.safety_stop_reason:
                 return snap
@@ -421,7 +454,7 @@ class LinkedInConversationWalker:
             if sig != prior_sig or (matched is not None and matched.is_selected):
                 return snap
             self.sleep(0.35)
-            snap = self.ui.inspect_messaging()
+            snap = self._inspect_resilient()
         return snap
 
     def _click_control(self, ctrl: FilterControl) -> None:
@@ -577,7 +610,7 @@ class LinkedInConversationWalker:
             last_tail_sig: tuple[str, ...] = ()
 
             while len(captured_ids) < self.config.max_conversations:
-                snap = self.ui.inspect_messaging()
+                snap = self._inspect_resilient()
                 if snap.safety_stop_reason:
                     log(
                         f"Safety stop ({snap.safety_stop_reason}): "
@@ -657,16 +690,21 @@ class LinkedInConversationWalker:
 
                 seen_streak = 0
                 current_url = snap.page_url
+                prev_url_tid = extract_thread_id_from_url(snap.page_url)
+                clicked_row = not row.is_active
                 active_title = (
                     snap.rows[snap.active_index].title if snap.active_index is not None else ""
                 )
-                if not row.is_active:
+                if clicked_row:
                     self._maybe_wander_mouse(row, log=log)
                     tx, ty = pick_safe_target_point(row.rect, rng=self.rng)
                     log(f"  Selecting uncaptured row '{row.title[:55]}' at ({tx}, {ty})...")
                     self.input_backend.move_mouse_human(tx, ty)
                     self.input_backend.click_left()
-                    after_click = self._wait_for_active_change(active_title)
+                    after_click = self._wait_for_active_change(
+                        active_title,
+                        previous_url=current_url if self.config.skip_known_threads else None,
+                    )
                     if after_click is not None:
                         if after_click.safety_stop_reason:
                             stopped_reason = after_click.safety_stop_reason
@@ -681,7 +719,10 @@ class LinkedInConversationWalker:
 
                 if self.config.skip_known_threads:
                     url_tid = extract_thread_id_from_url(current_url)
-                    if url_tid and url_tid in known_thread_ids:
+                    url_identifies_row = bool(url_tid) and (
+                        not clicked_row or url_tid != prev_url_tid
+                    )
+                    if url_identifies_row and url_tid in known_thread_ids:
                         seen_streak += 1
                         skipped_count += 1
                         seen_fps_set.add(row_fp)
