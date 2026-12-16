@@ -10,7 +10,11 @@ import sys
 
 from kass_contracts import load_repo_env
 from kass_collector_automation.checkpoint import JsonFileCheckpointStore
-from kass_collector_automation.linkedin_walker import LinkedInConversationWalker, WalkConfig
+from kass_collector_automation.linkedin_walker import (
+    DEFAULT_LINKEDIN_FILTERS,
+    LinkedInConversationWalker,
+    WalkConfig,
+)
 from kass_collector_automation.mouse import FailsafeAbortError, Win32InputBackend, pick_safe_target_point
 from kass_collector_automation.receiver_client import HttpReceiverClient
 from kass_collector_automation.windows_chrome_uia import WindowsChromeMessagingUIA
@@ -90,9 +94,47 @@ def main(argv: list[str] | None = None) -> int:
         help="Maximum sidebar scroll steps while searching for the --resume target (default: 80)",
     )
     parser.add_argument(
+        "--sync-uncaptured",
+        action="store_true",
+        help=(
+            "Reload LinkedIn Messaging, iterate across inbox filters, and capture only conversations "
+            "that have not yet been captured"
+        ),
+    )
+    parser.add_argument(
+        "--filters",
+        default=",".join(DEFAULT_LINKEDIN_FILTERS),
+        help=(
+            "Comma-separated LinkedIn Messaging filters to iterate during --sync-uncaptured "
+            f"(default: {','.join(DEFAULT_LINKEDIN_FILTERS)})"
+        ),
+    )
+    parser.add_argument(
+        "--reload-hotkey",
+        default="ctrl+r",
+        help="Chrome hotkey used to reload LinkedIn Messaging in --sync-uncaptured (default: ctrl+r)",
+    )
+    parser.add_argument(
+        "--seen-streak-limit",
+        type=int,
+        default=15,
+        help=(
+            "In --sync-uncaptured, stop scanning a filter after seeing N consecutive already-captured rows "
+            "(default: 15, 0 to scan full list)"
+        ),
+    )
+    parser.add_argument(
+        "--skip-known-threads",
+        action="store_true",
+        help=(
+            "In --sync-uncaptured, also query the receiver/checkpoint thread IDs to skip already-captured "
+            "threads even if row fingerprints have not been cached yet"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Inspect Chrome UIA tree and print visible conversation rows + target coordinates without clicking",
+        help="Inspect Chrome UIA tree and print visible conversation rows, filters, and target coordinates without clicking",
     )
     args = parser.parse_args(argv)
 
@@ -115,6 +157,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"SAFETY STOP ({snap.safety_stop_reason}): {snap.safety_stop_detail}")
             return 3
         print(f"Visible conversation rows: {len(snap.rows)}")
+        if snap.filters or snap.filter_menu_button:
+            filter_desc = ", ".join(
+                f"{f.name}{'*' if f.is_selected else ''}" for f in snap.filters
+            )
+            menu_desc = snap.filter_menu_button.name if snap.filter_menu_button else "none"
+            print(f"Visible filters: {filter_desc or 'none'} (menu={menu_desc})")
         for row in snap.rows:
             marker = "*" if row.is_active else " "
             pt = pick_safe_target_point(row.rect)
@@ -136,6 +184,9 @@ def main(argv: list[str] | None = None) -> int:
     input_backend = Win32InputBackend(failsafe=True)
     receiver = HttpReceiverClient(args.receiver_url, api_key=args.api_key)
     store = JsonFileCheckpointStore(args.checkpoint_file)
+    parsed_filters = tuple(
+        part.strip() for part in args.filters.split(",") if part.strip()
+    ) or DEFAULT_LINKEDIN_FILTERS
     config = WalkConfig(
         max_conversations=args.max_conversations,
         min_delay_s=args.min_delay,
@@ -145,6 +196,10 @@ def main(argv: list[str] | None = None) -> int:
         resume_from_checkpoint=bool(args.resume or args.resume_target),
         resume_target=args.resume_target,
         max_resume_scrolls=args.max_resume_scrolls,
+        reload_hotkey=args.reload_hotkey,
+        filters=parsed_filters,
+        seen_streak_limit=max(0, args.seen_streak_limit),
+        skip_known_threads=args.skip_known_threads,
     )
 
     walker = LinkedInConversationWalker(
@@ -157,11 +212,19 @@ def main(argv: list[str] | None = None) -> int:
 
     print("Starting LinkedIn conversation walk. Move cursor to top-left corner or press Ctrl+C to abort.")
     try:
-        summary = walker.run()
-        print(
-            f"Finished: captured {summary.captured_count} conversation(s) "
-            f"(reason={summary.stopped_reason})."
-        )
+        if args.sync_uncaptured:
+            summary = walker.sync_uncaptured()
+            print(
+                f"Finished sync: captured {summary.captured_count} conversation(s), "
+                f"skipped {summary.skipped_count} seen row(s) across filters {list(summary.filters_visited)} "
+                f"(reason={summary.stopped_reason})."
+            )
+        else:
+            summary = walker.run()
+            print(
+                f"Finished: captured {summary.captured_count} conversation(s) "
+                f"(reason={summary.stopped_reason})."
+            )
         if summary.stopped_reason in {"navigated_away_from_messaging", "captcha_detected"}:
             return 3
         return 0

@@ -10,6 +10,7 @@ from typing import Any, Iterator, Optional, Protocol
 from urllib.parse import urlsplit
 
 from kass_collector_automation.mouse import ScreenRect
+from kass_contracts import canonicalize_linkedin_thread_id
 
 
 _ACTIVE_MARKER = ". Active conversation"
@@ -26,6 +27,78 @@ _CAPTCHA_PHRASE_RE = re.compile(
     r"|press\s*&\s*hold|security verification|funcaptcha|hcaptcha|arkose)",
     re.IGNORECASE,
 )
+
+
+_FILTER_ALIASES: tuple[tuple[str, str, bool], ...] = (
+    ("filter messages", "filter_menu", True),
+    ("more filters", "filter_menu", True),
+    ("inbox filter", "filter_menu", True),
+    ("filters", "filter_menu", True),
+    ("filter", "filter_menu", True),
+    ("focused inbox", "focused", False),
+    ("focused", "focused", False),
+    ("other inbox", "other", False),
+    ("other", "other", False),
+    ("unread", "unread", False),
+    ("my connections", "my connections", False),
+    ("connections", "my connections", False),
+    ("inmail", "inmail", False),
+    ("starred", "starred", False),
+    ("archived", "archived", False),
+    ("spam", "spam", False),
+    ("jobs", "jobs", False),
+    ("all messages", "all", False),
+    ("all", "all", False),
+)
+
+_FILTER_CONTROL_TYPES = frozenset(
+    {
+        "ButtonControl",
+        "TabItemControl",
+        "RadioButtonControl",
+        "CheckBoxControl",
+        "MenuItemControl",
+        "ComboBoxControl",
+    }
+)
+_MENU_ITEM_CONTROL_TYPES = frozenset(
+    {
+        "MenuItemControl",
+        "ListItemControl",
+        "ButtonControl",
+        "RadioButtonControl",
+        "CheckBoxControl",
+        "TabItemControl",
+    }
+)
+_THREAD_URL_RE = re.compile(r"/messaging/thread/([^/?#]+)", re.IGNORECASE)
+
+
+def extract_thread_id_from_url(url: Optional[str]) -> Optional[str]:
+    """Extract and canonicalize a LinkedIn conversation thread ID from Chrome's URL."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    m = _THREAD_URL_RE.search(raw)
+    if not m:
+        return None
+    return canonicalize_linkedin_thread_id(m.group(1)) or m.group(1)
+
+
+def match_filter_label(raw_name: str) -> tuple[Optional[str], bool]:
+    """Map an accessible control Name to (canonical_filter_key, is_menu_trigger)."""
+    cleaned = " ".join((raw_name or "").split()).strip().lower()
+    if not cleaned:
+        return None, False
+    # Strip trailing badges/counts or accessibility suffix words (e.g. "Unread (4)", "Focused tab, selected")
+    cleaned = re.sub(r"[,\.]\s*(?:selected|pressed|checked|active|tab)\b.*$", "", cleaned).strip()
+    cleaned = re.sub(r"\s*\(\d+\)\s*$", "", cleaned).strip()
+    cleaned = re.sub(r"\s+\d+\s*$", "", cleaned).strip()
+    cleaned = re.sub(r"\s+filter$", "", cleaned).strip()
+    for phrase, key, is_menu in _FILTER_ALIASES:
+        if cleaned == phrase:
+            return key, is_menu
+    return None, False
 
 
 def is_linkedin_messaging_url(url: str) -> bool:
@@ -56,6 +129,15 @@ class ConversationRow:
 
 
 @dataclass(frozen=True)
+class FilterControl:
+    name: str
+    canonical_key: str
+    rect: ScreenRect
+    is_selected: bool = False
+    is_menu_trigger: bool = False
+
+
+@dataclass(frozen=True)
 class MessagingSnapshot:
     window_title: str
     rows: tuple[ConversationRow, ...]
@@ -64,6 +146,8 @@ class MessagingSnapshot:
     page_url: Optional[str] = None
     safety_stop_reason: Optional[str] = None
     safety_stop_detail: Optional[str] = None
+    filters: tuple[FilterControl, ...] = ()
+    filter_menu_button: Optional[FilterControl] = None
 
 
 class MessagingUIBackend(Protocol):
@@ -121,6 +205,28 @@ def _safe_is_offscreen(ctrl: Any) -> bool:
         return bool(getattr(ctrl, "IsOffscreen", False))
     except Exception:
         return False
+
+
+def _safe_is_selected(ctrl: Any, raw_name: str) -> bool:
+    if hasattr(ctrl, "GetSelectionItemPattern"):
+        try:
+            sp = ctrl.GetSelectionItemPattern()
+            if sp is not None and bool(getattr(sp, "IsSelected", False)):
+                return True
+        except Exception:
+            pass
+    if hasattr(ctrl, "GetTogglePattern"):
+        try:
+            tp = ctrl.GetTogglePattern()
+            if tp is not None and int(getattr(tp, "ToggleState", 0)) == 1:
+                return True
+        except Exception:
+            pass
+    aria = str(getattr(ctrl, "AriaProperties", "") or "").lower()
+    if any(tok in aria for tok in ("selected=true", "pressed=true", "checked=true")):
+        return True
+    lowered = (raw_name or "").lower()
+    return any(tok in lowered for tok in (", selected", ", pressed", ", checked"))
 
 
 def _collect_control_text(ctrl: Any, *, max_nodes: int = 120) -> str:
@@ -296,6 +402,112 @@ class WindowsChromeMessagingUIA:
             if "conversation list" in _safe_name(ctrl).lower():
                 return ctrl
         return None
+
+    def _discover_filters(
+        self,
+        search_root: Any,
+        *,
+        list_rect: Optional[ScreenRect],
+        viewport: Optional[ScreenRect],
+    ) -> tuple[list[FilterControl], Optional[FilterControl]]:
+        filters: list[FilterControl] = []
+        seen_keys: set[str] = set()
+        menu_btn: Optional[FilterControl] = None
+
+        for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
+            ctype = getattr(ctrl, "ControlTypeName", None)
+            if ctype not in _FILTER_CONTROL_TYPES:
+                continue
+            raw_name = _safe_name(ctrl)
+            key, is_menu = match_filter_label(raw_name)
+            if key is None:
+                continue
+
+            raw_rect = _safe_rect(ctrl)
+            if raw_rect is None or raw_rect.width < 20 or raw_rect.height < 16:
+                continue
+            clipped = self._clip_filter_rect(ctrl, raw_rect, viewport)
+            if clipped is None:
+                continue
+
+            # Keep within the messaging sidebar header zone (above Conversation List)
+            if list_rect is not None:
+                if clipped.top >= list_rect.top - 2:
+                    continue
+                if clipped.top < list_rect.top - 240:
+                    continue
+                if clipped.left > list_rect.right + 180:
+                    continue
+
+            selected = _safe_is_selected(ctrl, raw_name)
+            fc = FilterControl(
+                name=raw_name,
+                canonical_key=key,
+                rect=clipped,
+                is_selected=selected,
+                is_menu_trigger=is_menu,
+            )
+            if is_menu:
+                if menu_btn is None:
+                    menu_btn = fc
+            elif key not in seen_keys:
+                seen_keys.add(key)
+                filters.append(fc)
+
+        filters.sort(key=lambda f: (f.rect.top, f.rect.left))
+        return filters, menu_btn
+
+    def _clip_filter_rect(
+        self, ctrl: Any, rect: ScreenRect, viewport: Optional[ScreenRect]
+    ) -> Optional[ScreenRect]:
+        if viewport is not None and viewport.width > 0 and viewport.height > 0:
+            left = max(rect.left, viewport.left)
+            top = max(rect.top, viewport.top)
+            right = min(rect.right, viewport.right)
+            bottom = min(rect.bottom, viewport.bottom)
+            if right - left < 20 or bottom - top < 16:
+                return None
+            return ScreenRect(left=left, top=top, right=right, bottom=bottom)
+        if _safe_is_offscreen(ctrl):
+            return None
+        return rect
+
+    def inspect_filter_menu_items(self) -> tuple[FilterControl, ...]:
+        """Inspect currently visible popup/dropdown filter items after clicking a filter menu button."""
+        win = self._find_chrome_window()
+        doc_root = self._find_document_root(win)
+        viewport = _safe_rect(doc_root) if doc_root is not None else _safe_rect(win)
+        items: list[FilterControl] = []
+        seen_keys: set[str] = set()
+
+        for ctrl in _iter_controls(doc_root or win, max_nodes=self.max_walk_nodes):
+            ctype = getattr(ctrl, "ControlTypeName", None)
+            if ctype not in _MENU_ITEM_CONTROL_TYPES:
+                continue
+            raw_name = _safe_name(ctrl)
+            key, is_menu = match_filter_label(raw_name)
+            if key is None or is_menu:
+                continue
+            raw_rect = _safe_rect(ctrl)
+            if raw_rect is None:
+                continue
+            clipped = self._clip_filter_rect(ctrl, raw_rect, viewport)
+            if clipped is None or clipped.height > 80:
+                continue
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            items.append(
+                FilterControl(
+                    name=raw_name,
+                    canonical_key=key,
+                    rect=clipped,
+                    is_selected=_safe_is_selected(ctrl, raw_name),
+                    is_menu_trigger=False,
+                )
+            )
+        items.sort(key=lambda f: (f.rect.top, f.rect.left))
+        return tuple(items)
 
     def _clip_to_viewport(
         self, ctrl: Any, rect: ScreenRect, viewport: Optional[ScreenRect]
@@ -620,6 +832,13 @@ class WindowsChromeMessagingUIA:
                 bottom=max(r.rect.bottom for r in rows),
             )
 
+        filters: list[FilterControl] = []
+        filter_menu_button: Optional[FilterControl] = None
+        if safety_stop_reason is None:
+            filters, filter_menu_button = self._discover_filters(
+                search_root, list_rect=list_rect, viewport=viewport
+            )
+
         return MessagingSnapshot(
             window_title=win_title,
             rows=tuple(rows),
@@ -628,4 +847,6 @@ class WindowsChromeMessagingUIA:
             page_url=page_url,
             safety_stop_reason=safety_stop_reason,
             safety_stop_detail=safety_stop_detail,
+            filters=tuple(filters),
+            filter_menu_button=filter_menu_button,
         )

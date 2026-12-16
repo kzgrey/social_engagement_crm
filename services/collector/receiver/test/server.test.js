@@ -422,5 +422,15 @@ test('GET /captures/latest returns latest capture metadata and enforces API key 
     assert.equal(latestBody.capture.filename, '0001.html');
     assert.equal(latestBody.capture.threadId, 'thread-latest');
     assert.equal(latestBody.capture.messageCount, 2);
+
+    const knownRes = await fetch(`${baseUrl}/captures/known`, {
+      headers: { 'X-API-Key': 'secret-token' },
+    });
+    assert.equal(knownRes.status, 200);
+    const knownBody = await knownRes.json();
+    assert.equal(knownBody.ok, true);
+    assert.equal(knownBody.count, 1);
+    assert.deepEqual(knownBody.threadIds, ['thread-latest']);
+    assert.equal(knownBody.entries[0].messageCount, 2);
   });
 });

@@ -24,13 +24,16 @@ from kass_collector_automation.mouse import (
     pick_random_screen_point,
     pick_safe_target_point,
 )
-from kass_collector_automation.receiver_client import CaptureReceipt
+from kass_collector_automation.receiver_client import CaptureReceipt, KnownCaptures
 from kass_collector_automation.windows_chrome_uia import (
     ConversationRow,
+    FilterControl,
     MessagingSnapshot,
     WindowsChromeMessagingUIA,
     clean_conversation_row_title,
+    extract_thread_id_from_url,
     is_linkedin_messaging_url,
+    match_filter_label,
 )
 from kass_contracts import RawCapture
 
@@ -935,6 +938,338 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertEqual(summary.captured_count, 0)
         self.assertEqual(summary.stopped_reason, "resume_target_not_found")
         self.assertEqual(inp.clicks, [])
+
+    def test_extract_thread_id_from_url_and_match_filter_label(self) -> None:
+        self.assertEqual(
+            extract_thread_id_from_url(
+                "https://www.linkedin.com/messaging/thread/02819b85-e6c2-402d-8742-9ee9ef5fa6ed/"
+            ),
+            "02819b85-e6c2-402d-8742-9ee9ef5fa6ed",
+        )
+        # Decodes base64 2-... token to canonical UUID
+        self.assertEqual(
+            extract_thread_id_from_url(
+                "https://www.linkedin.com/messaging/thread/2-MDI4MTliODUtZTZjMi00MDJkLTg3NDItOWVlOWVmNWZhNmVkXzIwMA==/"
+            ),
+            "02819b85-e6c2-402d-8742-9ee9ef5fa6ed",
+        )
+        self.assertIsNone(extract_thread_id_from_url("https://www.linkedin.com/messaging/"))
+        self.assertEqual(match_filter_label("Unread (4)"), ("unread", False))
+        self.assertEqual(match_filter_label("Focused, selected"), ("focused", False))
+        self.assertEqual(match_filter_label("My Connections"), ("my connections", False))
+        self.assertEqual(match_filter_label("Filter messages"), ("filter_menu", True))
+
+    def test_uia_discovers_filter_pills_and_dropdown_menu_items(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _SelPattern:
+            def __init__(self, selected: bool) -> None:
+                self.IsSelected = selected
+
+        class _Node:
+            def __init__(
+                self,
+                *,
+                name: str = "",
+                control_type: str = "PaneControl",
+                rect: _Rect | None = None,
+                selected: bool = False,
+                children=None,
+            ) -> None:
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self.IsOffscreen = False
+                self._selected = selected
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+            def GetSelectionItemPattern(self):
+                return _SelPattern(self._selected)
+
+        # Global nav button far above messaging list (>240px above list_rect.top=320) -> ignored
+        global_nav = _Node(name="All", control_type="ButtonControl", rect=_Rect(200, 30, 260, 70))
+        tab_focused = _Node(name="Focused", control_type="TabItemControl", rect=_Rect(110, 250, 190, 285), selected=True)
+        tab_other = _Node(name="Other", control_type="TabItemControl", rect=_Rect(195, 250, 265, 285), selected=False)
+        pill_unread = _Node(name="Unread (2)", control_type="ButtonControl", rect=_Rect(110, 288, 185, 315))
+        menu_btn = _Node(name="Filter", control_type="ButtonControl", rect=_Rect(290, 288, 350, 315))
+        conv_list = _Node(
+            name="Conversation List",
+            control_type="ListControl",
+            children=[
+                _Node(
+                    control_type="ListItemControl",
+                    rect=_Rect(100, 325, 420, 415),
+                    children=[_Node(name="Alice . Active conversation", control_type="TextControl")],
+                )
+            ],
+        )
+        # Menu popup shown when Filter is clicked
+        menu_archived = _Node(name="Archived", control_type="MenuItemControl", rect=_Rect(290, 330, 410, 365))
+        menu_spam = _Node(name="Spam", control_type="MenuItemControl", rect=_Rect(290, 366, 410, 400))
+
+        doc = _Node(
+            name="Messaging | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(0, 20, 1400, 900),
+            children=[global_nav, tab_focused, tab_other, pill_unread, menu_btn, conv_list, menu_archived, menu_spam],
+        )
+        desktop = _Node(children=[_Node(name="Messaging | LinkedIn - Google Chrome", control_type="WindowControl", children=[doc])])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return desktop
+
+        uia = WindowsChromeMessagingUIA(_auto=_FakeAuto())
+        snap = uia.inspect_messaging()
+        self.assertEqual([f.canonical_key for f in snap.filters], ["focused", "other", "unread"])
+        self.assertTrue(snap.filters[0].is_selected)
+        self.assertFalse(snap.filters[1].is_selected)
+        self.assertIsNotNone(snap.filter_menu_button)
+        assert snap.filter_menu_button is not None
+        self.assertEqual(snap.filter_menu_button.canonical_key, "filter_menu")
+
+        menu_items = uia.inspect_filter_menu_items()
+        self.assertIn("archived", [m.canonical_key for m in menu_items])
+        self.assertIn("spam", [m.canonical_key for m in menu_items])
+
+    def test_sync_uncaptured_reloads_iterates_filters_skips_seen_and_resets_toggles(self) -> None:
+        list_rect = ScreenRect(100, 320, 420, 750)
+        f_focused = FilterControl("Focused", "focused", ScreenRect(110, 250, 190, 285), is_selected=True)
+        f_unread_off = FilterControl("Unread", "unread", ScreenRect(110, 288, 185, 315), is_selected=False)
+        f_unread_on = FilterControl("Unread", "unread", ScreenRect(110, 288, 185, 315), is_selected=True)
+        f_other = FilterControl("Other", "other", ScreenRect(195, 250, 265, 285), is_selected=False)
+        f_other_on = FilterControl("Other", "other", ScreenRect(195, 250, 265, 285), is_selected=True)
+        f_menu = FilterControl("Filter", "filter_menu", ScreenRect(290, 288, 350, 315), is_selected=False, is_menu_trigger=True)
+        f_archived_menu = FilterControl("Archived", "archived", ScreenRect(290, 330, 410, 365), is_selected=False)
+
+        row_seen = ConversationRow(0, "Alice Seen Dec 10", True, ScreenRect(100, 330, 420, 410), "Alice")
+        row_new_focused = ConversationRow(1, "New Focused Dec 16", False, ScreenRect(100, 415, 420, 495), "New Focused")
+        row_new_focused_active = ConversationRow(1, "New Focused Dec 16", True, ScreenRect(100, 415, 420, 495), "New Focused . Active conversation")
+        row_unread_only = ConversationRow(0, "Unread Thread Dec 14", False, ScreenRect(100, 330, 420, 410), "Unread Thread")
+        row_unread_active = ConversationRow(0, "Unread Thread Dec 14", True, ScreenRect(100, 330, 420, 410), "Unread Thread . Active conversation")
+        row_other_only = ConversationRow(0, "Other Thread Dec 15", False, ScreenRect(100, 330, 420, 410), "Other Thread")
+        row_other_active = ConversationRow(0, "Other Thread Dec 15", True, ScreenRect(100, 330, 420, 410), "Other Thread . Active conversation")
+        row_arch_only = ConversationRow(0, "Archived Thread May 3", False, ScreenRect(100, 330, 420, 410), "Archived Thread")
+        row_arch_active = ConversationRow(0, "Archived Thread May 3", True, ScreenRect(100, 330, 420, 410), "Archived Thread . Active conversation")
+
+        class _StatefulSyncUI:
+            def __init__(self) -> None:
+                self.reloaded = False
+                self.active_filter = "focused"
+                self.unread_on = False
+                self.active_row_title = "Alice Seen Dec 10"
+
+            def focus_chrome_window(self) -> str:
+                return "Messaging | LinkedIn - Google Chrome"
+
+            def inspect_filter_menu_items(self) -> tuple[FilterControl, ...]:
+                return (f_archived_menu,)
+
+            def inspect_messaging(self) -> MessagingSnapshot:
+                if not self.reloaded:
+                    return MessagingSnapshot(
+                        "Messaging | LinkedIn",
+                        (row_seen, row_new_focused),
+                        active_index=0,
+                        list_rect=list_rect,
+                        page_url="https://www.linkedin.com/messaging/thread/t-seen/",
+                        filters=(f_focused, f_unread_off, f_other),
+                        filter_menu_button=f_menu,
+                    )
+                if self.unread_on:
+                    rows = (
+                        row_unread_active if self.active_row_title == row_unread_only.title else row_unread_only,
+                    )
+                    return MessagingSnapshot(
+                        "Messaging | LinkedIn",
+                        rows,
+                        active_index=0 if rows[0].is_active else None,
+                        list_rect=list_rect,
+                        page_url="https://www.linkedin.com/messaging/",
+                        filters=(f_focused, f_unread_on, f_other),
+                        filter_menu_button=f_menu,
+                    )
+                if self.active_filter == "other":
+                    rows = (
+                        row_other_active if self.active_row_title == row_other_only.title else row_other_only,
+                    )
+                    return MessagingSnapshot(
+                        "Messaging | LinkedIn",
+                        rows,
+                        active_index=0 if rows[0].is_active else None,
+                        list_rect=list_rect,
+                        page_url="https://www.linkedin.com/messaging/",
+                        filters=(f_focused, f_unread_off, f_other_on),
+                        filter_menu_button=f_menu,
+                    )
+                if self.active_filter == "archived":
+                    rows = (
+                        row_arch_active if self.active_row_title == row_arch_only.title else row_arch_only,
+                    )
+                    return MessagingSnapshot(
+                        "Messaging | LinkedIn",
+                        rows,
+                        active_index=0 if rows[0].is_active else None,
+                        list_rect=list_rect,
+                        page_url="https://www.linkedin.com/messaging/",
+                        filters=(f_focused, f_unread_off, f_other),
+                        filter_menu_button=f_menu,
+                    )
+                # Default: focused
+                r1 = row_new_focused_active if self.active_row_title == row_new_focused.title else row_new_focused
+                return MessagingSnapshot(
+                    "Messaging | LinkedIn",
+                    (row_seen, r1),
+                    active_index=1 if r1.is_active else 0,
+                    list_rect=list_rect,
+                    page_url="https://www.linkedin.com/messaging/",
+                    filters=(f_focused, f_unread_off, f_other),
+                    filter_menu_button=f_menu,
+                )
+
+        ui = _StatefulSyncUI()
+        receipts = [
+            CaptureReceipt("c1", "0001.html", "/tmp/0001.html", "linkedin-conversation", "t-new-focused", "New Focused", 2, "t1"),
+            CaptureReceipt("c2", "0002.html", "/tmp/0002.html", "linkedin-conversation", "t-unread", "Unread Thread", 1, "t2"),
+            CaptureReceipt("c3", "0003.html", "/tmp/0003.html", "linkedin-conversation", "t-other", "Other Thread", 3, "t3"),
+            CaptureReceipt("c4", "0004.html", "/tmp/0004.html", "linkedin-conversation", "t-arch", "Archived Thread", 1, "t4"),
+        ]
+        receiver = _FakeReceiver(receipts)
+
+        class _SyncInput(_FakeInput):
+            def press_hotkey(self, hotkey: str) -> None:
+                super().press_hotkey(hotkey)
+                if hotkey == "ctrl+r":
+                    ui.reloaded = True
+                    ui.active_filter = "focused"
+                    ui.unread_on = False
+                    ui.active_row_title = "Alice Seen Dec 10"
+                elif hotkey == "ctrl+shift+y":
+                    receiver.trigger_next()
+
+            def click_left(self, hold_min_s: float = 0.055, hold_max_s: float = 0.125) -> None:
+                super().click_left(hold_min_s, hold_max_s)
+                cx, cy = self.cursor
+                if f_unread_off.rect.left <= cx <= f_unread_off.rect.right and f_unread_off.rect.top <= cy <= f_unread_off.rect.bottom:
+                    ui.unread_on = not ui.unread_on
+                elif f_other.rect.left <= cx <= f_other.rect.right and f_other.rect.top <= cy <= f_other.rect.bottom:
+                    ui.active_filter = "other"
+                elif f_archived_menu.rect.left <= cx <= f_archived_menu.rect.right and f_archived_menu.rect.top <= cy <= f_archived_menu.rect.bottom:
+                    ui.active_filter = "archived"
+                elif row_new_focused.rect.top <= cy <= row_new_focused.rect.bottom and ui.active_filter == "focused" and not ui.unread_on:
+                    ui.active_row_title = row_new_focused.title
+                elif row_unread_only.rect.top <= cy <= row_unread_only.rect.bottom and ui.unread_on:
+                    ui.active_row_title = row_unread_only.title
+                elif row_other_only.rect.top <= cy <= row_other_only.rect.bottom and ui.active_filter == "other":
+                    ui.active_row_title = row_other_only.title
+                elif row_arch_only.rect.top <= cy <= row_arch_only.rect.bottom and ui.active_filter == "archived":
+                    ui.active_row_title = row_arch_only.title
+
+        store = InMemoryCheckpointStore()
+        store.save(
+            SyncCheckpoint(
+                platform_connection_id="linkedin-chrome-default",
+                resource_type=LinkedInConversationWalker.RESOURCE_TYPE,
+                scope_key=LinkedInConversationWalker.SCOPE_KEY,
+                checkpoint_data={
+                    "seen_thread_ids": ["t-seen"],
+                    "seen_fingerprints": [normalize_row_fingerprint("Alice Seen Dec 10")],
+                },
+            )
+        )
+        inp = _SyncInput()
+        clock = [0.0]
+
+        def advance_sleep(dt: float) -> None:
+            clock[0] += max(dt, 0.01)
+
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=receiver,
+            checkpoint_store=store,
+            config=WalkConfig(
+                max_conversations=10,
+                filters=("Focused", "Unread", "InMail", "Other", "Archived"),
+                min_delay_s=0.0,
+                max_delay_s=0.0,
+                reload_settle_min_s=0.1,
+                reload_settle_max_s=0.1,
+                wander_probability=0.0,
+                max_stagnant_scrolls_per_filter=1,
+            ),
+            sleep_fn=advance_sleep,
+            monotonic_fn=lambda: clock[0],
+            rng=random.Random(11),
+        )
+        summary = walker.sync_uncaptured(log=lambda _: None)
+
+        # Reloaded once with ctrl+r, skipped Alice Seen Dec 10, skipped missing InMail, captured 4 new rows!
+        self.assertEqual(inp.hotkeys[0], "ctrl+r")
+        self.assertEqual(summary.captured_count, 4)
+        self.assertEqual(summary.skipped_count, 1)
+        self.assertEqual(
+            summary.captured_thread_ids,
+            ("t-new-focused", "t-unread", "t-other", "t-arch"),
+        )
+        self.assertEqual(summary.filters_visited, ("Focused", "Unread", "Other", "Archived"))
+        self.assertFalse(ui.unread_on)  # Toggle pill reset after finishing Unread
+
+    def test_sync_uncaptured_skip_known_threads_and_seen_streak_limit(self) -> None:
+        list_rect = ScreenRect(100, 320, 420, 750)
+        f_focused = FilterControl("Focused", "focused", ScreenRect(110, 250, 190, 285), is_selected=True)
+        r0 = ConversationRow(0, "Old One Nov 1", True, ScreenRect(100, 330, 420, 410), "Old One")
+        r1 = ConversationRow(1, "Old Two Nov 2", False, ScreenRect(100, 415, 420, 495), "Old Two")
+        r2 = ConversationRow(2, "Old Three Nov 3", False, ScreenRect(100, 500, 420, 580), "Old Three")
+
+        class _ReceiverWithKnown(_FakeReceiver):
+            def get_known_captures(self, project=None) -> KnownCaptures:
+                return KnownCaptures(thread_ids=frozenset({"uuid-old-1", "uuid-old-2"}), titles=frozenset())
+
+        ui = _FakeUI(
+            [
+                MessagingSnapshot(
+                    "Messaging | LinkedIn",
+                    (r0, r1, r2),
+                    active_index=0,
+                    list_rect=list_rect,
+                    page_url="https://www.linkedin.com/messaging/thread/uuid-old-1/",
+                    filters=(f_focused,),
+                ),
+            ]
+        )
+        inp = _FakeInput()
+        clock = [0.0]
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=_ReceiverWithKnown([]),
+            config=WalkConfig(
+                max_conversations=10,
+                filters=("Focused",),
+                skip_known_threads=True,
+                seen_streak_limit=1,
+                min_delay_s=0.0,
+                max_delay_s=0.0,
+                reload_settle_min_s=0.01,
+                reload_settle_max_s=0.01,
+                wander_probability=0.0,
+            ),
+            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + max(dt, 0.01)),
+            monotonic_fn=lambda: clock[0],
+            rng=random.Random(1),
+        )
+        summary = walker.sync_uncaptured(log=lambda _: None)
+        # First row matched known thread ID from URL -> cached & skipped -> seen_streak_limit=1 stopped cleanly!
+        self.assertEqual(summary.captured_count, 0)
+        self.assertEqual(summary.skipped_count, 1)
+        self.assertEqual(inp.hotkeys, ["ctrl+r"])  # Never triggered ctrl+shift+y!
 
 
 if __name__ == "__main__":

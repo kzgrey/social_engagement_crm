@@ -7,6 +7,7 @@ import time
 from typing import Callable, Optional
 
 from kass_canonical import SyncCheckpoint
+from kass_contracts import canonicalize_linkedin_thread_id
 from kass_collector_automation.checkpoint import CheckpointStore, InMemoryCheckpointStore
 from kass_collector_automation.mouse import (
     InputBackend,
@@ -14,8 +15,28 @@ from kass_collector_automation.mouse import (
     pick_random_screen_point,
     pick_safe_target_point,
 )
-from kass_collector_automation.receiver_client import CaptureReceipt, ReceiverClient
-from kass_collector_automation.windows_chrome_uia import ConversationRow, MessagingSnapshot, MessagingUIBackend
+from kass_collector_automation.receiver_client import CaptureReceipt, KnownCaptures, ReceiverClient
+from kass_collector_automation.windows_chrome_uia import (
+    ConversationRow,
+    FilterControl,
+    MessagingSnapshot,
+    MessagingUIBackend,
+    extract_thread_id_from_url,
+    match_filter_label,
+)
+
+
+DEFAULT_LINKEDIN_FILTERS: tuple[str, ...] = (
+    "Focused",
+    "Unread",
+    "My Connections",
+    "InMail",
+    "Starred",
+    "Other",
+    "Archived",
+    "Spam",
+)
+_TOGGLE_FILTER_KEYS = frozenset({"unread", "my connections", "inmail", "starred", "jobs"})
 
 
 @dataclass(frozen=True)
@@ -37,6 +58,15 @@ class WalkConfig:
     resume_target: str = ""
     max_resume_scrolls: int = 80
     resume_stagnant_limit: int = 8
+    reload_hotkey: str = "ctrl+r"
+    reload_settle_min_s: float = 2.5
+    reload_settle_max_s: float = 4.5
+    reload_timeout_s: float = 20.0
+    filters: tuple[str, ...] = DEFAULT_LINKEDIN_FILTERS
+    seen_streak_limit: int = 15
+    max_scrolls_per_filter: int = 80
+    max_stagnant_scrolls_per_filter: int = 5
+    skip_known_threads: bool = False
 
 
 def normalize_row_fingerprint(raw_title: str) -> str:
@@ -74,6 +104,8 @@ class WalkSummary:
     captured_count: int
     captured_thread_ids: tuple[str, ...]
     stopped_reason: str
+    filters_visited: tuple[str, ...] = ()
+    skipped_count: int = 0
 
 
 class LinkedInConversationWalker:
@@ -192,9 +224,9 @@ class LinkedInConversationWalker:
         if fp and fp not in seen_fps:
             seen_fps.append(fp)
 
-        # Keep bounded trailing history in checkpoint
-        bounded_ids = seen_ids[-250:]
-        bounded_fps = seen_fps[-250:]
+        # Keep generous trailing history in checkpoint across filters & sessions
+        bounded_ids = seen_ids[-10000:]
+        bounded_fps = seen_fps[-10000:]
         self.checkpoint_store.save(
             SyncCheckpoint(
                 platform_connection_id=self.config.platform_connection_id,
@@ -348,6 +380,361 @@ class LinkedInConversationWalker:
             wx, wy = pick_random_screen_point(bounds, rng=self.rng)
             self.input_backend.move_mouse_human(wx, wy)
             self.sleep(self.rng.uniform(0.15, 0.70))
+
+    def reload_messaging(self, *, log: Callable[[str], None]) -> MessagingSnapshot:
+        """Reload the LinkedIn Messaging page cleanly and wait for the sidebar to settle."""
+        before = self.ui.inspect_messaging()
+        if before.safety_stop_reason:
+            log(
+                f"Safety stop before reload ({before.safety_stop_reason}): "
+                f"{before.safety_stop_detail or 'aborted'}"
+            )
+            return before
+
+        log(f"Reloading LinkedIn Messaging ({self.config.reload_hotkey})...")
+        self.input_backend.press_hotkey(self.config.reload_hotkey)
+        settle_s = self.rng.uniform(self.config.reload_settle_min_s, self.config.reload_settle_max_s)
+        self.sleep(settle_s)
+
+        deadline = self.monotonic() + self.config.reload_timeout_s
+        last_snap = self.ui.inspect_messaging()
+        while self.monotonic() < deadline:
+            if last_snap.safety_stop_reason:
+                return last_snap
+            if last_snap.rows:
+                return last_snap
+            self.sleep(0.5)
+            last_snap = self.ui.inspect_messaging()
+        return last_snap
+
+    def _wait_for_filter_settled(
+        self, target_key: str, prior_sig: tuple[str, ...]
+    ) -> MessagingSnapshot:
+        self.sleep(self.rng.uniform(1.2, 2.2))
+        deadline = self.monotonic() + min(self.config.transition_timeout_s, 5.0)
+        snap = self.ui.inspect_messaging()
+        while self.monotonic() < deadline:
+            if snap.safety_stop_reason:
+                return snap
+            sig = tuple(normalize_row_fingerprint(r.title) for r in snap.rows[:3])
+            matched = next((f for f in snap.filters if f.canonical_key == target_key), None)
+            if sig != prior_sig or (matched is not None and matched.is_selected):
+                return snap
+            self.sleep(0.35)
+            snap = self.ui.inspect_messaging()
+        return snap
+
+    def _click_control(self, ctrl: FilterControl) -> None:
+        tx, ty = pick_safe_target_point(ctrl.rect, rng=self.rng)
+        self.input_backend.move_mouse_human(tx, ty)
+        self.input_backend.click_left()
+
+    def _deactivate_toggle_filters(
+        self, active_toggles: list[str], *, log: Callable[[str], None]
+    ) -> Optional[str]:
+        if not active_toggles:
+            return None
+        snap = self.ui.inspect_messaging()
+        if snap.safety_stop_reason:
+            return snap.safety_stop_reason
+        while active_toggles:
+            toggle_key = active_toggles.pop(0)
+            ctrl = next(
+                (f for f in snap.filters if f.canonical_key == toggle_key and f.is_selected),
+                None,
+            )
+            if ctrl is not None:
+                log(f"  Resetting toggle filter '{ctrl.name}'...")
+                prior_sig = tuple(normalize_row_fingerprint(r.title) for r in snap.rows[:3])
+                self._click_control(ctrl)
+                snap = self._wait_for_filter_settled(toggle_key, prior_sig)
+                if snap.safety_stop_reason:
+                    return snap.safety_stop_reason
+        return None
+
+    def _select_filter(
+        self,
+        filter_name: str,
+        active_toggles: list[str],
+        *,
+        log: Callable[[str], None],
+    ) -> tuple[bool, Optional[str]]:
+        stop_reason = self._deactivate_toggle_filters(active_toggles, log=log)
+        if stop_reason:
+            return False, stop_reason
+
+        target_key, _ = match_filter_label(filter_name)
+        target_key = target_key or filter_name.strip().lower()
+        snap = self.ui.inspect_messaging()
+        if snap.safety_stop_reason:
+            return False, snap.safety_stop_reason
+
+        prior_sig = tuple(normalize_row_fingerprint(r.title) for r in snap.rows[:3])
+        direct = next((f for f in snap.filters if f.canonical_key == target_key), None)
+        if direct is not None:
+            if direct.is_selected:
+                log(f"Filter '{filter_name}' is already selected.")
+                return True, None
+            log(f"Selecting filter '{direct.name}'...")
+            self._click_control(direct)
+            after = self._wait_for_filter_settled(target_key, prior_sig)
+            if after.safety_stop_reason:
+                return False, after.safety_stop_reason
+            if target_key in _TOGGLE_FILTER_KEYS:
+                active_toggles.append(target_key)
+            return True, None
+
+        inspect_menu_fn = getattr(self.ui, "inspect_filter_menu_items", None)
+        if snap.filter_menu_button is not None and callable(inspect_menu_fn):
+            log(
+                f"Opening filter menu '{snap.filter_menu_button.name}' to locate '{filter_name}'..."
+            )
+            self._click_control(snap.filter_menu_button)
+            self.sleep(self.rng.uniform(0.6, 1.1))
+            menu_items = inspect_menu_fn()
+            choice = next((m for m in menu_items if m.canonical_key == target_key), None)
+            if choice is not None:
+                log(f"Selecting menu filter '{choice.name}'...")
+                self._click_control(choice)
+                after = self._wait_for_filter_settled(target_key, prior_sig)
+                if after.safety_stop_reason:
+                    return False, after.safety_stop_reason
+                if target_key in _TOGGLE_FILTER_KEYS:
+                    active_toggles.append(target_key)
+                return True, None
+            self.input_backend.press_hotkey("escape")
+            self.sleep(self.rng.uniform(0.3, 0.6))
+
+        log(f"Filter '{filter_name}' not visible in LinkedIn UI; skipping.")
+        return False, None
+
+    def _load_known_thread_ids(self, seen_threads: list[str]) -> set[str]:
+        known_ids: set[str] = set()
+        for raw_tid in seen_threads:
+            known_ids.add(raw_tid)
+            canon = canonicalize_linkedin_thread_id(raw_tid)
+            if canon:
+                known_ids.add(canon)
+
+        get_known_fn = getattr(self.receiver, "get_known_captures", None)
+        if callable(get_known_fn):
+            try:
+                known: KnownCaptures = get_known_fn()
+                known_ids.update(known.thread_ids)
+            except Exception:
+                pass
+        return known_ids
+
+    def sync_uncaptured(self, *, log: Callable[[str], None] = print) -> WalkSummary:
+        """Reload LinkedIn Messaging, iterate all filters, and capture only uncaptured conversations."""
+        win_title = self.ui.focus_chrome_window()
+        log(f"Attached to Chrome window: {win_title}")
+
+        seen_threads, seen_fps, _last_fp, _fallback_title = self._load_checkpoint_state()
+        seen_fps_set = set(seen_fps)
+        known_thread_ids = self._load_known_thread_ids(seen_threads)
+        captured_ids: list[str] = []
+        filters_visited: list[str] = []
+        skipped_count = 0
+        stopped_reason = "all_filters_synced"
+
+        reloaded = self.reload_messaging(log=log)
+        if reloaded.safety_stop_reason:
+            log(
+                f"Safety stop ({reloaded.safety_stop_reason}): "
+                f"{reloaded.safety_stop_detail or 'aborted'}"
+            )
+            return WalkSummary(
+                captured_count=0,
+                captured_thread_ids=(),
+                stopped_reason=reloaded.safety_stop_reason,
+                filters_visited=(),
+                skipped_count=0,
+            )
+
+        active_toggles: list[str] = []
+        filters_to_check = self.config.filters or DEFAULT_LINKEDIN_FILTERS
+
+        for filter_name in filters_to_check:
+            if len(captured_ids) >= self.config.max_conversations:
+                stopped_reason = "max_conversations_reached"
+                break
+
+            selected, stop_reason = self._select_filter(
+                filter_name, active_toggles, log=log
+            )
+            if stop_reason:
+                stopped_reason = stop_reason
+                break
+            if not selected:
+                continue
+
+            filters_visited.append(filter_name)
+            visited_fps_in_filter: set[str] = set()
+            seen_streak = 0
+            stagnant_scrolls = 0
+            scroll_count = 0
+            last_tail_sig: tuple[str, ...] = ()
+
+            while len(captured_ids) < self.config.max_conversations:
+                snap = self.ui.inspect_messaging()
+                if snap.safety_stop_reason:
+                    log(
+                        f"Safety stop ({snap.safety_stop_reason}): "
+                        f"{snap.safety_stop_detail or 'aborted'}"
+                    )
+                    stopped_reason = snap.safety_stop_reason
+                    return WalkSummary(
+                        captured_count=len(captured_ids),
+                        captured_thread_ids=tuple(captured_ids),
+                        stopped_reason=stopped_reason,
+                        filters_visited=tuple(filters_visited),
+                        skipped_count=skipped_count,
+                    )
+
+                if not snap.rows:
+                    log(f"  No conversations visible under '{filter_name}'.")
+                    break
+
+                row_fps = [normalize_row_fingerprint(r.title) for r in snap.rows]
+                next_candidate: Optional[tuple[ConversationRow, str]] = None
+                for row, rfp in zip(snap.rows, row_fps):
+                    if not rfp or rfp in visited_fps_in_filter:
+                        continue
+                    next_candidate = (row, rfp)
+                    break
+
+                if next_candidate is None:
+                    sig = tuple(row_fps[-3:])
+                    if sig == last_tail_sig:
+                        stagnant_scrolls += 1
+                    else:
+                        stagnant_scrolls = 0
+                        last_tail_sig = sig
+
+                    if (
+                        stagnant_scrolls >= self.config.max_stagnant_scrolls_per_filter
+                        or scroll_count >= self.config.max_scrolls_per_filter
+                        or snap.list_rect is None
+                    ):
+                        log(f"  Finished scanning '{filter_name}'.")
+                        break
+
+                    if not self._cursor_inside(snap.list_rect):
+                        sx, sy = pick_safe_target_point(snap.list_rect, rng=self.rng)
+                        self.input_backend.move_mouse_human(sx, sy)
+                    self.input_backend.scroll_wheel(self.config.scroll_ticks_per_attempt - 1)
+                    scroll_count += 1
+                    self.sleep(self.rng.uniform(0.85, 1.45))
+                    continue
+
+                row, row_fp = next_candidate
+                visited_fps_in_filter.add(row_fp)
+
+                if row_fp in seen_fps_set:
+                    seen_streak += 1
+                    skipped_count += 1
+                    log(
+                        f"  [skip] Already captured '{row.title[:55]}' "
+                        f"(streak={seen_streak}"
+                        + (
+                            f"/{self.config.seen_streak_limit}"
+                            if self.config.seen_streak_limit > 0
+                            else ""
+                        )
+                        + ")"
+                    )
+                    if (
+                        self.config.seen_streak_limit > 0
+                        and seen_streak >= self.config.seen_streak_limit
+                    ):
+                        log(
+                            f"  Reached {self.config.seen_streak_limit} consecutive already-captured rows "
+                            f"in '{filter_name}'; moving to next filter."
+                        )
+                        break
+                    continue
+
+                seen_streak = 0
+                current_url = snap.page_url
+                active_title = (
+                    snap.rows[snap.active_index].title if snap.active_index is not None else ""
+                )
+                if not row.is_active:
+                    self._maybe_wander_mouse(row, log=log)
+                    tx, ty = pick_safe_target_point(row.rect, rng=self.rng)
+                    log(f"  Selecting uncaptured row '{row.title[:55]}' at ({tx}, {ty})...")
+                    self.input_backend.move_mouse_human(tx, ty)
+                    self.input_backend.click_left()
+                    after_click = self._wait_for_active_change(active_title)
+                    if after_click is not None:
+                        if after_click.safety_stop_reason:
+                            stopped_reason = after_click.safety_stop_reason
+                            return WalkSummary(
+                                captured_count=len(captured_ids),
+                                captured_thread_ids=tuple(captured_ids),
+                                stopped_reason=stopped_reason,
+                                filters_visited=tuple(filters_visited),
+                                skipped_count=skipped_count,
+                            )
+                        current_url = after_click.page_url or current_url
+
+                if self.config.skip_known_threads:
+                    url_tid = extract_thread_id_from_url(current_url)
+                    if url_tid and url_tid in known_thread_ids:
+                        seen_streak += 1
+                        skipped_count += 1
+                        seen_fps_set.add(row_fp)
+                        self._save_checkpoint(
+                            url_tid, row.title, row.title, seen_threads, seen_fps
+                        )
+                        log(f"  [skip] Known thread {url_tid} ('{row.title[:50]}'); cached fingerprint.")
+                        if (
+                            self.config.seen_streak_limit > 0
+                            and seen_streak >= self.config.seen_streak_limit
+                        ):
+                            break
+                        continue
+
+                prev_receipt = self.receiver.get_latest_capture()
+                prev_id = prev_receipt.capture_id if prev_receipt else None
+                log(
+                    f"  [{len(captured_ids) + 1}/{self.config.max_conversations}] "
+                    f"[{filter_name}] Triggering {self.config.hotkey} for '{row.title[:55]}'..."
+                )
+                self.input_backend.press_hotkey(self.config.hotkey)
+                receipt = self._wait_for_new_capture(prev_id)
+                thread_key = (
+                    canonicalize_linkedin_thread_id(receipt.thread_id)
+                    or receipt.thread_id
+                    or receipt.filename
+                )
+                captured_ids.append(thread_key)
+                known_thread_ids.add(thread_key)
+                seen_fps_set.add(row_fp)
+                self._save_checkpoint(
+                    thread_key, receipt.title, row.title, seen_threads, seen_fps
+                )
+                log(
+                    f"    Saved {receipt.filename} ({receipt.message_count} messages, thread={thread_key})"
+                )
+
+                if len(captured_ids) >= self.config.max_conversations:
+                    stopped_reason = "max_conversations_reached"
+                    break
+
+                dwell = self.rng.uniform(self.config.min_delay_s, self.config.max_delay_s)
+                log(f"    Waiting {dwell:.1f}s before next conversation...")
+                self.sleep(dwell)
+
+        self._deactivate_toggle_filters(active_toggles, log=log)
+        return WalkSummary(
+            captured_count=len(captured_ids),
+            captured_thread_ids=tuple(captured_ids),
+            stopped_reason=stopped_reason,
+            filters_visited=tuple(filters_visited),
+            skipped_count=skipped_count,
+        )
 
     def run(self, *, log: Callable[[str], None] = print) -> WalkSummary:
         win_title = self.ui.focus_chrome_window()

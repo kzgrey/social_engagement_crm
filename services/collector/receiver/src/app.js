@@ -527,6 +527,56 @@ async function writeCaptureMetadataSidecar(batchDir, mainFilename, capture, capt
 }
 
 /**
+ * Scan persisted *.capture.json sidecars under repositoryPath for already-captured thread IDs/titles.
+ */
+async function collectKnownCaptures(repositoryPath, projectFilter = '') {
+  const entries = [];
+  const threadIds = new Set();
+
+  async function walk(dir, depth) {
+    if (depth > 6) return;
+    let dirEntries;
+    try {
+      dirEntries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of dirEntries) {
+      const fullPath = path.join(dir, d.name);
+      if (d.isDirectory()) {
+        await walk(fullPath, depth + 1);
+      } else if (d.isFile() && d.name.endsWith('.capture.json')) {
+        try {
+          const parsed = JSON.parse(await fs.readFile(fullPath, 'utf8'));
+          const proj = typeof parsed?.project === 'string' ? parsed.project : '';
+          if (projectFilter && proj !== projectFilter) continue;
+          const threadId = parsed?.conversation?.externalId || null;
+          if (threadId) threadIds.add(String(threadId));
+          entries.push({
+            threadId: threadId ? String(threadId) : null,
+            project: proj || null,
+            title: parsed?.title || null,
+            messageCount: Array.isArray(parsed?.conversation?.messages)
+              ? parsed.conversation.messages.length
+              : 0,
+            capturedAt: parsed?.capturedAt || null,
+          });
+        } catch {
+          // ignore malformed sidecar
+        }
+      }
+    }
+  }
+
+  await walk(repositoryPath, 0);
+  return {
+    count: threadIds.size,
+    threadIds: Array.from(threadIds),
+    entries,
+  };
+}
+
+/**
  * Create the HTTP server for the DOM capture webservice POC.
  */
 export function createCaptureServer(options = {}) {
@@ -585,6 +635,24 @@ export function createCaptureServer(options = {}) {
       sendJson(req, res, 200, {
         ok: true,
         capture: latestCapture,
+      });
+      return;
+    }
+
+    if (pathname === '/captures/known') {
+      if (req.method !== 'GET') {
+        sendJson(req, res, 405, { ok: false, error: 'Method not allowed. Use GET.' });
+        return;
+      }
+      if (!isAuthorized(req, apiKey)) {
+        sendJson(req, res, 401, { ok: false, error: 'Unauthorized: invalid or missing API key.' });
+        return;
+      }
+      const projectFilter = requestUrl.searchParams.get('project') || '';
+      const known = await collectKnownCaptures(repositoryPath, projectFilter);
+      sendJson(req, res, 200, {
+        ok: true,
+        ...known,
       });
       return;
     }
@@ -672,7 +740,7 @@ export function createCaptureServer(options = {}) {
     sendJson(req, res, 404, {
       ok: false,
       error: `Route not found: ${req.method} ${pathname}`,
-      availableEndpoints: ['GET /health', 'GET /captures/latest', 'POST /capture'],
+      availableEndpoints: ['GET /health', 'GET /captures/latest', 'GET /captures/known', 'POST /capture'],
     });
   });
 

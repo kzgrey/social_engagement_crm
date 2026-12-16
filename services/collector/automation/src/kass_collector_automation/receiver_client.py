@@ -4,7 +4,10 @@ from dataclasses import dataclass
 import json
 from typing import Optional, Protocol
 import urllib.error
+import urllib.parse
 import urllib.request
+
+from kass_contracts import canonicalize_linkedin_thread_id
 
 
 @dataclass(frozen=True)
@@ -19,8 +22,16 @@ class CaptureReceipt:
     captured_at: str
 
 
+@dataclass(frozen=True)
+class KnownCaptures:
+    thread_ids: frozenset[str]
+    titles: frozenset[str]
+
+
 class ReceiverClient(Protocol):
     def get_latest_capture(self) -> Optional[CaptureReceipt]: ...
+
+    def get_known_captures(self, project: str | None = None) -> KnownCaptures: ...
 
 
 class HttpReceiverClient:
@@ -67,3 +78,34 @@ class HttpReceiverClient:
             message_count=int(cap.get("messageCount") or 0),
             captured_at=str(cap.get("capturedAt") or ""),
         )
+
+    def get_known_captures(self, project: str | None = None) -> KnownCaptures:
+        query = f"?project={urllib.parse.quote(project)}" if project else ""
+        url = f"{self.base_url}/captures/known{query}"
+        headers: dict[str, str] = {}
+        if self.api_key:
+            headers[self.api_key_header] = self.api_key
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return KnownCaptures(thread_ids=frozenset(), titles=frozenset())
+            raise RuntimeError(f"Receiver returned HTTP {exc.code} on GET /captures/known") from exc
+        except urllib.error.URLError:
+            return KnownCaptures(thread_ids=frozenset(), titles=frozenset())
+
+        thread_ids: set[str] = set()
+        for raw_tid in body.get("threadIds") or []:
+            tid = str(raw_tid or "").strip()
+            if tid:
+                thread_ids.add(tid)
+                canon = canonicalize_linkedin_thread_id(tid)
+                if canon:
+                    thread_ids.add(canon)
+        titles: set[str] = set()
+        for entry in body.get("entries") or []:
+            if isinstance(entry, dict) and entry.get("title"):
+                titles.add(str(entry["title"]).strip().lower())
+        return KnownCaptures(thread_ids=frozenset(thread_ids), titles=frozenset(titles))
