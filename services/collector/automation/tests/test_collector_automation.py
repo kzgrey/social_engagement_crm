@@ -2068,6 +2068,148 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertEqual(summary.stopped_reason, "captcha_detected")
         self.assertEqual(summary.visited_count, 0)
 
+    def test_uia_discovers_tall_4k_and_indented_top_notification_cards(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _Node:
+            def __init__(self, *, name="", control_type="PaneControl", rect=None, value="", automation_id="", children=None):
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self._value = value
+                self.AutomationId = automation_id
+                self.AriaProperties = ""
+                self.IsOffscreen = False
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+            def GetValuePattern(self):
+                if not self._value:
+                    return None
+
+                class _VP:
+                    Value = self._value
+
+                return _VP()
+
+        omnibox = _Node(
+            name="Address bar",
+            control_type="EditControl",
+            rect=_Rect(100, 40, 1200, 75),
+            automation_id="OmniboxViewViews",
+            value="https://www.linkedin.com/notifications/?filter=mentions",
+        )
+        # Tall (500px) & slightly indented top mention card on 4K DPI must still be #0!
+        top_mention = _Node(
+            name="Unread notification. Alice mentioned you in a post with preview 10m",
+            control_type="ArticleControl",
+            rect=_Rect(1040, 260, 2060, 760),
+        )
+        c1 = _Node(
+            name="Bob mentioned you in a comment 1h",
+            control_type="ArticleControl",
+            rect=_Rect(1000, 770, 2100, 960),
+        )
+        c2 = _Node(
+            name="Carol mentioned you in a post 2h",
+            control_type="ArticleControl",
+            rect=_Rect(1000, 965, 2100, 1155),
+        )
+        doc = _Node(
+            name="Notifications | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(0, 131, 3839, 2087),
+            children=[top_mention, c1, c2],
+        )
+        win = _Node(
+            name="Notifications | LinkedIn - Google Chrome",
+            control_type="WindowControl",
+            rect=_Rect(0, 0, 3839, 2087),
+            children=[omnibox, doc],
+        )
+        root = _Node(children=[win])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return root
+
+        snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_notifications()
+        self.assertEqual(len(snap.items), 3)
+        self.assertIn("Alice mentioned you", snap.items[0].title)
+
+    def test_uia_discovers_post_expand_with_empty_button_name_or_text_span(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _Node:
+            def __init__(self, *, name="", control_type="PaneControl", rect=None, value="", automation_id="", children=None):
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self._value = value
+                self.AutomationId = automation_id
+                self.AriaProperties = ""
+                self.IsOffscreen = False
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+            def GetValuePattern(self):
+                if not self._value:
+                    return None
+
+                class _VP:
+                    Value = self._value
+
+                return _VP()
+
+        omnibox = _Node(
+            name="Address bar",
+            control_type="EditControl",
+            rect=_Rect(100, 40, 1200, 75),
+            automation_id="OmniboxViewViews",
+            value="https://www.linkedin.com/feed/update/urn:li:activity:999/",
+        )
+        btn_empty_name = _Node(
+            name="",
+            control_type="ButtonControl",
+            rect=_Rect(1500, 520, 1590, 555),
+            children=[_Node(name="... more", control_type="TextControl", rect=_Rect(1505, 524, 1585, 550))],
+        )
+        bare_span = _Node(
+            name="…more",
+            control_type="TextControl",
+            rect=_Rect(1500, 820, 1580, 850),
+        )
+        doc = _Node(
+            name="Post | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(0, 131, 3839, 2087),
+            children=[btn_empty_name, bare_span],
+        )
+        win = _Node(
+            name="Post | LinkedIn - Google Chrome",
+            control_type="WindowControl",
+            rect=_Rect(0, 0, 3839, 2087),
+            children=[omnibox, doc],
+        )
+        root = _Node(children=[win])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return root
+
+        snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_post_expansions()
+        self.assertEqual([b.name for b in snap.expand_buttons], ["... more", "…more"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -72,7 +72,7 @@ class NotificationWalkConfig:
     post_dwell_min_s: float = 1.5
     post_dwell_max_s: float = 3.5
     transition_timeout_s: float = 10.0
-    expand_scroll_attempts: int = 2
+    expand_scroll_attempts: int = 0
     max_expand_clicks_per_page: int = 6
     max_scrolls: int = 25
     max_stagnant_scrolls: int = 3
@@ -216,7 +216,8 @@ class LinkedInNotificationWalker:
             if snap.safety_stop_reason:
                 return snap
             if snap.page_url and not is_linkedin_notifications_url(snap.page_url):
-                self.sleep(self.rng.uniform(0.7, 1.2))
+                # Allow LinkedIn's SPA time to hydrate the highlighted post/comments DOM
+                self.sleep(self.rng.uniform(1.4, 2.1))
                 return self._inspect_expansions_resilient()
             self.sleep(0.35)
         return None

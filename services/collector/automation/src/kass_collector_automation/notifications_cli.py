@@ -79,9 +79,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Always re-navigate to --notifications-url via Ctrl+L even if already on /notifications",
     )
     parser.add_argument(
+        "--expand-scrolls",
+        type=int,
+        default=0,
+        help="Optional downward wheel scrolls on destination post pages while hunting for 'see more' (default: 0)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Inspect Chrome UIA tree and print visible notification cards, filter pills, and expand buttons without input",
+    )
+    parser.add_argument(
+        "--diagnostics",
+        action="store_true",
+        help="With --dry-run, also print raw UIA node diagnostics for Notifications or the active Post page",
     )
     args = parser.parse_args(argv)
 
@@ -127,8 +138,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"  #{item.index}{flag_str}: {item.title[:75]} "
                     f"(target_rect={item.target_rect.left},{item.target_rect.top}..{item.target_rect.right},{item.target_rect.bottom} -> target={pt})"
                 )
-            if not snap.items:
-                print("\nDiagnostics:")
+            if args.diagnostics or not snap.items:
+                print("\nNotification Diagnostics:")
                 for line in ui.inspect_notification_diagnostics():
                     print(f"  {line}")
         else:
@@ -139,9 +150,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"  '{btn.name}' (rect={btn.rect.left},{btn.rect.top}..{btn.rect.right},{btn.rect.bottom} -> target={pt})"
                 )
-            if not post_snap.expand_buttons:
-                print("\nDiagnostics:")
-                for line in ui.inspect_notification_diagnostics():
+            if args.diagnostics or not post_snap.expand_buttons:
+                print("\nPost Diagnostics:")
+                for line in ui.inspect_post_diagnostics():
                     print(f"  {line}")
         return 0
 
@@ -155,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         max_delay_s=args.max_delay,
         post_dwell_min_s=args.post_dwell_min,
         post_dwell_max_s=args.post_dwell_max,
+        expand_scroll_attempts=max(0, args.expand_scrolls),
         force_navigate=args.force_navigate,
     )
     walker = LinkedInNotificationWalker(

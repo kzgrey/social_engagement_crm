@@ -83,9 +83,12 @@ _NOTIF_FILTER_ALIASES: tuple[tuple[str, str], ...] = (
     ("reactions", "reactions"),
 )
 _POST_EXPAND_RE = re.compile(
-    r"^(?:[\u2026.]+\s*(?:see\s+)?more|"
-    r"(?:see|read|show)\s+more(?:\s+(?:text|of\s+this\s+post|description))?|"
-    r"see\s+more,?\s+already\s+reads.*)$",
+    r"^(?:[\u2026.]+\s*(?:see\s+)?more(?:\s*,.*)?|"
+    r"(?:see|read|show)\s+more(?:\s+(?:text|of\s+this\s+post|description|comment)|,.*)?)$",
+    re.IGNORECASE,
+)
+_POST_EXPAND_EXCLUDE_RE = re.compile(
+    r"\b(?:messaging\s+options|notifications?|jobs?|details?|suggestions?)\b",
     re.IGNORECASE,
 )
 _NOTIF_BOILERPLATE_RE = re.compile(
@@ -1150,7 +1153,8 @@ class WindowsChromeMessagingUIA:
         min_top = vp_top + 70 if viewport is not None and viewport.height > 200 else vp_top
         max_top = (list_top - 2) if list_top is not None and list_top > min_top + 20 else (vp_top + 380)
 
-        for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
+        scan_limit = max(self.max_walk_nodes, 20000)
+        for ctrl in _iter_controls(search_root, max_nodes=scan_limit):
             ctype = _safe_control_type(ctrl)
             if ctype not in _FILTER_CONTROL_TYPES and ctype != "HyperlinkControl":
                 continue
@@ -1234,14 +1238,15 @@ class WindowsChromeMessagingUIA:
         vp_top = viewport.top if viewport is not None else 0
         min_top = vp_top + 80 if viewport is not None and viewport.height > 200 else vp_top
         raw_candidates: list[tuple[Any, ScreenRect, str]] = []
+        scan_limit = max(self.max_walk_nodes, 20000)
 
         # Collect leaf-like notification card candidates (ArticleControl, ListItemControl, GroupControl)
-        for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
+        for ctrl in _iter_controls(search_root, max_nodes=scan_limit):
             ctype = _safe_control_type(ctrl)
             if ctype not in {"ArticleControl", "ListItemControl", "GroupControl"}:
                 continue
             raw_rect = _safe_rect(ctrl)
-            if raw_rect is None or raw_rect.width < 260 or raw_rect.height < 48 or raw_rect.height > 380:
+            if raw_rect is None or raw_rect.width < 260 or raw_rect.height < 48 or raw_rect.height > 720:
                 continue
             clipped = self._clip_to_viewport(ctrl, raw_rect, viewport)
             if clipped is None or clipped.top < min_top:
@@ -1277,11 +1282,11 @@ class WindowsChromeMessagingUIA:
             if not contains_child:
                 filtered.append((ctrl, rect, text))
 
-        # When >=2 cards exist, isolate the dominant notification column by left-edge + width
+        # When >=2 cards exist, isolate the main notification column without dropping indented top items
         if len(filtered) >= 2:
             clusters: dict[tuple[int, int], list[tuple[Any, ScreenRect, str]]] = {}
             for item in filtered:
-                bucket = (round(item[1].left / 24), round(item[1].width / 24))
+                bucket = (round(item[1].left / 80), round(item[1].width / 80))
                 clusters.setdefault(bucket, []).append(item)
             best_cluster = max(
                 clusters.values(),
@@ -1291,7 +1296,16 @@ class WindowsChromeMessagingUIA:
                 ),
             )
             if len(best_cluster) >= 2:
-                filtered = best_cluster
+                anchor_left = sum(it[1].left for it in best_cluster) / len(best_cluster)
+                anchor_width = sum(it[1].width for it in best_cluster) / len(best_cluster)
+                column_matched = [
+                    it
+                    for it in filtered
+                    if abs(it[1].left - anchor_left) <= 120
+                    and it[1].width >= int(anchor_width * 0.65)
+                ]
+                if column_matched:
+                    filtered = column_matched
 
         filtered.sort(key=lambda entry: (entry[1].top, entry[1].left))
         deduped: list[NotificationItem] = []
@@ -1391,14 +1405,21 @@ class WindowsChromeMessagingUIA:
         seen_rects: list[ScreenRect] = []
         vp_top = viewport.top if viewport is not None else 0
         min_top = vp_top + 80 if viewport is not None and viewport.height > 200 else vp_top
+        scan_limit = max(self.max_walk_nodes, 20000)
 
         if safety_stop_reason is None:
-            for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
+            fallback_text_candidates: list[ExpandButton] = []
+            for ctrl in _iter_controls(search_root, max_nodes=scan_limit):
                 ctype = _safe_control_type(ctrl)
-                if ctype not in {"ButtonControl", "HyperlinkControl"}:
+                if ctype not in {"ButtonControl", "HyperlinkControl", "TextControl"}:
                     continue
                 raw_name = _safe_name(ctrl)
-                if not raw_name or not _POST_EXPAND_RE.match(" ".join(raw_name.split())):
+                if not raw_name and ctype in {"ButtonControl", "HyperlinkControl"}:
+                    raw_name = _collect_control_text(ctrl, max_nodes=8)
+                normalized_name = " ".join(raw_name.split())
+                if not normalized_name or _POST_EXPAND_EXCLUDE_RE.search(normalized_name):
+                    continue
+                if not _POST_EXPAND_RE.match(normalized_name):
                     continue
                 raw_rect = _safe_rect(ctrl)
                 if raw_rect is None or raw_rect.width < 16 or raw_rect.height < 12:
@@ -1406,13 +1427,26 @@ class WindowsChromeMessagingUIA:
                 clipped = self._clip_filter_rect(ctrl, raw_rect, viewport)
                 if clipped is None or clipped.top < min_top:
                     continue
+                btn = ExpandButton(name=normalized_name, rect=clipped)
+                if ctype == "TextControl":
+                    fallback_text_candidates.append(btn)
+                    continue
                 if any(
                     abs(clipped.top - prev.top) <= 6 and abs(clipped.left - prev.left) <= 6
                     for prev in seen_rects
                 ):
                     continue
                 seen_rects.append(clipped)
-                expand_buttons.append(ExpandButton(name=raw_name, rect=clipped))
+                expand_buttons.append(btn)
+
+            for btn in fallback_text_candidates:
+                if any(
+                    abs(btn.rect.top - prev.top) <= 10 and abs(btn.rect.left - prev.left) <= 16
+                    for prev in seen_rects
+                ):
+                    continue
+                seen_rects.append(btn.rect)
+                expand_buttons.append(btn)
 
         expand_buttons.sort(key=lambda b: (b.rect.top, b.rect.left))
         content_rect: Optional[ScreenRect] = None
@@ -1435,7 +1469,7 @@ class WindowsChromeMessagingUIA:
         )
 
     def inspect_notification_diagnostics(self) -> list[str]:
-        """Collect lightweight UIA tree diagnostics when notification discovery returns 0 items."""
+        """Collect UIA diagnostics for the Notifications page (filters + card containers)."""
         win = self._find_chrome_window()
         doc_root = self._find_document_root(win)
         search_root = doc_root or win
@@ -1445,19 +1479,66 @@ class WindowsChromeMessagingUIA:
             f"Document root: {_safe_name(doc_root) if doc_root else '<none>'} (viewport={viewport})",
             f"Omnibox URL: {self._extract_chrome_url(win) or '<unavailable>'}",
         ]
-        samples: list[str] = []
-        for ctrl in _iter_controls(search_root, max_nodes=min(self.max_walk_nodes, 3000)):
+        filter_hits: list[str] = []
+        card_hits: list[str] = []
+        nodes_seen = 0
+        for ctrl in _iter_controls(search_root, max_nodes=max(self.max_walk_nodes, 20000)):
+            nodes_seen += 1
             ctype = _safe_control_type(ctrl)
-            if ctype not in {"ArticleControl", "ListItemControl", "GroupControl", "ListControl", "ButtonControl"}:
-                continue
             rect = _safe_rect(ctrl)
-            if rect is None or rect.width < 40 or rect.height < 16:
+            if rect is None:
                 continue
-            txt = (_safe_name(ctrl) or _collect_control_text(ctrl, max_nodes=25)).strip()
-            if not txt:
+            name = _safe_name(ctrl)
+            if ctype in (_FILTER_CONTROL_TYPES | {"HyperlinkControl"}) and name and rect.width <= 300 and rect.height <= 80:
+                if viewport is None or rect.top < viewport.top + 360:
+                    aria = _safe_attr(ctrl, "AriaProperties")
+                    filter_hits.append(
+                        f"{ctype}: {name[:50]!r} aria={aria[:60]!r} rect=({rect.left},{rect.top}..{rect.right},{rect.bottom})"
+                    )
+            if ctype in {"ArticleControl", "ListItemControl", "GroupControl", "ListControl"} and rect.width >= 200 and rect.height >= 40:
+                txt = (name or _collect_control_text(ctrl, max_nodes=25)).strip()
+                if txt and len(card_hits) < 35:
+                    card_hits.append(
+                        f"{ctype}: ({rect.width}x{rect.height}) rect=({rect.left},{rect.top}..{rect.right},{rect.bottom}) text={txt[:90]!r}"
+                    )
+        lines.append(f"Total UIA nodes traversed: {nodes_seen}")
+        lines.append(f"Header/filter candidates ({len(filter_hits)}):")
+        lines.extend(f"  {s}" for s in filter_hits[:25])
+        lines.append(f"Card/list candidates ({len(card_hits)}):")
+        lines.extend(f"  {s}" for s in card_hits[:35])
+        return lines
+
+    def inspect_post_diagnostics(self) -> list[str]:
+        """Collect UIA diagnostics on a LinkedIn Post page, listing all 'more'/'see'/'expand' controls."""
+        win = self._find_chrome_window()
+        doc_root = self._find_document_root(win)
+        search_root = doc_root or win
+        viewport = _safe_rect(doc_root) if doc_root is not None else _safe_rect(win)
+        lines = [
+            f"Matched Chrome window: {_safe_name(win)} ({_safe_rect(win)})",
+            f"Document root: {_safe_name(doc_root) if doc_root else '<none>'} (viewport={viewport})",
+            f"Omnibox URL: {self._extract_chrome_url(win) or '<unavailable>'}",
+        ]
+        more_hits: list[str] = []
+        nodes_seen = 0
+        for ctrl in _iter_controls(search_root, max_nodes=max(self.max_walk_nodes, 20000)):
+            nodes_seen += 1
+            ctype = _safe_control_type(ctrl)
+            name = _safe_name(ctrl)
+            child_txt = _collect_control_text(ctrl, max_nodes=6) if ctype in {"ButtonControl", "HyperlinkControl"} and not name else ""
+            probe = f"{name} {child_txt}".strip()
+            if not probe:
                 continue
-            samples.append(f"{ctype}: {txt[:80]!r} rect=({rect.left},{rect.top}..{rect.right},{rect.bottom})")
-            if len(samples) >= 25:
-                break
-        lines.extend(f"  {s}" for s in samples)
+            low = probe.lower()
+            if any(tok in low for tok in ("more", "see ", "…", "...", "expand", "show")):
+                rect = _safe_rect(ctrl)
+                aria = _safe_attr(ctrl, "AriaProperties")
+                more_hits.append(
+                    f"{ctype}: name={name[:60]!r}"
+                    + (f" child={child_txt[:40]!r}" if child_txt else "")
+                    + f" aria={aria[:50]!r} offscreen={_safe_is_offscreen(ctrl)} rect={rect}"
+                )
+        lines.append(f"Total UIA nodes traversed: {nodes_seen}")
+        lines.append(f"Controls matching more/see/ellipsis/expand ({len(more_hits)}):")
+        lines.extend(f"  {s}" for s in more_hits[:45])
         return lines
