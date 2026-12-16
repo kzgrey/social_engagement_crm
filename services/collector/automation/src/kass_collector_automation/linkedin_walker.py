@@ -498,7 +498,7 @@ class LinkedInConversationWalker:
 
         target_key, _ = match_filter_label(filter_name)
         target_key = target_key or filter_name.strip().lower()
-        snap = self.ui.inspect_messaging()
+        snap = self._inspect_resilient()
         if snap.safety_stop_reason:
             return False, snap.safety_stop_reason
 
@@ -506,8 +506,16 @@ class LinkedInConversationWalker:
         direct = next((f for f in snap.filters if f.canonical_key == target_key), None)
         if direct is not None:
             if direct.is_selected:
+                if direct.is_expanded or (
+                    snap.filter_menu_button is not None and snap.filter_menu_button.is_expanded
+                ):
+                    self.input_backend.press_hotkey("escape")
+                    self.sleep(0.35)
                 log(f"Filter '{filter_name}' is already selected.")
                 return True, None
+            if snap.filter_menu_button is not None and snap.filter_menu_button.is_expanded:
+                self.input_backend.press_hotkey("escape")
+                self.sleep(0.35)
             log(f"Selecting filter '{direct.name}'...")
             self._click_control(direct)
             after = self._wait_for_filter_settled(target_key, prior_sig)
@@ -519,11 +527,16 @@ class LinkedInConversationWalker:
 
         inspect_menu_fn = getattr(self.ui, "inspect_filter_menu_items", None)
         if snap.filter_menu_button is not None and callable(inspect_menu_fn):
-            log(
-                f"Opening filter menu '{snap.filter_menu_button.name}' to locate '{filter_name}'..."
-            )
-            self._click_control(snap.filter_menu_button)
-            self.sleep(self.rng.uniform(0.6, 1.1))
+            if not snap.filter_menu_button.is_expanded:
+                log(
+                    f"Opening filter menu '{snap.filter_menu_button.name}' to locate '{filter_name}'..."
+                )
+                self._click_control(snap.filter_menu_button)
+                self.sleep(self.rng.uniform(0.6, 1.1))
+            else:
+                log(
+                    f"Using open filter menu '{snap.filter_menu_button.name}' to locate '{filter_name}'..."
+                )
             menu_items = inspect_menu_fn()
             choice = next((m for m in menu_items if m.canonical_key == target_key), None)
             if choice is not None:

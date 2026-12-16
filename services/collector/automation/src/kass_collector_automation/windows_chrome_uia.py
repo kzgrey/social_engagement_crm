@@ -51,6 +51,7 @@ _FILTER_ALIASES: tuple[tuple[str, str, bool], ...] = (
     ("all", "all", False),
 )
 
+_INBOX_MODE_KEYS = frozenset({"focused", "other", "archived", "spam"})
 _FILTER_CONTROL_TYPES = frozenset(
     {
         "ButtonControl",
@@ -135,6 +136,7 @@ class FilterControl:
     rect: ScreenRect
     is_selected: bool = False
     is_menu_trigger: bool = False
+    is_expanded: bool = False
 
 
 @dataclass(frozen=True)
@@ -228,6 +230,29 @@ def _safe_is_offscreen(ctrl: Any) -> bool:
         return bool(getattr(ctrl, "IsOffscreen", False))
     except Exception:
         return False
+
+
+def _has_selection_pattern(ctrl: Any) -> bool:
+    if hasattr(ctrl, "GetSelectionItemPattern"):
+        try:
+            return ctrl.GetSelectionItemPattern() is not None
+        except Exception:
+            return False
+    return False
+
+
+def _intersect_rects(a: Optional[ScreenRect], b: Optional[ScreenRect]) -> Optional[ScreenRect]:
+    if a is None or a.width <= 0 or a.height <= 0:
+        return b
+    if b is None or b.width <= 0 or b.height <= 0:
+        return a
+    left = max(a.left, b.left)
+    top = max(a.top, b.top)
+    right = min(a.right, b.right)
+    bottom = min(a.bottom, b.bottom)
+    if right <= left or bottom <= top:
+        return a
+    return ScreenRect(left=left, top=top, right=right, bottom=bottom)
 
 
 def _safe_is_selected(ctrl: Any, raw_name: str) -> bool:
@@ -447,29 +472,44 @@ class WindowsChromeMessagingUIA:
             if clipped is None:
                 continue
 
-            # Keep within the messaging sidebar header zone (above Conversation List)
+            # Keep within the messaging filter bar (above Conversation List, below Global Navigation)
             if list_rect is not None:
                 if clipped.top >= list_rect.top - 2:
                     continue
-                if clipped.top < list_rect.top - 240:
+                if clipped.top < list_rect.top - 170:
                     continue
-                if clipped.left > list_rect.right + 180:
+                if clipped.left > max(list_rect.right + 650, list_rect.left + 1200):
                     continue
 
-            selected = _safe_is_selected(ctrl, raw_name)
+            aria = _safe_attr(ctrl, "AriaProperties").lower()
+            is_expanded = "expanded=true" in aria
+            has_pressed = "pressed=" in aria
+            is_inbox_dropdown = (
+                not is_menu
+                and key in _INBOX_MODE_KEYS
+                and ctype in {"ButtonControl", "ComboBoxControl"}
+                and not has_pressed
+                and "expanded=" in aria
+                and not _has_selection_pattern(ctrl)
+            )
+            selected = True if is_inbox_dropdown else _safe_is_selected(ctrl, raw_name)
             fc = FilterControl(
                 name=raw_name,
                 canonical_key=key,
                 rect=clipped,
                 is_selected=selected,
-                is_menu_trigger=is_menu,
+                is_menu_trigger=is_menu or is_inbox_dropdown,
+                is_expanded=is_expanded,
             )
             if is_menu:
                 if menu_btn is None:
                     menu_btn = fc
-            elif key not in seen_keys:
-                seen_keys.add(key)
-                filters.append(fc)
+            else:
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    filters.append(fc)
+                if is_inbox_dropdown and menu_btn is None:
+                    menu_btn = fc
 
         filters.sort(key=lambda f: (f.rect.top, f.rect.left))
         return filters, menu_btn
@@ -489,21 +529,44 @@ class WindowsChromeMessagingUIA:
             return None
         return rect
 
+    def _find_open_filter_popup(self, search_root: Any) -> Any:
+        """Locate an open inbox-filter dropdown container (e.g. 'Focused Other Archived Spam')."""
+        for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
+            ctype = _safe_control_type(ctrl)
+            if ctype not in {"GroupControl", "MenuControl", "ListControl", "PaneControl"}:
+                continue
+            words = [tok for tok in _safe_name(ctrl).lower().split() if tok]
+            if len(words) < 2:
+                continue
+            matched_keys = {match_filter_label(w)[0] for w in words}
+            matched_keys.discard(None)
+            matched_keys.discard("filter_menu")
+            if len(matched_keys) >= 2:
+                rect = _safe_rect(ctrl)
+                if rect is not None and rect.width >= 40 and rect.height >= 40 and not _safe_is_offscreen(ctrl):
+                    return ctrl
+        return None
+
     def inspect_filter_menu_items(self) -> tuple[FilterControl, ...]:
         """Inspect currently visible popup/dropdown filter items after clicking a filter menu button."""
         win = self._find_chrome_window()
         doc_root = self._find_document_root(win)
+        root = doc_root or win
         viewport = _safe_rect(doc_root) if doc_root is not None else _safe_rect(win)
+        popup = self._find_open_filter_popup(root)
+        scan_root = popup or root
         items: list[FilterControl] = []
         seen_keys: set[str] = set()
 
-        for ctrl in _iter_controls(doc_root or win, max_nodes=self.max_walk_nodes):
+        for ctrl in _iter_controls(scan_root, max_nodes=self.max_walk_nodes):
             ctype = _safe_control_type(ctrl)
             if ctype not in _MENU_ITEM_CONTROL_TYPES:
                 continue
             raw_name = _safe_name(ctrl)
             key, is_menu = match_filter_label(raw_name)
             if key is None or is_menu:
+                continue
+            if popup is None and ctype == "ButtonControl" and key in _INBOX_MODE_KEYS:
                 continue
             raw_rect = _safe_rect(ctrl)
             if raw_rect is None:
@@ -833,14 +896,20 @@ class WindowsChromeMessagingUIA:
                 safety_stop_reason = "captcha_detected"
                 safety_stop_detail = captcha_detail
 
+        conv_list_rect: Optional[ScreenRect] = None
+        row_viewport = viewport
         rows: list[ConversationRow] = []
         if safety_stop_reason is None:
             conv_list = self._find_conversation_list(search_root)
             if conv_list is not None:
-                rows = self._rows_from_list_control(conv_list, viewport=viewport)
+                raw_cl_rect = _safe_rect(conv_list)
+                if raw_cl_rect is not None and raw_cl_rect.width >= 80 and raw_cl_rect.height >= 44:
+                    conv_list_rect = raw_cl_rect
+                    row_viewport = _intersect_rects(viewport, raw_cl_rect)
+                rows = self._rows_from_list_control(conv_list, viewport=row_viewport)
 
             if not rows:
-                rows = self._rows_via_marker_fallback(search_root, viewport=viewport)
+                rows = self._rows_via_marker_fallback(search_root, viewport=row_viewport)
 
         rows.sort(key=lambda r: (r.rect.top, r.rect.left))
         rows = [
@@ -873,7 +942,7 @@ class WindowsChromeMessagingUIA:
         filter_menu_button: Optional[FilterControl] = None
         if safety_stop_reason is None:
             filters, filter_menu_button = self._discover_filters(
-                search_root, list_rect=list_rect, viewport=viewport
+                search_root, list_rect=conv_list_rect or list_rect, viewport=viewport
             )
 
         return MessagingSnapshot(

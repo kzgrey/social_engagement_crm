@@ -1459,6 +1459,138 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertEqual(summary.captured_thread_ids, ("uuid-amelia", "uuid-anthony"))
         self.assertEqual(summary.skipped_count, 1)  # r2 skipped via settled uuid-known-three!
 
+    def test_uia_real_linkedin_dropdown_focused_filter_and_scrolled_list_clipping(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _Node:
+            def __init__(
+                self,
+                *,
+                name: str = "",
+                control_type: str = "PaneControl",
+                rect: _Rect | None = None,
+                aria: str = "",
+                children=None,
+            ) -> None:
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self.AriaProperties = aria
+                self.IsOffscreen = False
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+        # Exact geometry observed in Windows Chrome Messaging UIA dump
+        btn_focused = _Node(
+            name="Focused",
+            control_type="ButtonControl",
+            rect=_Rect(2047, 328, 2215, 377),
+            aria="readonly=true;expanded=false;multiline=false",
+        )
+        btn_jobs = _Node(
+            name="Jobs",
+            control_type="ButtonControl",
+            rect=_Rect(2239, 328, 2324, 377),
+            aria="pressed=false;readonly=true;expanded=false",
+        )
+        btn_unread = _Node(
+            name="Unread",
+            control_type="ButtonControl",
+            rect=_Rect(2330, 328, 2446, 377),
+            aria="pressed=false;readonly=true;expanded=false",
+        )
+        btn_conn = _Node(
+            name="Connections",
+            control_type="ButtonControl",
+            rect=_Rect(2452, 328, 2624, 377),
+            aria="pressed=false;readonly=true;expanded=false",
+        )
+        btn_inmail = _Node(
+            name="InMail",
+            control_type="ButtonControl",
+            rect=_Rect(2629, 328, 2735, 377),
+            aria="pressed=false;readonly=true;expanded=false",
+        )
+        btn_starred = _Node(
+            name="Starred",
+            control_type="ButtonControl",
+            rect=_Rect(2740, 328, 2856, 377),
+            aria="pressed=false;readonly=true;expanded=false",
+        )
+
+        # Scrolled-up virtual rows above conv_list.top=389 must be excluded / clipped cleanly
+        row_scrolled_out_1 = _Node(
+            name="Khanan Dec 11. Press return to go to conversation details",
+            control_type="ListItemControl",
+            rect=_Rect(2023, 86, 2469, 224),
+        )
+        row_scrolled_out_2 = _Node(
+            name="Matt Dec 10. Press return to go to conversation details",
+            control_type="ListItemControl",
+            rect=_Rect(2023, 224, 2469, 362),
+        )
+        row_visible_1 = _Node(
+            name="Neil Dec 10. Active conversation. Press return to go to conversation details",
+            control_type="ListItemControl",
+            rect=_Rect(2023, 362, 2469, 500),
+        )
+        row_visible_2 = _Node(
+            name="Andrew Dec 10. Press return to go to conversation details",
+            control_type="ListItemControl",
+            rect=_Rect(2023, 500, 2469, 638),
+        )
+        conv_list = _Node(
+            name="Conversation List",
+            control_type="ListControl",
+            rect=_Rect(2023, 389, 2492, 2087),
+            children=[row_scrolled_out_1, row_scrolled_out_2, row_visible_1, row_visible_2],
+        )
+
+        popup_group = _Node(
+            name="Focused Other Archived Spam",
+            control_type="GroupControl",
+            rect=_Rect(2047, 388, 2299, 617),
+            children=[
+                _Node(name="Focused", control_type="ButtonControl", rect=_Rect(2047, 394, 2299, 449)),
+                _Node(name="Other", control_type="ButtonControl", rect=_Rect(2047, 449, 2299, 504)),
+                _Node(name="Archived", control_type="ButtonControl", rect=_Rect(2047, 504, 2299, 559)),
+                _Node(name="Spam", control_type="ButtonControl", rect=_Rect(2047, 559, 2299, 614)),
+            ],
+        )
+
+        doc = _Node(
+            name="Messaging | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(1922, 131, 3839, 2087),
+            children=[btn_focused, btn_jobs, btn_unread, btn_conn, btn_inmail, btn_starred, popup_group, conv_list],
+        )
+        desktop = _Node(children=[_Node(name="Messaging | LinkedIn - Google Chrome", control_type="WindowControl", children=[doc])])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return desktop
+
+        uia = WindowsChromeMessagingUIA(_auto=_FakeAuto())
+        snap = uia.inspect_messaging()
+        self.assertEqual([f.canonical_key for f in snap.filters], ["focused", "jobs", "unread", "my connections", "inmail", "starred"])
+        self.assertTrue(snap.filters[0].is_selected)
+        self.assertIsNotNone(snap.filter_menu_button)
+        assert snap.filter_menu_button is not None
+        self.assertEqual(snap.filter_menu_button.canonical_key, "focused")
+        # Scrolled-above-list rows (y<389) are not returned; partial top row clips to 389..500
+        self.assertEqual(len(snap.rows), 2)
+        self.assertEqual(snap.rows[0].rect.top, 389)
+        self.assertTrue(snap.rows[0].is_active)
+
+        menu_items = uia.inspect_filter_menu_items()
+        self.assertEqual([m.canonical_key for m in menu_items], ["focused", "other", "archived", "spam"])
+        self.assertTrue(all(m.rect.top >= 394 for m in menu_items))
+
 
 if __name__ == "__main__":
     unittest.main()
