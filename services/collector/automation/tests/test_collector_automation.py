@@ -1591,6 +1591,118 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertEqual([m.canonical_key for m in menu_items], ["focused", "other", "archived", "spam"])
         self.assertTrue(all(m.rect.top >= 394 for m in menu_items))
 
+    def test_sync_uncaptured_defaults_to_dropdown_buckets_only_skipping_toggle_buttons(self) -> None:
+        list_rect = ScreenRect(2023, 389, 2492, 900)
+        trigger_rect = ScreenRect(2047, 328, 2215, 377)
+        # Toggle pills that must NOT be clicked under default filters
+        toggle_unread = FilterControl("Unread", "unread", ScreenRect(2330, 328, 2446, 377))
+        toggle_inmail = FilterControl("InMail", "inmail", ScreenRect(2629, 328, 2735, 377))
+
+        menu_other = FilterControl("Other", "other", ScreenRect(2047, 449, 2299, 504))
+        menu_arch = FilterControl("Archived", "archived", ScreenRect(2047, 504, 2299, 559))
+        menu_spam = FilterControl("Spam", "spam", ScreenRect(2047, 559, 2299, 614))
+
+        rows_by_mode = {
+            "focused": (ConversationRow(0, "Focused Thread", True, ScreenRect(2023, 395, 2469, 500), "Focused Thread"),),
+            "other": (ConversationRow(0, "Other Thread", True, ScreenRect(2023, 395, 2469, 500), "Other Thread"),),
+            "archived": (ConversationRow(0, "Archived Thread", True, ScreenRect(2023, 395, 2469, 500), "Archived Thread"),),
+            "spam": (ConversationRow(0, "Spam Thread", True, ScreenRect(2023, 395, 2469, 500), "Spam Thread"),),
+        }
+
+        class _DropdownUI:
+            def __init__(self) -> None:
+                self.mode = "focused"
+                self.expanded = False
+
+            def focus_chrome_window(self) -> str:
+                return "Messaging | LinkedIn - Google Chrome"
+
+            def inspect_filter_menu_items(self) -> tuple[FilterControl, ...]:
+                return (
+                    FilterControl("Focused", "focused", ScreenRect(2047, 394, 2299, 449)),
+                    menu_other,
+                    menu_arch,
+                    menu_spam,
+                )
+
+            def inspect_messaging(self) -> MessagingSnapshot:
+                trig = FilterControl(
+                    self.mode.capitalize(),
+                    self.mode,
+                    trigger_rect,
+                    is_selected=True,
+                    is_menu_trigger=True,
+                    is_expanded=self.expanded,
+                )
+                return MessagingSnapshot(
+                    "Messaging | LinkedIn",
+                    rows_by_mode[self.mode],
+                    active_index=0,
+                    list_rect=list_rect,
+                    page_url="https://www.linkedin.com/messaging/",
+                    filters=(trig, toggle_unread, toggle_inmail),
+                    filter_menu_button=trig,
+                )
+
+        ui = _DropdownUI()
+        receipts = [
+            CaptureReceipt("c1", "0001.html", "/tmp/0001.html", "linkedin-conversation", "t-focused", "F", 1, "t1"),
+            CaptureReceipt("c2", "0002.html", "/tmp/0002.html", "linkedin-conversation", "t-other", "O", 1, "t2"),
+            CaptureReceipt("c3", "0003.html", "/tmp/0003.html", "linkedin-conversation", "t-archived", "A", 1, "t3"),
+            CaptureReceipt("c4", "0004.html", "/tmp/0004.html", "linkedin-conversation", "t-spam", "S", 1, "t4"),
+        ]
+        receiver = _FakeReceiver(receipts)
+
+        class _DropdownInput(_FakeInput):
+            def press_hotkey(self, hotkey: str) -> None:
+                super().press_hotkey(hotkey)
+                if hotkey == "ctrl+r":
+                    ui.mode = "focused"
+                    ui.expanded = False
+                elif hotkey == "ctrl+shift+y":
+                    receiver.trigger_next()
+                elif hotkey == "escape":
+                    ui.expanded = False
+
+            def click_left(self, hold_min_s: float = 0.055, hold_max_s: float = 0.125) -> None:
+                super().click_left(hold_min_s, hold_max_s)
+                cx, cy = self.cursor
+                if trigger_rect.left <= cx <= trigger_rect.right and trigger_rect.top <= cy <= trigger_rect.bottom:
+                    ui.expanded = not ui.expanded
+                elif menu_other.rect.left <= cx <= menu_other.rect.right and menu_other.rect.top <= cy <= menu_other.rect.bottom:
+                    ui.mode = "other"
+                    ui.expanded = False
+                elif menu_arch.rect.left <= cx <= menu_arch.rect.right and menu_arch.rect.top <= cy <= menu_arch.rect.bottom:
+                    ui.mode = "archived"
+                    ui.expanded = False
+                elif menu_spam.rect.left <= cx <= menu_spam.rect.right and menu_spam.rect.top <= cy <= menu_spam.rect.bottom:
+                    ui.mode = "spam"
+                    ui.expanded = False
+
+        clock = [0.0]
+        inp = _DropdownInput()
+        walker = LinkedInConversationWalker(
+            ui=ui,
+            input_backend=inp,
+            receiver=receiver,
+            config=WalkConfig(
+                max_conversations=10,
+                min_delay_s=0.0,
+                max_delay_s=0.0,
+                reload_settle_min_s=0.01,
+                reload_settle_max_s=0.01,
+                wander_probability=0.0,
+            ),
+            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + max(dt, 0.01)),
+            monotonic_fn=lambda: clock[0],
+            rng=random.Random(1),
+        )
+        summary = walker.sync_uncaptured(log=lambda _: None)
+        self.assertEqual(summary.filters_visited, ("Focused", "Other", "Archived", "Spam"))
+        self.assertEqual(summary.captured_thread_ids, ("t-focused", "t-other", "t-archived", "t-spam"))
+        # None of the toggle pills to the right (x >= 2330) were ever clicked
+        self.assertFalse(any(cx >= 2330 for cx, _cy in inp.clicks))
+
 
 if __name__ == "__main__":
     unittest.main()

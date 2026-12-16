@@ -135,7 +135,7 @@ Resume backfill after reloading Chrome — scroll the sidebar down from the top 
 
 *(If your checkpoint predates UIA title tracking or you want to jump straight below a specific contact name/snippet, pass `--resume-target "Contact Name"`.)*
 
-Reload LinkedIn Messaging, iterate across inbox filters (`Focused`, `Unread`, `My Connections`, `InMail`, `Starred`, `Other`, `Archived`, `Spam`), and capture only conversations that have not yet been captured:
+Reload LinkedIn Messaging, iterate across the inbox dropdown filters (`Focused`, `Other`, `Archived`, `Spam`), and capture only conversations that have not yet been captured:
 
 ```powershell
 .\scripts\sync-linkedin-conversations.ps1 --max-conversations 100
@@ -175,7 +175,7 @@ All CLI flags (`kass-walk-linkedin --help`):
 | `--resume-target` | empty | Optional name/snippet to scroll down to before continuing (implies `--resume`) |
 | `--max-resume-scrolls` | `80` | Maximum sidebar scroll steps while searching during `--resume` |
 | `--sync-uncaptured` | `false` | Reload Messaging, iterate across filters, and capture only uncaptured conversations |
-| `--filters` | `Focused,Unread,My Connections,InMail,Starred,Other,Archived,Spam` | Comma-separated inbox filters to walk in `--sync-uncaptured` mode |
+| `--filters` | `Focused,Other,Archived,Spam` | Comma-separated inbox filters to walk in `--sync-uncaptured` mode |
 | `--reload-hotkey` | `ctrl+r` | Chrome reload hotkey executed at start of `--sync-uncaptured` |
 | `--seen-streak-limit` | `15` | Stop scanning a filter after `N` consecutive already-captured rows (`0` = scan to bottom) |
 | `--skip-known-threads` | `false` | Also skip threads whose URL ID is already known in `GET /captures/known` or checkpoint |

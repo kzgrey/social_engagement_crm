@@ -28,10 +28,6 @@ from kass_collector_automation.windows_chrome_uia import (
 
 DEFAULT_LINKEDIN_FILTERS: tuple[str, ...] = (
     "Focused",
-    "Unread",
-    "My Connections",
-    "InMail",
-    "Starred",
     "Other",
     "Archived",
     "Spam",

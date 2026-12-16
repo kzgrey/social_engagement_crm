@@ -95,7 +95,7 @@ def match_filter_label(raw_name: str) -> tuple[Optional[str], bool]:
     cleaned = re.sub(r"[,\.]\s*(?:selected|pressed|checked|active|tab)\b.*$", "", cleaned).strip()
     cleaned = re.sub(r"\s*\(\d+\)\s*$", "", cleaned).strip()
     cleaned = re.sub(r"\s+\d+\s*$", "", cleaned).strip()
-    cleaned = re.sub(r"\s+filter$", "", cleaned).strip()
+    cleaned = re.sub(r"\s+(?:filter|messages|conversations)$", "", cleaned).strip()
     for phrase, key, is_menu in _FILTER_ALIASES:
         if cleaned == phrase:
             return key, is_menu
@@ -566,7 +566,7 @@ class WindowsChromeMessagingUIA:
             key, is_menu = match_filter_label(raw_name)
             if key is None or is_menu:
                 continue
-            if popup is None and ctype == "ButtonControl" and key in _INBOX_MODE_KEYS:
+            if popup is None and "expanded=true" in _safe_attr(ctrl, "AriaProperties").lower():
                 continue
             raw_rect = _safe_rect(ctrl)
             if raw_rect is None:
