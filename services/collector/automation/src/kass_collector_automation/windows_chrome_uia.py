@@ -45,6 +45,7 @@ _FILTER_ALIASES: tuple[tuple[str, str, bool], ...] = (
     ("inmail", "inmail", False),
     ("starred", "starred", False),
     ("archived", "archived", False),
+    ("archive", "archived", False),
     ("spam", "spam", False),
     ("jobs", "jobs", False),
     ("all messages", "all", False),
@@ -489,7 +490,6 @@ class WindowsChromeMessagingUIA:
                 and key in _INBOX_MODE_KEYS
                 and ctype in {"ButtonControl", "ComboBoxControl"}
                 and not has_pressed
-                and "expanded=" in aria
                 and not _has_selection_pattern(ctrl)
             )
             selected = True if is_inbox_dropdown else _safe_is_selected(ctrl, raw_name)
