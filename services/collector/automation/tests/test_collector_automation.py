@@ -1728,6 +1728,12 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertFalse(is_linkedin_notifications_url("https://www.linkedin.com/messaging/"))
         self.assertEqual(classify_linkedin_page("https://www.linkedin.com/notifications/"), "notifications")
         self.assertEqual(classify_linkedin_page("https://www.linkedin.com/feed/update/urn:li:activity:123/"), "post")
+        self.assertEqual(
+            classify_linkedin_page(
+                "https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560&highlightedUpdateType=MENTIONED_YOU_IN_THIS"
+            ),
+            "post",
+        )
         self.assertEqual(classify_linkedin_page("https://www.linkedin.com/posts/jane-doe_ai-activity-123/"), "post")
         self.assertEqual(classify_linkedin_page("https://www.linkedin.com/messaging/thread/abc/"), "messaging")
         self.assertEqual(classify_linkedin_page("https://www.linkedin.com/in/jane-doe/"), "other")
@@ -2209,6 +2215,93 @@ class CollectorAutomationTestCase(unittest.TestCase):
 
         snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_post_expansions()
         self.assertEqual([b.name for b in snap.expand_buttons], ["... more", "…more"])
+
+    def test_uia_primary_content_preserves_full_notification_card_and_ignores_sidebar(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _Node:
+            def __init__(self, *, name="", control_type="PaneControl", rect=None, value="", automation_id="", children=None):
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self._value = value
+                self.AutomationId = automation_id
+                self.AriaProperties = ""
+                self.IsOffscreen = False
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+            def GetValuePattern(self):
+                if not self._value:
+                    return None
+
+                class _VP:
+                    Value = self._value
+
+                return _VP()
+
+        omnibox = _Node(
+            name="Address bar",
+            control_type="EditControl",
+            rect=_Rect(100, 40, 1200, 75),
+            automation_id="OmniboxViewViews",
+            value="https://www.linkedin.com/notifications/",
+        )
+        sidebar_promo = _Node(
+            name="Premium View Zack Kass profile Korza Premium profile",
+            control_type="GroupControl",
+            rect=_Rect(2023, 245, 2347, 608),
+        )
+        inner_snippet = _Node(
+            name="72% dos brasileiros topam ter um agente de IA nas suas compras",
+            control_type="GroupControl",
+            rect=_Rect(2647, 434, 2970, 490),
+        )
+        card0 = _Node(
+            name="More options mentioned you in a post. 14 reactions 58m Lucas de Medeiros Henrique",
+            control_type="GroupControl",
+            rect=_Rect(2383, 347, 3211, 551),
+            children=[inner_snippet],
+        )
+        card1 = _Node(
+            name="More options mentioned you in a post. 9 reactions 2h Vihan Sharma",
+            control_type="GroupControl",
+            rect=_Rect(2383, 551, 3211, 763),
+        )
+        primary_content = _Node(
+            name="Primary content",
+            control_type="GroupControl",
+            rect=_Rect(2383, 245, 3211, 2593),
+            children=[card0, card1],
+        )
+        doc = _Node(
+            name="Notifications | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(1922, 131, 3839, 2087),
+            children=[sidebar_promo, primary_content],
+        )
+        win = _Node(
+            name="Notifications | LinkedIn - Google Chrome",
+            control_type="WindowControl",
+            rect=_Rect(1911, 0, 3849, 2097),
+            children=[omnibox, doc],
+        )
+        root = _Node(children=[win])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return root
+
+        snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_notifications()
+        self.assertEqual(len(snap.items), 2)
+        self.assertTrue(snap.items[0].is_mention_hint)
+        self.assertIn("Lucas de Medeiros Henrique", snap.items[0].title)
+        self.assertNotIn("Premium", snap.items[0].title)
 
 
 if __name__ == "__main__":

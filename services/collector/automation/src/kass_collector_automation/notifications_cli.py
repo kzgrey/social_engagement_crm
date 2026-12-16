@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
         if snap.safety_stop_reason:
             print(f"SAFETY STOP ({snap.safety_stop_reason}): {snap.safety_stop_detail}")
             return 3
-        if is_linkedin_notifications_url(snap.page_url or "") or snap.items:
+        if is_linkedin_notifications_url(snap.page_url or ""):
             if snap.filters:
                 filter_desc = ", ".join(
                     f"{f.name}{'*' if f.is_selected else ''}" for f in snap.filters

@@ -137,7 +137,7 @@ def match_filter_label(raw_name: str) -> tuple[Optional[str], bool]:
     return None, False
 
 
-def _split_linkedin_url(url: str) -> Optional[tuple[str, str]]:
+def _split_linkedin_url(url: str) -> Optional[tuple[str, str, str]]:
     raw = (url or "").strip()
     if not raw:
         return None
@@ -151,7 +151,7 @@ def _split_linkedin_url(url: str) -> Optional[tuple[str, str]]:
     if host != "linkedin.com" and not host.endswith(".linkedin.com"):
         return None
     path = parsed.path or "/"
-    return host, path
+    return host, path, parsed.query or ""
 
 
 def is_linkedin_url(url: str) -> bool:
@@ -164,7 +164,7 @@ def is_linkedin_messaging_url(url: str) -> bool:
     parts = _split_linkedin_url(url)
     if parts is None:
         return False
-    _, path = parts
+    _, path, _ = parts
     return path == "/messaging" or path.startswith("/messaging/")
 
 
@@ -173,7 +173,7 @@ def is_linkedin_notifications_url(url: str) -> bool:
     parts = _split_linkedin_url(url)
     if parts is None:
         return False
-    _, path = parts
+    _, path, _ = parts
     return path == "/notifications" or path.startswith("/notifications/")
 
 
@@ -183,6 +183,7 @@ def classify_linkedin_page(url: Optional[str]) -> str:
     if parts is None:
         return "other"
     path = parts[1].lower()
+    query = parts[2].lower()
     if path == "/notifications" or path.startswith("/notifications/"):
         return "notifications"
     if path == "/messaging" or path.startswith("/messaging/"):
@@ -195,6 +196,7 @@ def classify_linkedin_page(url: Optional[str]) -> str:
         or "urn:li:activity:" in path
         or "urn:li:ugcpost:" in path
         or "urn:li:share:" in path
+        or "highlightedupdateurn=" in query
     ):
         return "post"
     return "other"
@@ -1229,6 +1231,16 @@ class WindowsChromeMessagingUIA:
             return ScreenRect(left=left, top=top, right=right, bottom=bottom)
         return card_rect
 
+    def _find_primary_content_root(self, search_root: Any) -> tuple[Any, Optional[ScreenRect]]:
+        """Locate LinkedIn's 'Primary content' column GroupControl when present."""
+        for ctrl in _iter_controls(search_root, max_nodes=4000):
+            if _safe_control_type(ctrl) in {"GroupControl", "MainControl", "RegionControl"}:
+                if _safe_name(ctrl).lower() == "primary content":
+                    rect = _safe_rect(ctrl)
+                    if rect is not None and rect.width >= 300:
+                        return ctrl, rect
+        return search_root, None
+
     def _discover_notification_items(
         self,
         search_root: Any,
@@ -1237,16 +1249,22 @@ class WindowsChromeMessagingUIA:
     ) -> list[NotificationItem]:
         vp_top = viewport.top if viewport is not None else 0
         min_top = vp_top + 80 if viewport is not None and viewport.height > 200 else vp_top
+        scan_root, primary_rect = self._find_primary_content_root(search_root)
         raw_candidates: list[tuple[Any, ScreenRect, str]] = []
         scan_limit = max(self.max_walk_nodes, 20000)
 
-        # Collect leaf-like notification card candidates (ArticleControl, ListItemControl, GroupControl)
-        for ctrl in _iter_controls(search_root, max_nodes=scan_limit):
+        # Collect notification card candidates inside Primary content (or full search root)
+        for ctrl in _iter_controls(scan_root, max_nodes=scan_limit):
+            if ctrl is scan_root and primary_rect is not None:
+                continue
             ctype = _safe_control_type(ctrl)
             if ctype not in {"ArticleControl", "ListItemControl", "GroupControl"}:
                 continue
             raw_rect = _safe_rect(ctrl)
             if raw_rect is None or raw_rect.width < 260 or raw_rect.height < 48 or raw_rect.height > 720:
+                continue
+            if primary_rect is not None and raw_rect.width < int(primary_rect.width * 0.75):
+                # Inside Primary content, ignore narrow nested snippet boxes / filter pills
                 continue
             clipped = self._clip_to_viewport(ctrl, raw_rect, viewport)
             if clipped is None or clipped.top < min_top:
@@ -1263,24 +1281,41 @@ class WindowsChromeMessagingUIA:
                 continue
             raw_candidates.append((ctrl, clipped, text))
 
-        # Drop outer wrapper nodes that enclose multiple smaller candidates
+        # Drop outer wrapper nodes only when NO primary_rect full-card filter narrowed to cards
         filtered: list[tuple[Any, ScreenRect, str]] = []
-        for idx, (ctrl, rect, text) in enumerate(raw_candidates):
-            contains_child = False
-            for jdx, (_c2, r2, _t2) in enumerate(raw_candidates):
-                if idx == jdx:
-                    continue
-                if (
-                    r2.left >= rect.left - 4
-                    and r2.right <= rect.right + 4
-                    and r2.top >= rect.top - 4
-                    and r2.bottom <= rect.bottom + 4
-                    and (r2.width * r2.height) < (rect.width * rect.height) * 0.85
-                ):
-                    contains_child = True
-                    break
-            if not contains_child:
-                filtered.append((ctrl, rect, text))
+        if primary_rect is not None and raw_candidates:
+            # Prefer full-width card wrappers, dropping an enclosing list container only if one slipped through
+            for idx, (ctrl, rect, text) in enumerate(raw_candidates):
+                wraps_multiple_cards = (
+                    sum(
+                        1
+                        for jdx, (_c2, r2, _t2) in enumerate(raw_candidates)
+                        if idx != jdx
+                        and r2.top >= rect.top - 4
+                        and r2.bottom <= rect.bottom + 4
+                        and (r2.width * r2.height) < (rect.width * rect.height) * 0.85
+                    )
+                    >= 2
+                )
+                if not wraps_multiple_cards:
+                    filtered.append((ctrl, rect, text))
+        else:
+            for idx, (ctrl, rect, text) in enumerate(raw_candidates):
+                contains_child = False
+                for jdx, (_c2, r2, _t2) in enumerate(raw_candidates):
+                    if idx == jdx:
+                        continue
+                    if (
+                        r2.left >= rect.left - 4
+                        and r2.right <= rect.right + 4
+                        and r2.top >= rect.top - 4
+                        and r2.bottom <= rect.bottom + 4
+                        and (r2.width * r2.height) < (rect.width * rect.height) * 0.85
+                    ):
+                        contains_child = True
+                        break
+                if not contains_child:
+                    filtered.append((ctrl, rect, text))
 
         # When >=2 cards exist, isolate the main notification column without dropping indented top items
         if len(filtered) >= 2:
@@ -1509,7 +1544,7 @@ class WindowsChromeMessagingUIA:
         return lines
 
     def inspect_post_diagnostics(self) -> list[str]:
-        """Collect UIA diagnostics on a LinkedIn Post page, listing all 'more'/'see'/'expand' controls."""
+        """Collect UIA diagnostics on a LinkedIn Post page, including Primary content & '... more' controls."""
         win = self._find_chrome_window()
         doc_root = self._find_document_root(win)
         search_root = doc_root or win
@@ -1519,7 +1554,10 @@ class WindowsChromeMessagingUIA:
             f"Document root: {_safe_name(doc_root) if doc_root else '<none>'} (viewport={viewport})",
             f"Omnibox URL: {self._extract_chrome_url(win) or '<unavailable>'}",
         ]
+        primary_root, primary_rect = self._find_primary_content_root(search_root)
+        lines.append(f"Primary content: rect={primary_rect}")
         more_hits: list[str] = []
+        primary_interactives: list[str] = []
         nodes_seen = 0
         for ctrl in _iter_controls(search_root, max_nodes=max(self.max_walk_nodes, 20000)):
             nodes_seen += 1
@@ -1530,15 +1568,31 @@ class WindowsChromeMessagingUIA:
             if not probe:
                 continue
             low = probe.lower()
+            rect = _safe_rect(ctrl)
+            aria = _safe_attr(ctrl, "AriaProperties")
             if any(tok in low for tok in ("more", "see ", "…", "...", "expand", "show")):
-                rect = _safe_rect(ctrl)
-                aria = _safe_attr(ctrl, "AriaProperties")
                 more_hits.append(
                     f"{ctype}: name={name[:60]!r}"
                     + (f" child={child_txt[:40]!r}" if child_txt else "")
                     + f" aria={aria[:50]!r} offscreen={_safe_is_offscreen(ctrl)} rect={rect}"
                 )
+        for ctrl in _iter_controls(primary_root, max_nodes=3000):
+            ctype = _safe_control_type(ctrl)
+            if ctype not in {"ButtonControl", "HyperlinkControl", "TextControl"}:
+                continue
+            name = _safe_name(ctrl) or _collect_control_text(ctrl, max_nodes=6)
+            if not name:
+                continue
+            rect = _safe_rect(ctrl)
+            if rect is None or (viewport is not None and rect.top > viewport.bottom):
+                continue
+            if len(primary_interactives) < 50:
+                primary_interactives.append(
+                    f"{ctype}: {name[:70]!r} rect=({rect.left},{rect.top}..{rect.right},{rect.bottom})"
+                )
         lines.append(f"Total UIA nodes traversed: {nodes_seen}")
         lines.append(f"Controls matching more/see/ellipsis/expand ({len(more_hits)}):")
         lines.extend(f"  {s}" for s in more_hits[:45])
+        lines.append(f"First controls inside Primary content ({len(primary_interactives)}):")
+        lines.extend(f"  {s}" for s in primary_interactives[:50])
         return lines
