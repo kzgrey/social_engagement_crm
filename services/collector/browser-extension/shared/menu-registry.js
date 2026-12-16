@@ -83,6 +83,50 @@ export const MENU_OPTIONS = [
       return badges;
     },
   },
+  {
+    id: 'capture-linkedin-notifications',
+    label: 'Capture LinkedIn Notifications',
+    action: 'capture-linkedin-notifications',
+    contextMenuTitle: 'Capture LinkedIn Notifications',
+    isPrimary: false,
+    tagLabel: 'Notifications',
+    isRelevant(pageContext) {
+      return Boolean(
+        pageContext &&
+          pageContext.isCapturable &&
+          pageContext.isLinkedIn &&
+          pageContext.hasLinkedInNotifications
+      );
+    },
+    getDescription(_pageContext, settings) {
+      return `Extract visible notifications & targets and send to ${formatEndpointHost(settings)}`;
+    },
+    getBadges() {
+      return ['LinkedIn', 'Notifications'];
+    },
+  },
+  {
+    id: 'capture-linkedin-post',
+    label: 'Capture LinkedIn Post & Mentions',
+    action: 'capture-linkedin-post',
+    contextMenuTitle: 'Capture LinkedIn Post',
+    isPrimary: false,
+    tagLabel: 'Post',
+    isRelevant(pageContext) {
+      return Boolean(
+        pageContext &&
+          pageContext.isCapturable &&
+          pageContext.isLinkedIn &&
+          pageContext.hasLinkedInPost
+      );
+    },
+    getDescription(_pageContext, settings) {
+      return `Capture highlighted post, comments, and @mentions and send to ${formatEndpointHost(settings)}`;
+    },
+    getBadges() {
+      return ['LinkedIn', 'Post', 'Mentions'];
+    },
+  },
 ];
 
 export function getRelevantMenuOptions(pageContext, settings) {

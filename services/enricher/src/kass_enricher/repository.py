@@ -9,6 +9,8 @@ from kass_canonical import (
     ConversationIntent,
     Event,
     Intent,
+    NotificationAssessment,
+    NotificationIntent,
     Person,
     ReplySuggestion,
 )
@@ -21,10 +23,12 @@ from kass_contracts import (
 from kass_enricher.models import (
     CONVERSATION_ENRICHMENT_PIPELINE,
     DEFAULT_INTENTS,
+    NOTIFICATION_ENRICHMENT_PIPELINE,
     PERSON_RESOLUTION_PIPELINE,
     ActionAssessmentResult,
     ConversationContext,
     EventCorrelationMatch,
+    NotificationContext,
     SpamAssessmentResult,
     UnresolvedIdentity,
     is_other_review_intent,
@@ -160,6 +164,64 @@ class EnrichmentRepository(Protocol):
         error_message: Optional[str] = None,
     ) -> None: ...
 
+    def find_notifications_needing_enrichment(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        force: bool = False,
+        limit: int = 50,
+    ) -> list[NotificationContext]: ...
+
+    def get_notification_context(
+        self, notification_id: str
+    ) -> Optional[NotificationContext]: ...
+
+    def assign_notification_intent(
+        self,
+        *,
+        notification_id: str,
+        intent_id: str,
+        source: AssignmentSource,
+        input_revision: int,
+        project_id: str = "Default",
+        confidence: Optional[float] = None,
+        evidence: Optional[str] = None,
+        llm_description: Optional[str] = None,
+        model_or_rule_version: Optional[str] = None,
+    ) -> EnrichmentChange | None: ...
+
+    def sync_non_human_notification_intents(
+        self,
+        *,
+        notification_id: str,
+        keep_intent_ids: list[str],
+        project_id: str,
+        input_revision: int,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> list[EnrichmentChange]: ...
+
+    def record_notification_assessment(
+        self,
+        *,
+        notification_id: str,
+        project_id: str,
+        input_revision: int,
+        spam: SpamAssessmentResult,
+        action: ActionAssessmentResult,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> list[EnrichmentChange]: ...
+
+    def mark_notification_enriched(
+        self,
+        ctx: NotificationContext,
+        *,
+        status: str,
+        model_or_rule_version: str,
+        error_message: Optional[str] = None,
+    ) -> None: ...
+
 
 class InMemoryEnrichmentRepository:
     """In-memory enrichment store supporting unit tests and all EnrichmentRepository operations."""
@@ -169,12 +231,15 @@ class InMemoryEnrichmentRepository:
         self.conversation_intents: dict[str, list[ConversationIntent]] = {}
         self.conversation_assessments: dict[str, ConversationAssessment] = {}
         self.conversation_actions: dict[str, dict[str, Any]] = {}
+        self.notification_intents: dict[str, list[NotificationIntent]] = {}
+        self.notification_assessments: dict[str, NotificationAssessment] = {}
         self.events: dict[str, Event] = {}
         self.conversation_events: dict[str, list[ConversationEvent]] = {}
         self.reply_suggestions: dict[str, list[ReplySuggestion]] = {}
         self.people: dict[str, Person] = {}
         self.identities: dict[str, UnresolvedIdentity] = {}
         self.conversations: dict[str, ConversationContext] = {}
+        self.notifications: dict[str, NotificationContext] = {}
         self.entity_state: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.changes: list[EnrichmentChange] = []
         self._revision_by_conv: dict[str, int] = {}
@@ -195,6 +260,9 @@ class InMemoryEnrichmentRepository:
 
     def add_conversation(self, ctx: ConversationContext) -> None:
         self.conversations[ctx.conversation_id] = ctx
+
+    def add_notification(self, ctx: NotificationContext) -> None:
+        self.notifications[ctx.notification_id] = ctx
 
     def _next_rev(self, entity_type: str, entity_id: str) -> int:
         if entity_type == "Conversation":
@@ -705,6 +773,261 @@ class InMemoryEnrichmentRepository:
     ) -> None:
         self.entity_state[
             ("Conversation", ctx.conversation_id, CONVERSATION_ENRICHMENT_PIPELINE)
+        ] = {
+            "project_id": ctx.project_id,
+            "last_enriched_input_revision": ctx.revision if status == "succeeded" else 0,
+            "last_source_updated_at": ctx.latest_source_updated_at if status == "succeeded" else None,
+            "status": status,
+            "error_message": error_message,
+            "model_or_rule_version": model_or_rule_version,
+            "updated_at": datetime.now(timezone.utc),
+        }
+
+    def find_notifications_needing_enrichment(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        force: bool = False,
+        limit: int = 50,
+    ) -> list[NotificationContext]:
+        candidates: list[NotificationContext] = []
+        for ctx in self.notifications.values():
+            if project_id and ctx.project_id != project_id:
+                continue
+            if not force:
+                state = self.entity_state.get(
+                    ("Notification", ctx.notification_id, NOTIFICATION_ENRICHMENT_PIPELINE)
+                )
+                if state and state["status"] == "succeeded":
+                    last_rev = int(state.get("last_enriched_input_revision") or 0)
+                    last_src_ts = state.get("last_source_updated_at")
+                    same_rev = ctx.revision <= last_rev
+                    same_ts = (
+                        last_src_ts is not None and ctx.latest_source_updated_at <= last_src_ts
+                    )
+                    if same_rev and same_ts:
+                        continue
+            candidates.append(ctx)
+        candidates.sort(key=lambda c: (c.latest_source_updated_at, c.notification_id), reverse=True)
+        return candidates[:limit] if limit > 0 else candidates
+
+    def get_notification_context(
+        self, notification_id: str
+    ) -> Optional[NotificationContext]:
+        return self.notifications.get(notification_id)
+
+    def assign_notification_intent(
+        self,
+        *,
+        notification_id: str,
+        intent_id: str,
+        source: AssignmentSource,
+        input_revision: int,
+        project_id: str = "Default",
+        confidence: float | None = None,
+        evidence: str | None = None,
+        llm_description: str | None = None,
+        model_or_rule_version: str | None = None,
+    ) -> EnrichmentChange | None:
+        intent = self.intents.get(intent_id)
+        if intent is None or not intent.enabled:
+            raise ValueError(f"Intent '{intent_id}' is missing or disabled")
+        stored_llm_desc = (
+            (llm_description.strip() or None)
+            if (llm_description and is_other_review_intent(intent_id))
+            else None
+        )
+        existing = self.notification_intents.setdefault(notification_id, [])
+        for current in existing:
+            if current.intent_id == intent_id:
+                if (
+                    current.assignment_source == AssignmentSource.HUMAN.value
+                    and source != AssignmentSource.HUMAN
+                ):
+                    return None
+                if (
+                    current.assignment_source == source.value
+                    and current.confidence == confidence
+                    and current.evidence == evidence
+                    and current.llm_description == stored_llm_desc
+                ):
+                    return None
+                current.assignment_source = source.value
+                current.confidence = confidence
+                current.evidence = evidence
+                current.llm_description = stored_llm_desc
+                break
+        else:
+            existing.append(
+                NotificationIntent(
+                    notification_id=notification_id,
+                    intent_id=intent_id,
+                    assignment_source=source.value,
+                    confidence=confidence,
+                    evidence=evidence,
+                    llm_description=stored_llm_desc,
+                )
+            )
+        return self._emit(
+            EnrichmentChange(
+                entity_type="Notification",
+                entity_id=notification_id,
+                enrichment_type="intent",
+                revision=self._next_rev("Notification", notification_id),
+                input_revision=input_revision,
+                assignment_source=source,
+                project_id=project_id,
+                confidence=confidence,
+                model_or_rule_version=model_or_rule_version,
+                evidence=stored_llm_desc or evidence,
+            )
+        )
+
+    def sync_non_human_notification_intents(
+        self,
+        *,
+        notification_id: str,
+        keep_intent_ids: list[str],
+        project_id: str,
+        input_revision: int,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> list[EnrichmentChange]:
+        keep = set(keep_intent_ids)
+        current_list = self.notification_intents.get(notification_id, [])
+        if not current_list:
+            return []
+        retained: list[NotificationIntent] = []
+        removed: list[str] = []
+        for row in current_list:
+            if row.assignment_source == AssignmentSource.HUMAN.value or row.intent_id in keep:
+                retained.append(row)
+            else:
+                removed.append(row.intent_id)
+        if not removed:
+            return []
+        self.notification_intents[notification_id] = retained
+        changes: list[EnrichmentChange] = []
+        for old_id in removed:
+            changes.append(
+                self._emit(
+                    EnrichmentChange(
+                        entity_type="Notification",
+                        entity_id=notification_id,
+                        enrichment_type="intent",
+                        revision=self._next_rev("Notification", notification_id),
+                        input_revision=input_revision,
+                        assignment_source=source,
+                        project_id=project_id,
+                        model_or_rule_version=model_or_rule_version,
+                        evidence=f"removed stale intent: {old_id}",
+                    )
+                )
+            )
+        return changes
+
+    def record_notification_assessment(
+        self,
+        *,
+        notification_id: str,
+        project_id: str,
+        input_revision: int,
+        spam: SpamAssessmentResult,
+        action: ActionAssessmentResult,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> list[EnrichmentChange]:
+        existing = self.notification_assessments.get(notification_id)
+        if existing is not None:
+            if (
+                existing.spam_assignment_source == AssignmentSource.HUMAN.value
+                and source != AssignmentSource.HUMAN
+            ):
+                spam = SpamAssessmentResult(
+                    is_spam=existing.is_spam,
+                    confidence=existing.spam_confidence,
+                    reason=existing.spam_reason,
+                )
+                spam_src = AssignmentSource.HUMAN
+            else:
+                spam_src = source
+        else:
+            spam_src = source
+
+        spam_unchanged = (
+            existing is not None
+            and existing.is_spam == spam.is_spam
+            and existing.spam_assignment_source == spam_src.value
+            and existing.spam_confidence == spam.confidence
+            and existing.spam_reason == spam.reason
+        )
+        action_unchanged = (
+            existing is not None
+            and existing.action_owner == action.action_owner
+            and existing.action_status == action.action_status
+            and existing.action_summary == action.action_summary
+        )
+        if spam_unchanged and action_unchanged:
+            return []
+
+        self.notification_assessments[notification_id] = NotificationAssessment(
+            notification_id=notification_id,
+            is_spam=spam.is_spam,
+            spam_confidence=spam.confidence,
+            spam_reason=spam.reason,
+            spam_assignment_source=spam_src.value,
+            action_owner=action.action_owner,
+            action_status=action.action_status,
+            action_summary=action.action_summary,
+            project_id=project_id,
+        )
+        emitted: list[EnrichmentChange] = []
+        if not spam_unchanged:
+            emitted.append(
+                self._emit(
+                    EnrichmentChange(
+                        entity_type="Notification",
+                        entity_id=notification_id,
+                        enrichment_type="spam_assessment",
+                        revision=self._next_rev("Notification", notification_id),
+                        input_revision=input_revision,
+                        assignment_source=spam_src,
+                        project_id=project_id,
+                        confidence=spam.confidence,
+                        model_or_rule_version=model_or_rule_version,
+                        evidence=spam.reason,
+                    )
+                )
+            )
+        if not action_unchanged:
+            emitted.append(
+                self._emit(
+                    EnrichmentChange(
+                        entity_type="Notification",
+                        entity_id=notification_id,
+                        enrichment_type="action_assessment",
+                        revision=self._next_rev("Notification", notification_id),
+                        input_revision=input_revision,
+                        assignment_source=source,
+                        project_id=project_id,
+                        confidence=action.confidence,
+                        model_or_rule_version=model_or_rule_version,
+                        evidence=action.action_summary,
+                    )
+                )
+            )
+        return emitted
+
+    def mark_notification_enriched(
+        self,
+        ctx: NotificationContext,
+        *,
+        status: str,
+        model_or_rule_version: str,
+        error_message: Optional[str] = None,
+    ) -> None:
+        self.entity_state[
+            ("Notification", ctx.notification_id, NOTIFICATION_ENRICHMENT_PIPELINE)
         ] = {
             "project_id": ctx.project_id,
             "last_enriched_input_revision": ctx.revision if status == "succeeded" else 0,

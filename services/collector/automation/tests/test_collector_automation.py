@@ -2448,6 +2448,195 @@ class CollectorAutomationTestCase(unittest.TestCase):
         snap_expanded = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_post_expansions()
         self.assertEqual(len(snap_expanded.expand_buttons), 0)
 
+    def test_notification_walker_captures_list_once_per_view_and_skips_known_posts(self) -> None:
+        list_rect = ScreenRect(500, 300, 1100, 1000)
+        n1 = NotificationItem(
+            index=0,
+            title="Unread notification. Ryan Kelly mentioned you in a post 10m",
+            rect=ScreenRect(500, 330, 1080, 450),
+            target_rect=ScreenRect(520, 340, 1050, 440),
+            is_unread=True,
+            raw_name="Unread notification. Ryan Kelly mentioned you in a post 10m",
+            is_mention_hint=True,
+        )
+        n2 = NotificationItem(
+            index=1,
+            title="Alice Smith mentioned you in a post 1h",
+            rect=ScreenRect(500, 450, 1080, 570),
+            target_rect=ScreenRect(520, 460, 1050, 560),
+            is_unread=False,
+            raw_name="Alice Smith mentioned you in a post 1h",
+            is_mention_hint=True,
+        )
+        expand_btn = ExpandButton(name="… more", rect=ScreenRect(760, 410, 830, 435))
+
+        class _CaptureNotifUI:
+            def __init__(self) -> None:
+                self.url = "https://www.linkedin.com/notifications/"
+                self.expanded_current = False
+
+            def focus_chrome_window(self) -> str:
+                return "Notifications | LinkedIn - Google Chrome"
+
+            def inspect_notifications(self, *, require_linkedin_host: bool = True) -> NotificationSnapshot:
+                if is_linkedin_notifications_url(self.url):
+                    return NotificationSnapshot(
+                        window_title="Notifications | LinkedIn - Google Chrome",
+                        items=(n1, n2),
+                        list_rect=list_rect,
+                        page_url=self.url,
+                        page_kind="notifications",
+                    )
+                return NotificationSnapshot(
+                    window_title="Feed | LinkedIn - Google Chrome",
+                    items=(),
+                    list_rect=None,
+                    page_url=self.url,
+                    page_kind=classify_linkedin_page(self.url),
+                )
+
+            def inspect_post_expansions(self) -> PostExpansionSnapshot:
+                kind = classify_linkedin_page(self.url)
+                btns = (expand_btn,) if (kind == "post" and not self.expanded_current) else ()
+                return PostExpansionSnapshot(
+                    window_title="Feed | LinkedIn - Google Chrome",
+                    expand_buttons=btns,
+                    page_url=self.url,
+                    page_kind=kind,
+                    content_rect=ScreenRect(550, 260, 1150, 950),
+                )
+
+        ui = _CaptureNotifUI()
+        capture_events: list[tuple[str, str]] = []
+        receipt_seq = 0
+
+        class _MockNotifReceiver:
+            def __init__(self) -> None:
+                self._latest: CaptureReceipt | None = None
+
+            def get_latest_capture(self) -> CaptureReceipt | None:
+                return self._latest
+
+            def get_known_captures(self, project=None) -> KnownCaptures:
+                return KnownCaptures(
+                    thread_ids=frozenset(),
+                    titles=frozenset(),
+                    activity_urns=frozenset({"urn:li:activity:2222222222"}),
+                )
+
+            def on_hotkey(self) -> None:
+                nonlocal receipt_seq
+                receipt_seq += 1
+                if is_linkedin_notifications_url(ui.url):
+                    capture_events.append(("notifications", ui.url))
+                    self._latest = CaptureReceipt(
+                        f"ncap-{receipt_seq}",
+                        f"000{receipt_seq}.html",
+                        f"/tmp/000{receipt_seq}.html",
+                        "linkedin-notifications",
+                        None,
+                        "Notifications | LinkedIn",
+                        0,
+                        "2026-12-16T00:00:00Z",
+                        notification_count=2,
+                    )
+                else:
+                    capture_events.append(("post", ui.url))
+                    self._latest = CaptureReceipt(
+                        f"pcap-{receipt_seq}",
+                        f"000{receipt_seq}.html",
+                        f"/tmp/000{receipt_seq}.html",
+                        "linkedin-post",
+                        None,
+                        "Feed | LinkedIn",
+                        1,
+                        "2026-12-16T00:00:01Z",
+                        activity_urn="urn:li:activity:1111111111",
+                    )
+
+        receiver = _MockNotifReceiver()
+
+        class _CaptureNotifInput(_FakeInput):
+            def press_hotkey(self, chord: str) -> None:
+                super().press_hotkey(chord)
+                if chord == "ctrl+shift+y":
+                    receiver.on_hotkey()
+                elif chord == "alt+left":
+                    ui.url = "https://www.linkedin.com/notifications/"
+                    ui.expanded_current = False
+
+            def click_left(self, hold_min_s: float = 0.055, hold_max_s: float = 0.125) -> None:
+                super().click_left(hold_min_s, hold_max_s)
+                cx, cy = self.cursor
+                if is_linkedin_notifications_url(ui.url):
+                    if n1.target_rect.left <= cx <= n1.target_rect.right and n1.target_rect.top <= cy <= n1.target_rect.bottom:
+                        ui.url = "https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A1111111111"
+                    elif n2.target_rect.left <= cx <= n2.target_rect.right and n2.target_rect.top <= cy <= n2.target_rect.bottom:
+                        ui.url = "https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A2222222222"
+                elif expand_btn.rect.left <= cx <= expand_btn.rect.right and expand_btn.rect.top <= cy <= expand_btn.rect.bottom:
+                    ui.expanded_current = True
+
+        ckpt_store = InMemoryCheckpointStore()
+        clock = [0.0]
+        walker = LinkedInNotificationWalker(
+            ui=ui,
+            input_backend=_CaptureNotifInput(),
+            receiver=receiver,
+            checkpoint_store=ckpt_store,
+            config=NotificationWalkConfig(
+                max_notifications=5,
+                max_scrolls=0,
+                min_delay_s=0.0,
+                max_delay_s=0.0,
+                post_dwell_min_s=0.0,
+                post_dwell_max_s=0.0,
+                wander_probability=0.0,
+                skip_known=True,
+            ),
+            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + max(dt, 0.01)),
+            monotonic_fn=lambda: clock[0],
+            rng=random.Random(7),
+        )
+        summary = walker.run(log=lambda _: None)
+
+        # Notification list captured once (NOT duplicated after alt+left), post #1 expanded+captured,
+        # post #2 skipped because urn:li:activity:2222222222 is already known!
+        self.assertEqual(summary.list_captured_count, 1)
+        self.assertEqual(summary.visited_count, 1)
+        self.assertEqual(summary.expanded_count, 1)
+        self.assertEqual(summary.captured_count, 2)
+        self.assertEqual(summary.skipped_known_count, 1)
+        self.assertEqual(
+            [evt[0] for evt in capture_events],
+            ["notifications", "post"],
+        )
+
+        # Second sweep stops cleanly via checkpoint without opening any posts again
+        walker2 = LinkedInNotificationWalker(
+            ui=ui,
+            input_backend=_CaptureNotifInput(),
+            receiver=receiver,
+            checkpoint_store=ckpt_store,
+            config=NotificationWalkConfig(
+                max_notifications=5,
+                max_scrolls=0,
+                seen_streak_limit=2,
+                min_delay_s=0.0,
+                max_delay_s=0.0,
+                post_dwell_min_s=0.0,
+                post_dwell_max_s=0.0,
+                wander_probability=0.0,
+                skip_known=True,
+            ),
+            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + max(dt, 0.01)),
+            monotonic_fn=lambda: clock[0],
+            rng=random.Random(7),
+        )
+        summary2 = walker2.run(log=lambda _: None)
+        self.assertEqual(summary2.visited_count, 0)
+        self.assertEqual(summary2.skipped_known_count, 2)
+        self.assertEqual(summary2.stopped_reason, "seen_streak_limit")
+
 
 if __name__ == "__main__":
     unittest.main()

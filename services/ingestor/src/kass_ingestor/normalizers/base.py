@@ -94,6 +94,8 @@ class NormalizedConversation:
     external_id: str
     external_namespace: str
     subject: Optional[str]
+    conversation_type: str = "direct_message"
+    source_url: Optional[str] = None
     thread_urn: Optional[str] = None
     activity_id: Optional[str] = None
     root_urn: Optional[str] = None
@@ -113,6 +115,14 @@ class NormalizedNotification:
     related_object_external_id: Optional[str] = None
     read_at: Optional[str] = None
     actor_external_id: Optional[str] = None
+    actor_namespace: Optional[str] = None
+    actor_display_name: Optional[str] = None
+    summary: Optional[str] = None
+    source_url: Optional[str] = None
+    target_url: Optional[str] = None
+    relative_timestamp: Optional[str] = None
+    created_at: Optional[str] = None
+    is_read: Optional[bool] = None
 
 
 @dataclass(frozen=True)

@@ -451,6 +451,7 @@ def fetch_audit_snapshots(
                     missing_ids.append(cid)
         else:
             filters = [
+                "COALESCE(c.conversation_type, 'direct_message') = 'direct_message'",
                 """(
                     (ca.action_status = 'no_action' AND ca.action_summary IS NOT NULL AND TRIM(ca.action_summary) <> '')
                     OR ca.action_status = 'scheduled'

@@ -8,6 +8,7 @@ from kass_contracts import AssignmentSource
 
 
 CONVERSATION_ENRICHMENT_PIPELINE = "conversation_enrichment"
+NOTIFICATION_ENRICHMENT_PIPELINE = "notification_enrichment"
 PERSON_RESOLUTION_PIPELINE = "person_resolution"
 
 
@@ -239,6 +240,21 @@ DEFAULT_INTENTS: tuple[tuple[str, str, str], ...] = (
     ("other_review.ambiguous", "Unclear intent", "The sender's purpose cannot be determined from the message."),
     ("other_review.multi_topic", "Multiple competing intents", "Several requests are clear but no primary one stands out."),
     ("other_review.unclassified", "Unclassified intent", "The sender's purpose is clear but no listed intent fits."),
+    (
+        "social_engagement.post_mention",
+        "Post mention",
+        "Tags or @mentions the recipient inside a LinkedIn post without an explicit commercial or scheduling ask.",
+    ),
+    (
+        "social_engagement.comment_mention",
+        "Comment mention",
+        "Tags or @mentions the recipient inside a comment or reply thread.",
+    ),
+    (
+        "social_engagement.content_share",
+        "Content share or repost",
+        "Shares, quotes, or amplifies the recipient's book, talk, article, or work in a public post.",
+    ),
 )
 
 
@@ -305,6 +321,58 @@ class ConversationContext:
             )
             ts = f" [{msg.relative_timestamp}]" if msg.relative_timestamp else ""
             lines.append(f"{author}{ts}: {msg.content}")
+        text = "\n".join(lines).strip()
+        if len(text) > max_chars:
+            return text[-max_chars:]
+        return text
+
+
+@dataclass
+class NotificationContext:
+    notification_id: str
+    project_id: str
+    platform_id: str
+    recipient_identity_id: str
+    notification_type: str
+    revision: int
+    updated_at: datetime
+    created_at: datetime
+    actor_identity_id: Optional[str] = None
+    actor_display_name: Optional[str] = None
+    actor_vanity_name: Optional[str] = None
+    actor_profile_url: Optional[str] = None
+    summary: Optional[str] = None
+    target_url: Optional[str] = None
+    related_object_type: Optional[str] = None
+    related_object_id: Optional[str] = None
+    related_conversation_subject: Optional[str] = None
+    related_post_content: Optional[str] = None
+    related_conversation_updated_at: Optional[datetime] = None
+    mentioned_names: tuple[str, ...] = ()
+    read_at: Optional[datetime] = None
+
+    @property
+    def latest_source_updated_at(self) -> datetime:
+        latest = self.updated_at
+        if self.related_conversation_updated_at and self.related_conversation_updated_at > latest:
+            latest = self.related_conversation_updated_at
+        return latest
+
+    def format_context(self, max_chars: int = 12000) -> str:
+        lines: list[str] = [f"Notification Type: {self.notification_type}"]
+        actor = self.actor_display_name or self.actor_vanity_name or self.actor_identity_id
+        if actor:
+            lines.append(f"Actor: {actor}")
+        if self.summary:
+            lines.append(f"Notification Summary: {self.summary}")
+        if self.target_url:
+            lines.append(f"Target URL: {self.target_url}")
+        if self.mentioned_names:
+            lines.append(f"Explicitly Mentioned Entities: {', '.join(self.mentioned_names)}")
+        if self.related_post_content:
+            lines.append(f"Linked Post / Thread Content:\n{self.related_post_content}")
+        elif self.related_conversation_subject:
+            lines.append(f"Linked Subject: {self.related_conversation_subject}")
         text = "\n".join(lines).strip()
         if len(text) > max_chars:
             return text[-max_chars:]
@@ -403,6 +471,9 @@ class EnrichmentScanSummary:
     conversations_found: int = 0
     conversations_enriched: int = 0
     conversations_failed: int = 0
+    notifications_found: int = 0
+    notifications_enriched: int = 0
+    notifications_failed: int = 0
     changes_emitted: int = 0
     errors: list[str] = field(default_factory=list)
 

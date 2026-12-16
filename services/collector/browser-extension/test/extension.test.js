@@ -21,6 +21,11 @@ import {
 import { getRelevantMenuOptions } from '../shared/menu-registry.js';
 import { serializePageDom } from '../shared/dom-serializer.js';
 import { serializeActiveLinkedInConversation } from '../shared/linkedin-conversation-serializer.js';
+import {
+  classifyLinkedInUrl,
+  serializeLinkedInNotificationsPage,
+  serializeLinkedInPostPage,
+} from '../shared/linkedin-notification-serializer.js';
 import { probePageContext } from '../shared/page-probe.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -130,6 +135,40 @@ test('menu-registry surfaces Capture for capturable pages and hides it otherwise
   assert.equal(linkedInConvOptions[1].label, 'Capture LinkedIn Conversation');
   assert.match(linkedInConvOptions[1].description, /Jane Doe.*4 visible messages/);
   assert.deepEqual(linkedInConvOptions[1].badges, ['LinkedIn', 'Conversation', '4 Messages']);
+
+  const linkedInNotifOptions = getRelevantMenuOptions(
+    {
+      isCapturable: true,
+      hostname: 'www.linkedin.com',
+      elementCount: 80,
+      isLinkedIn: true,
+      hasLinkedInNotifications: true,
+    },
+    DEFAULT_SETTINGS
+  );
+  assert.equal(linkedInNotifOptions.length, 2);
+  assert.equal(linkedInNotifOptions[1].id, 'capture-linkedin-notifications');
+
+  const linkedInPostOptions = getRelevantMenuOptions(
+    {
+      isCapturable: true,
+      hostname: 'www.linkedin.com',
+      elementCount: 95,
+      isLinkedIn: true,
+      hasLinkedInPost: true,
+    },
+    DEFAULT_SETTINGS
+  );
+  assert.equal(linkedInPostOptions.length, 2);
+  assert.equal(linkedInPostOptions[1].id, 'capture-linkedin-post');
+
+  assert.equal(classifyLinkedInUrl('https://www.linkedin.com/messaging/thread/123/'), 'conversation');
+  assert.equal(classifyLinkedInUrl('https://www.linkedin.com/notifications/?filter=mentions'), 'notifications');
+  assert.equal(
+    classifyLinkedInUrl('https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560'),
+    'post'
+  );
+  assert.equal(classifyLinkedInUrl('https://example.com/blog'), 'dom');
 });
 
 test('serializePageDom and probePageContext extract expected DOM structure', () => {
@@ -513,6 +552,12 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
         if (injection.func === serializeActiveLinkedInConversation) {
           return [{ frameId: 42, result: serializeActiveLinkedInConversation() }];
         }
+        if (injection.func === serializeLinkedInNotificationsPage) {
+          return [{ frameId: 0, result: serializeLinkedInNotificationsPage() }];
+        }
+        if (injection.func === serializeLinkedInPostPage) {
+          return [{ frameId: 0, result: serializeLinkedInPostPage() }];
+        }
         const base = await prevExec(injection);
         if (simulateVisibleCaptcha && Array.isArray(base) && base[0]?.result) {
           base[0].result.hasVisibleCaptcha = true;
@@ -600,11 +645,174 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
       const clearedProj = await setActiveProject('', { addToHistory: false });
       assert.equal(clearedProj.lastProject, '');
 
-      // Safety stop when command hotkey runs outside LinkedIn /messaging/
-      currentTabUrl = 'https://www.linkedin.com/feed/';
+      // Single shortcut dynamically dispatches to notifications, highlighted post (keeping mentions != participants),
+      // and non-LinkedIn fallback DOM
+      currentTabUrl = 'https://www.linkedin.com/notifications/';
+      globalThis.window.location = {
+        href: 'https://www.linkedin.com/notifications/',
+        origin: 'https://www.linkedin.com',
+        hostname: 'www.linkedin.com',
+        pathname: '/notifications/',
+        search: '',
+      };
+      const notifActorAnchor = {
+        getAttribute: (k) =>
+          k === 'href'
+            ? '/in/ryan-kelly/'
+            : k === 'aria-label'
+              ? "View Ryan Kelly's profile"
+              : '',
+        innerText: 'Ryan Kelly',
+      };
+      const notifTargetAnchor = {
+        getAttribute: (k) =>
+          k === 'href'
+            ? 'https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560&highlightedUpdateType=MENTIONED_YOU_IN_THIS&origin=inapp'
+            : '',
+        innerText: 'Apparently, if you post every day on LinkedIn...',
+        closest: () => notifCardEl,
+      };
+      const notifCardEl = {
+        className: 'nt-card--unread',
+        innerText:
+          'Unread notification. Ryan Kelly mentioned you in a post. 14 reactions • 29 comments • 1h Apparently, if you post every day on LinkedIn...',
+        getBoundingClientRect: () => ({ left: 2400, top: 400, width: 600, height: 140 }),
+        getAttribute: (k) => (k === 'data-urn' ? null : ''),
+        querySelector: () => ({}),
+        querySelectorAll: (sel) => (sel.includes('/in/') ? [notifActorAnchor] : []),
+      };
+      globalThis.document.title = 'Notifications | LinkedIn';
+      globalThis.document.querySelector = (sel) =>
+        sel.includes('main')
+          ? {
+              outerHTML: '<main><div>Ryan Kelly mentioned you in a post.</div></main>',
+              querySelectorAll: (innerSel) => (innerSel === 'a[href]' ? [notifTargetAnchor] : []),
+            }
+          : null;
+      globalThis.document.querySelectorAll = (sel) => {
+        if (sel === 'code') {
+          return [{ textContent: 'urn:li:fsd_profile:ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY' }];
+        }
+        if (sel === 'a[href*="/in/"]') {
+          return [
+            {
+              getAttribute: (k) => (k === 'href' ? '/in/zackkass/' : ''),
+              getBoundingClientRect: () => ({ top: 150, height: 40 }),
+            },
+          ];
+        }
+        if (sel === '*') return new Array(12);
+        return [];
+      };
+
       await listeners.onCommand[0]('capture-linkedin-conversation');
-      assert.equal(storageData[STORAGE_KEYS.LAST_CAPTURE].ok, false);
-      assert.match(storageData[STORAGE_KEYS.LAST_CAPTURE].error, /navigated away/i);
+      const notifCap = storageData[STORAGE_KEYS.LAST_CAPTURE];
+      assert.equal(notifCap.ok, true);
+      assert.equal(notifCap.captureScope, 'linkedin-notifications');
+      assert.equal(notifCap.notificationCount, 1);
+      const notifMeta = JSON.parse(
+        await fs.readFile(path.join(path.dirname(notifCap.filePath), notifCap.sidecarFiles[0]), 'utf8')
+      );
+      assert.equal(notifMeta.notifications[0].notificationType, 'mention');
+      assert.equal(notifMeta.notifications[0].relatedObjectExternalId, 'urn:li:activity:7538981316499906560');
+      assert.equal(notifMeta.notifications[0].isRead, false);
+      assert.equal(
+        notifMeta.notifications[0].externalId,
+        'notif:mention:urn:li:activity:7538981316499906560:actor:ryan-kelly'
+      );
+
+      // Highlighted post capture: scoped to target post ONLY and separates @mentions from participants
+      currentTabUrl =
+        'https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560&highlightedUpdateType=MENTIONED_YOU_IN_THIS';
+      globalThis.window.location = {
+        href: currentTabUrl,
+        origin: 'https://www.linkedin.com',
+        hostname: 'www.linkedin.com',
+        pathname: '/feed/foryou/',
+        search: '?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560&highlightedUpdateType=MENTIONED_YOU_IN_THIS',
+      };
+      const authorLink = {
+        getAttribute: (k) => (k === 'href' ? 'https://www.linkedin.com/in/ryan-kelly/' : ''),
+        innerText: 'Ryan Kelly',
+        closest: () => null,
+      };
+      const zackMentionLink = {
+        getAttribute: (k) => (k === 'href' ? 'https://www.linkedin.com/in/zackkass/' : ''),
+        innerText: 'Zack Kass',
+        closest: () => null,
+      };
+      const wsjMentionLink = {
+        getAttribute: (k) => (k === 'href' ? 'https://www.linkedin.com/company/wall-street-journal/' : ''),
+        innerText: 'The Wall Street Journal',
+        closest: () => null,
+      };
+      const bodyCloneEl = {
+        innerText: 'Thanks @Zack Kass and @The Wall Street Journal for the great insight!',
+        querySelector: () => bodyCloneEl,
+        querySelectorAll: (sel) => {
+          if (sel.includes('/in/')) return [zackMentionLink, wsjMentionLink];
+          return [];
+        },
+      };
+      const postEl = {
+        outerHTML: '<article data-urn="urn:li:activity:7538981316499906560">Post content</article>',
+        innerText: 'Ryan Kelly 1h Thanks @Zack Kass and @The Wall Street Journal!',
+        getAttribute: (k) => (k === 'data-urn' ? 'urn:li:activity:7538981316499906560' : ''),
+        cloneNode: () => ({
+          innerText: bodyCloneEl.innerText,
+          querySelector: () => bodyCloneEl,
+          querySelectorAll: (sel) => (sel.includes('/in/') ? [zackMentionLink, wsjMentionLink] : []),
+        }),
+        querySelector: () => null,
+        querySelectorAll: (sel) => {
+          if (sel.includes('/in/')) return [authorLink];
+          if (sel === '*') return new Array(15);
+          return [];
+        },
+      };
+      globalThis.document.title = 'Feed | LinkedIn';
+      globalThis.document.querySelector = (sel) =>
+        sel.includes('main')
+          ? {
+              querySelector: (innerSel) =>
+                innerSel.includes('7538981316499906560') ? postEl : null,
+              querySelectorAll: () => [],
+            }
+          : null;
+
+      await listeners.onCommand[0]('capture-linkedin-conversation');
+      const postCap = storageData[STORAGE_KEYS.LAST_CAPTURE];
+      assert.equal(postCap.ok, true);
+      assert.equal(postCap.captureScope, 'linkedin-post');
+      const postMeta = JSON.parse(
+        await fs.readFile(path.join(path.dirname(postCap.filePath), postCap.sidecarFiles[0]), 'utf8')
+      );
+      assert.equal(postMeta.conversation.externalId, 'urn:li:activity:7538981316499906560');
+      assert.equal(postMeta.conversation.conversationType, 'feed_post');
+      assert.deepEqual(
+        postMeta.conversation.participants.map((p) => p.externalId),
+        ['ryan-kelly']
+      );
+      assert.deepEqual(
+        postMeta.conversation.messages[0].mentions.map((m) => [m.targetExternalId, m.identityType]),
+        [
+          ['zackkass', 'person'],
+          ['wall-street-journal', 'organization'],
+        ]
+      );
+
+      // Single shortcut falls back to full-page DOM capture on non-LinkedIn pages
+      currentTabUrl = 'https://example.com/';
+      globalThis.window.location = {
+        href: 'https://example.com/',
+        origin: 'https://example.com',
+        hostname: 'example.com',
+        pathname: '/',
+        search: '',
+      };
+      await listeners.onCommand[0]('capture-linkedin-conversation');
+      assert.equal(storageData[STORAGE_KEYS.LAST_CAPTURE].ok, true);
+      assert.equal(storageData[STORAGE_KEYS.LAST_CAPTURE].captureScope, 'full-page');
 
       // Safety stop when visible CAPTCHA iframe is detected on /messaging/
       currentTabUrl = 'https://www.linkedin.com/messaging/thread/4de41224-033f-47db-b81c-792a8d6c2a05/';

@@ -4,15 +4,19 @@
 from __future__ import annotations
 
 import argparse
+import os
+from pathlib import Path
 import sys
 
 from kass_contracts import load_repo_env
+from kass_collector_automation.checkpoint import JsonFileCheckpointStore
 from kass_collector_automation.mouse import FailsafeAbortError, Win32InputBackend, pick_safe_target_point
 from kass_collector_automation.notifications_walker import (
     DEFAULT_NOTIFICATIONS_URL,
     LinkedInNotificationWalker,
     NotificationWalkConfig,
 )
+from kass_collector_automation.receiver_client import HttpReceiverClient
 from kass_collector_automation.windows_chrome_uia import (
     WindowsChromeMessagingUIA,
     is_linkedin_notifications_url,
@@ -77,6 +81,42 @@ def main(argv: list[str] | None = None) -> int:
         "--force-navigate",
         action="store_true",
         help="Always re-navigate to --notifications-url via Ctrl+L even if already on /notifications",
+    )
+    parser.add_argument(
+        "--no-capture",
+        action="store_true",
+        help="Walk and expand notifications/posts without triggering the browser extension capture shortcut",
+    )
+    parser.add_argument(
+        "--receiver-url",
+        default=os.environ.get("CAPTURE_RECEIVER_URL", "http://127.0.0.1:8787"),
+        help="Capture receiver base URL (default: http://127.0.0.1:8787)",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("CAPTURE_API_KEY", ""),
+        help="Optional receiver X-API-Key header",
+    )
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("KASS_PROJECT", ""),
+        help="Optional project filter when checking GET /captures/known",
+    )
+    parser.add_argument(
+        "--no-skip-known",
+        action="store_true",
+        help="Re-capture notifications/posts even if they are already in the receiver or checkpoint file",
+    )
+    parser.add_argument(
+        "--seen-streak-limit",
+        type=int,
+        default=0,
+        help="Stop after N consecutive already-captured notifications (0 disables early stop; default: 0)",
+    )
+    parser.add_argument(
+        "--checkpoint-file",
+        default=str(Path.home() / ".kass-collector" / "notifications-checkpoint.json"),
+        help="Local JSON file storing captured notification fingerprints across runs",
     )
     parser.add_argument(
         "--expand-scrolls",
@@ -157,6 +197,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     input_backend = Win32InputBackend(failsafe=True)
+    receiver = (
+        None
+        if args.no_capture
+        else HttpReceiverClient(
+            base_url=args.receiver_url,
+            api_key=args.api_key,
+        )
+    )
+    checkpoint_store = JsonFileCheckpointStore(Path(args.checkpoint_file))
     config = NotificationWalkConfig(
         notifications_url=args.notifications_url,
         notification_filter=args.filter,
@@ -168,10 +217,16 @@ def main(argv: list[str] | None = None) -> int:
         post_dwell_max_s=args.post_dwell_max,
         expand_scroll_attempts=max(0, args.expand_scrolls),
         force_navigate=args.force_navigate,
+        capture_enabled=not args.no_capture,
+        skip_known=not args.no_skip_known,
+        seen_streak_limit=max(0, args.seen_streak_limit),
+        project=args.project.strip() or None,
     )
     walker = LinkedInNotificationWalker(
         ui=ui,
         input_backend=input_backend,
+        receiver=receiver,
+        checkpoint_store=checkpoint_store,
         config=config,
     )
 
@@ -180,7 +235,10 @@ def main(argv: list[str] | None = None) -> int:
         summary = walker.run()
         print(
             f"Finished notifications walk: opened {summary.visited_count} notification(s), "
-            f"expanded {summary.expanded_count} truncated control(s) (reason={summary.stopped_reason})."
+            f"expanded {summary.expanded_count} truncated control(s), "
+            f"captured {summary.captured_count} payload(s) (lists={summary.list_captured_count}), "
+            f"skipped {summary.skipped_known_count} known item(s) "
+            f"(reason={summary.stopped_reason})."
         )
         if summary.stopped_reason in {"navigated_away_from_linkedin", "captcha_detected"}:
             return 3

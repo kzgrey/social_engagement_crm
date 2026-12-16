@@ -431,6 +431,70 @@ test('GET /captures/latest returns latest capture metadata and enforces API key 
     assert.equal(knownBody.ok, true);
     assert.equal(knownBody.count, 1);
     assert.deepEqual(knownBody.threadIds, ['thread-latest']);
+    assert.deepEqual(knownBody.activityUrns, []);
+    assert.deepEqual(knownBody.notificationKeys, []);
     assert.equal(knownBody.entries[0].messageCount, 2);
+
+    // Post + notifications captures expose activityUrns and notificationKeys without polluting threadIds
+    const notifRes = await fetch(`${baseUrl}/capture`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-token',
+      },
+      body: JSON.stringify({
+        url: 'https://www.linkedin.com/notifications/',
+        title: 'Notifications | LinkedIn',
+        html: '<html><body>Notifications</body></html>',
+        captureScope: 'linkedin-notifications',
+        resourceType: 'notifications',
+        notifications: [
+          {
+            externalId: 'notif:mention:urn:li:activity:7538981316499906560:actor:ryan-kelly',
+            notificationType: 'mention',
+            relatedObjectExternalId: 'urn:li:activity:7538981316499906560',
+          },
+        ],
+      }),
+    });
+    assert.equal(notifRes.status, 201);
+    const notifBody = await notifRes.json();
+    assert.equal(notifBody.notificationCount, 1);
+    assert.equal(notifBody.captureScope, 'linkedin-notifications');
+
+    const feedPostRes = await fetch(`${baseUrl}/capture`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-token',
+      },
+      body: JSON.stringify({
+        url: 'https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560',
+        title: 'Feed | LinkedIn',
+        html: '<html><body>Post</body></html>',
+        captureScope: 'linkedin-post',
+        resourceType: 'post',
+        conversation: {
+          externalId: 'urn:li:activity:7538981316499906560',
+          conversationType: 'feed_post',
+          messages: [{ externalId: 'p1', type: 'feed_post', content: 'Post body' }],
+        },
+      }),
+    });
+    assert.equal(feedPostRes.status, 201);
+    const postBody = await feedPostRes.json();
+    assert.equal(postBody.activityUrn, 'urn:li:activity:7538981316499906560');
+    assert.equal(postBody.threadId, null);
+
+    const knownAfterRes = await fetch(`${baseUrl}/captures/known`, {
+      headers: { 'X-API-Key': 'secret-token' },
+    });
+    assert.equal(knownAfterRes.status, 200);
+    const knownAfter = await knownAfterRes.json();
+    assert.deepEqual(knownAfter.threadIds, ['thread-latest']);
+    assert.deepEqual(knownAfter.activityUrns, ['urn:li:activity:7538981316499906560']);
+    assert.deepEqual(knownAfter.notificationKeys, [
+      'notif:mention:urn:li:activity:7538981316499906560:actor:ryan-kelly',
+    ]);
   });
 });

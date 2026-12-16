@@ -54,6 +54,8 @@ class PlatformIdentity:
 class Conversation:
     platform_id: str
     subject: Optional[str] = None
+    conversation_type: str = "direct_message"
+    source_url: Optional[str] = None
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
     revision: int = 1
@@ -96,12 +98,46 @@ class Mention:
 class Notification:
     recipient_identity_id: str
     type: str
+    actor_identity_id: Optional[str] = None
     related_object_type: Optional[str] = None
     related_object_id: Optional[str] = None
+    summary: Optional[str] = None
+    source_url: Optional[str] = None
+    target_url: Optional[str] = None
+    relative_timestamp: Optional[str] = None
     created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
     read_at: Optional[datetime] = None
+    revision: int = 1
     project_id: str = "Default"
     id: str = field(default_factory=_new_id)
+
+
+@dataclass
+class NotificationIntent:
+    notification_id: str
+    intent_id: str
+    assignment_source: str
+    assigned_at: datetime = field(default_factory=_utc_now)
+    confidence: Optional[float] = None
+    evidence: Optional[str] = None
+    llm_description: Optional[str] = None
+
+
+@dataclass
+class NotificationAssessment:
+    """Orthogonal meta-assessment for a notification (spam + action ownership)."""
+
+    notification_id: str
+    is_spam: bool = False
+    spam_confidence: Optional[float] = None
+    spam_reason: Optional[str] = None
+    spam_assignment_source: str = "rule"
+    action_owner: str = "none"
+    action_status: str = "no_action"
+    action_summary: Optional[str] = None
+    project_id: str = "Default"
+    assessed_at: datetime = field(default_factory=_utc_now)
 
 
 @dataclass

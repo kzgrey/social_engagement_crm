@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional, Protocol
 
+from urllib.parse import urlsplit
+
 from kass_canonical import (
     Conversation,
     ConversationParticipant,
@@ -13,7 +15,29 @@ from kass_canonical import (
     PlatformConnection,
     PlatformIdentity,
 )
-from kass_contracts import CanonicalChange, ChangeOperation
+from kass_contracts import (
+    CanonicalChange,
+    ChangeOperation,
+    extract_linkedin_activity_urn,
+    strip_volatile_notification_text,
+)
+
+
+def _same_notification_target(a: Optional[str], b: Optional[str]) -> bool:
+    if a == b:
+        return True
+    if not a or not b:
+        return False
+    urn_a = extract_linkedin_activity_urn(a)
+    urn_b = extract_linkedin_activity_urn(b)
+    if urn_a and urn_b and urn_a == urn_b:
+        return True
+    pa, pb = urlsplit(a), urlsplit(b)
+    return (pa.scheme.lower(), pa.netloc.lower(), pa.path.rstrip("/")) == (
+        pb.scheme.lower(),
+        pb.netloc.lower(),
+        pb.path.rstrip("/"),
+    )
 
 
 class CanonicalRepository(Protocol):
@@ -35,8 +59,26 @@ class CanonicalRepository(Protocol):
         external_id: str,
         subject: Optional[str],
         capture_id: str,
+        conversation_type: str = "direct_message",
+        source_url: Optional[str] = None,
         project_id: str = "Default",
     ) -> tuple[Conversation, Optional[CanonicalChange]]: ...
+
+    def find_conversation_id_by_external_key(
+        self,
+        *,
+        platform_id: str,
+        external_id: str,
+        project_id: str = "Default",
+    ) -> Optional[str]: ...
+
+    def link_notifications_to_conversation(
+        self,
+        *,
+        conversation_id: str,
+        external_keys: list[str],
+        project_id: str = "Default",
+    ) -> int: ...
 
     def upsert_participant(self, conversation_id: str, platform_identity_id: str) -> None: ...
 
@@ -67,6 +109,7 @@ class CanonicalRepository(Protocol):
         capture_id: str,
         created_at: Optional[datetime] = None,
         relative_timestamp: Optional[str] = None,
+        parent_message_id: Optional[str] = None,
         project_id: str = "Default",
     ) -> tuple[Message, Optional[CanonicalChange]]: ...
 
@@ -96,6 +139,12 @@ class CanonicalRepository(Protocol):
         related_object_type: Optional[str],
         related_object_id: Optional[str],
         capture_id: str,
+        actor_identity_id: Optional[str] = None,
+        summary: Optional[str] = None,
+        source_url: Optional[str] = None,
+        target_url: Optional[str] = None,
+        relative_timestamp: Optional[str] = None,
+        read_at: Optional[datetime] = None,
         created_at: Optional[datetime] = None,
         project_id: str = "Default",
     ) -> tuple[Notification, Optional[CanonicalChange]]: ...
@@ -178,6 +227,8 @@ class InMemoryCanonicalRepository:
         external_id: str,
         subject: Optional[str],
         capture_id: str,
+        conversation_type: str = "direct_message",
+        source_url: Optional[str] = None,
         project_id: str = "Default",
     ) -> tuple[Conversation, Optional[CanonicalChange]]:
         key = (project_id, platform_id, "conversation", external_namespace, external_id)
@@ -188,6 +239,8 @@ class InMemoryCanonicalRepository:
             conv = Conversation(
                 platform_id=platform_id,
                 subject=subject,
+                conversation_type=conversation_type,
+                source_url=source_url,
                 created_at=now,
                 updated_at=now,
                 project_id=project_id,
@@ -215,10 +268,19 @@ class InMemoryCanonicalRepository:
 
         existing_ref.last_synced_at = now
         conv = self.conversations[existing_ref.entity_id]
-        if conv.subject == subject:
+        next_subject = subject if subject is not None else conv.subject
+        next_type = conversation_type or conv.conversation_type
+        next_url = source_url if source_url is not None else conv.source_url
+        if (
+            conv.subject == next_subject
+            and conv.conversation_type == next_type
+            and conv.source_url == next_url
+        ):
             return conv, None
 
-        conv.subject = subject
+        conv.subject = next_subject
+        conv.conversation_type = next_type
+        conv.source_url = next_url
         conv.updated_at = now
         conv.revision += 1
         change = CanonicalChange(
@@ -230,6 +292,48 @@ class InMemoryCanonicalRepository:
             project_id=project_id,
         )
         return conv, change
+
+    def find_conversation_id_by_external_key(
+        self,
+        *,
+        platform_id: str,
+        external_id: str,
+        project_id: str = "Default",
+    ) -> Optional[str]:
+        if not external_id:
+            return None
+        for ns in ("linkedin:post", "linkedin:thread", "linkedin:urn", "linkedin:global"):
+            ref = self.external_refs.get((project_id, platform_id, "conversation", ns, external_id))
+            if ref is not None:
+                return ref.entity_id
+        for (p_id, plat_id, ex_type, _ns, ex_id), ref in self.external_refs.items():
+            if p_id == project_id and plat_id == platform_id and ex_type == "conversation" and ex_id == external_id:
+                return ref.entity_id
+        return None
+
+    def link_notifications_to_conversation(
+        self,
+        *,
+        conversation_id: str,
+        external_keys: list[str],
+        project_id: str = "Default",
+    ) -> int:
+        key_set = {k for k in external_keys if k}
+        if not key_set:
+            return 0
+        updated = 0
+        for notif in self.notifications.values():
+            if (
+                notif.project_id == project_id
+                and notif.related_object_type == "Conversation"
+                and notif.related_object_id in key_set
+                and notif.related_object_id != conversation_id
+            ):
+                notif.related_object_id = conversation_id
+                notif.revision += 1
+                notif.updated_at = datetime.now(timezone.utc)
+                updated += 1
+        return updated
 
     def upsert_participant(self, conversation_id: str, platform_identity_id: str) -> None:
         self.participants.add((conversation_id, platform_identity_id))
@@ -300,6 +404,7 @@ class InMemoryCanonicalRepository:
         capture_id: str,
         created_at: Optional[datetime] = None,
         relative_timestamp: Optional[str] = None,
+        parent_message_id: Optional[str] = None,
         project_id: str = "Default",
     ) -> tuple[Message, Optional[CanonicalChange]]:
         key = (project_id, platform_id, "message", external_namespace, external_id)
@@ -313,6 +418,7 @@ class InMemoryCanonicalRepository:
                 content=content,
                 conversation_id=conversation_id,
                 author_identity_id=author_identity_id,
+                parent_message_id=parent_message_id,
                 created_at=effective_created_at,
                 updated_at=now,
                 project_id=project_id,
@@ -445,6 +551,12 @@ class InMemoryCanonicalRepository:
         related_object_type: Optional[str],
         related_object_id: Optional[str],
         capture_id: str,
+        actor_identity_id: Optional[str] = None,
+        summary: Optional[str] = None,
+        source_url: Optional[str] = None,
+        target_url: Optional[str] = None,
+        relative_timestamp: Optional[str] = None,
+        read_at: Optional[datetime] = None,
         created_at: Optional[datetime] = None,
         project_id: str = "Default",
     ) -> tuple[Notification, Optional[CanonicalChange]]:
@@ -456,10 +568,18 @@ class InMemoryCanonicalRepository:
         if existing_ref is None:
             notif = Notification(
                 recipient_identity_id=recipient_identity_id,
+                actor_identity_id=actor_identity_id,
                 type=notification_type,
                 related_object_type=related_object_type,
                 related_object_id=related_object_id,
+                summary=summary,
+                source_url=source_url,
+                target_url=target_url,
+                relative_timestamp=relative_timestamp,
                 created_at=effective_created_at,
+                updated_at=now,
+                read_at=read_at,
+                revision=1,
                 project_id=project_id,
             )
             self.notifications[notif.id] = notif
@@ -477,7 +597,7 @@ class InMemoryCanonicalRepository:
                 entity_type="Notification",
                 entity_id=notif.id,
                 operation=ChangeOperation.CREATE,
-                revision=1,
+                revision=notif.revision,
                 capture_id=capture_id,
                 project_id=project_id,
             )
@@ -485,21 +605,44 @@ class InMemoryCanonicalRepository:
 
         existing_ref.last_synced_at = now
         notif = self.notifications[existing_ref.entity_id]
+        next_actor = actor_identity_id if actor_identity_id is not None else notif.actor_identity_id
+        next_rel_obj_type = related_object_type if related_object_type is not None else notif.related_object_type
+        next_rel_obj_id = related_object_id if related_object_id is not None else notif.related_object_id
+        next_summary = summary if summary is not None else notif.summary
+        next_source_url = source_url if source_url is not None else notif.source_url
+        next_target_url = target_url if target_url is not None else notif.target_url
+        next_rel_ts = relative_timestamp if relative_timestamp is not None else notif.relative_timestamp
+        next_read_at = notif.read_at if notif.read_at is not None else read_at
+
         if (
             notif.type == notification_type
-            and notif.related_object_type == related_object_type
-            and notif.related_object_id == related_object_id
+            and notif.actor_identity_id == next_actor
+            and notif.related_object_type == next_rel_obj_type
+            and notif.related_object_id == next_rel_obj_id
+            and strip_volatile_notification_text(notif.summary)
+            == strip_volatile_notification_text(next_summary)
+            and notif.source_url == next_source_url
+            and _same_notification_target(notif.target_url, next_target_url)
+            and notif.read_at == next_read_at
         ):
             return notif, None
 
         notif.type = notification_type
-        notif.related_object_type = related_object_type
-        notif.related_object_id = related_object_id
+        notif.actor_identity_id = next_actor
+        notif.related_object_type = next_rel_obj_type
+        notif.related_object_id = next_rel_obj_id
+        notif.summary = next_summary
+        notif.source_url = next_source_url
+        notif.target_url = next_target_url
+        notif.relative_timestamp = next_rel_ts
+        notif.read_at = next_read_at
+        notif.updated_at = now
+        notif.revision += 1
         change = CanonicalChange(
             entity_type="Notification",
             entity_id=notif.id,
             operation=ChangeOperation.UPDATE,
-            revision=2,
+            revision=notif.revision,
             capture_id=capture_id,
             project_id=project_id,
         )

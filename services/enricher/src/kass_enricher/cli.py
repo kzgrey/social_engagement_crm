@@ -54,7 +54,13 @@ def main(argv: list[str] | None = None) -> int:
         "--limit",
         type=int,
         default=50,
-        help="Maximum un-enriched conversations to inspect or process (default: 50, 0 for all)",
+        help="Maximum un-enriched conversations/notifications to inspect or process (default: 50, 0 for all)",
+    )
+    parser.add_argument(
+        "--notification-limit",
+        type=int,
+        default=None,
+        help="Optional override for max notifications to inspect/process (defaults to --limit)",
     )
     parser.add_argument(
         "--force",
@@ -95,6 +101,10 @@ def main(argv: list[str] | None = None) -> int:
         conversations = repo.find_conversations_needing_enrichment(
             project_id=project_id, force=args.force, limit=args.limit
         )
+        notif_limit = args.limit if args.notification_limit is None else args.notification_limit
+        notifications = repo.find_notifications_needing_enrichment(
+            project_id=project_id, force=args.force, limit=notif_limit
+        )
         payload = {
             "dryRun": True,
             "projectId": project_id,
@@ -119,6 +129,17 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 for c in conversations
             ],
+            "pendingNotificationsCount": len(notifications),
+            "pendingNotifications": [
+                {
+                    "notification_id": n.notification_id,
+                    "project_id": n.project_id,
+                    "type": n.notification_type,
+                    "summary": (n.summary or "")[:100],
+                    "revision": n.revision,
+                }
+                for n in notifications
+            ],
         }
         print(json.dumps(payload, indent=2))
         return 0
@@ -129,13 +150,22 @@ def main(argv: list[str] | None = None) -> int:
             project_id=project_id,
             force=args.force,
             conversation_limit=args.limit,
+            notification_limit=args.notification_limit,
         )
     finally:
         if service.openai_analyzer is not None:
             service.openai_analyzer.close()
 
     print(json.dumps(summary.to_dict(), indent=2))
-    return 0 if (summary.conversations_failed == 0 and summary.identities_failed == 0) else 1
+    return (
+        0
+        if (
+            summary.conversations_failed == 0
+            and summary.notifications_failed == 0
+            and summary.identities_failed == 0
+        )
+        else 1
+    )
 
 
 if __name__ == "__main__":

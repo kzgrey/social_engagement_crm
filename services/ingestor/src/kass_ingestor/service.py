@@ -107,23 +107,47 @@ class IngestorService:
                 project_id=project_id,
             )
 
+        conv_id_by_ext_key: dict[str, str] = {}
         for norm_conv in bundle.conversations:
             conv, conv_change = self.repository.upsert_conversation(
                 platform_id=capture.platform_id,
                 external_namespace=norm_conv.external_namespace,
                 external_id=norm_conv.external_id,
                 subject=norm_conv.subject,
+                conversation_type=norm_conv.conversation_type,
+                source_url=norm_conv.source_url,
                 capture_id=capture.capture_id,
                 project_id=project_id,
             )
             if conv_change is not None:
                 changes.append(conv_change)
 
+            candidate_keys = [
+                k
+                for k in (
+                    norm_conv.external_id,
+                    norm_conv.activity_id,
+                    norm_conv.thread_urn,
+                    norm_conv.root_urn,
+                )
+                if k
+            ]
+            for ck in candidate_keys:
+                conv_id_by_ext_key[ck] = conv.id
+            link_fn = getattr(self.repository, "link_notifications_to_conversation", None)
+            if callable(link_fn) and candidate_keys:
+                link_fn(
+                    conversation_id=conv.id,
+                    external_keys=candidate_keys,
+                    project_id=project_id,
+                )
+
             for participant_ext_id in norm_conv.participant_external_ids:
                 p_id = identity_by_ext_id.get(participant_ext_id)
                 if p_id is not None:
                     self.repository.upsert_participant(conv.id, p_id)
 
+            msg_id_by_ext_id: dict[str, str] = {}
             for norm_msg in norm_conv.messages:
                 author_id = None
                 if norm_msg.author_external_id:
@@ -143,6 +167,11 @@ class IngestorService:
                 if author_id is not None:
                     self.repository.upsert_participant(conv.id, author_id)
 
+                parent_msg_id = (
+                    msg_id_by_ext_id.get(norm_msg.parent_external_id)
+                    if norm_msg.parent_external_id
+                    else None
+                )
                 msg, msg_change = self.repository.upsert_message(
                     platform_id=capture.platform_id,
                     external_namespace=norm_msg.external_namespace,
@@ -154,8 +183,10 @@ class IngestorService:
                     capture_id=capture.capture_id,
                     created_at=_parse_optional_dt(norm_msg.created_at),
                     relative_timestamp=norm_msg.relative_timestamp,
+                    parent_message_id=parent_msg_id,
                     project_id=project_id,
                 )
+                msg_id_by_ext_id[norm_msg.external_id] = msg.id
                 if msg_change is not None:
                     changes.append(msg_change)
 
@@ -180,6 +211,7 @@ class IngestorService:
                     if mention_change is not None:
                         changes.append(mention_change)
 
+        find_conv_fn = getattr(self.repository, "find_conversation_id_by_external_key", None)
         for norm_notif in bundle.notifications:
             recipient_id = identity_map.get(
                 (norm_notif.recipient_namespace, norm_notif.recipient_external_id)
@@ -192,14 +224,54 @@ class IngestorService:
                     display_name=None,
                     project_id=project_id,
                 ).id
+                identity_by_ext_id[norm_notif.recipient_external_id] = recipient_id
+
+            actor_id = None
+            if norm_notif.actor_external_id:
+                actor_ns = norm_notif.actor_namespace or "linkedin:vanity"
+                actor_id = identity_map.get(
+                    (actor_ns, norm_notif.actor_external_id)
+                ) or identity_by_ext_id.get(norm_notif.actor_external_id)
+                if actor_id is None:
+                    actor_id = self.repository.upsert_identity(
+                        platform_id=capture.platform_id,
+                        external_namespace=actor_ns,
+                        external_id=norm_notif.actor_external_id,
+                        display_name=norm_notif.actor_display_name,
+                        project_id=project_id,
+                    ).id
+                    identity_by_ext_id[norm_notif.actor_external_id] = actor_id
+
+            related_obj_id = norm_notif.related_object_external_id
+            if (
+                norm_notif.related_object_type == "Conversation"
+                and related_obj_id
+            ):
+                resolved_conv_id = conv_id_by_ext_key.get(related_obj_id)
+                if resolved_conv_id is None and callable(find_conv_fn):
+                    resolved_conv_id = find_conv_fn(
+                        platform_id=capture.platform_id,
+                        external_id=related_obj_id,
+                        project_id=project_id,
+                    )
+                if resolved_conv_id is not None:
+                    related_obj_id = resolved_conv_id
+
             _, notif_change = self.repository.upsert_notification(
                 platform_id=capture.platform_id,
                 external_namespace=norm_notif.external_namespace,
                 external_id=norm_notif.external_id,
                 recipient_identity_id=recipient_id,
+                actor_identity_id=actor_id,
                 notification_type=norm_notif.notification_type,
                 related_object_type=norm_notif.related_object_type,
-                related_object_id=norm_notif.related_object_external_id,
+                related_object_id=related_obj_id,
+                summary=norm_notif.summary,
+                source_url=norm_notif.source_url,
+                target_url=norm_notif.target_url,
+                relative_timestamp=norm_notif.relative_timestamp,
+                read_at=_parse_optional_dt(norm_notif.read_at),
+                created_at=_parse_optional_dt(norm_notif.created_at),
                 capture_id=capture.capture_id,
                 project_id=project_id,
             )

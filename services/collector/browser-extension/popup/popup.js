@@ -61,11 +61,25 @@ function renderProjectHistory(history) {
   }
 }
 
+const CAPTURE_ACTION_MESSAGE_TYPES = {
+  'capture-dom': { type: 'CAPTURE_TAB', prefix: 'Captured DOM' },
+  'capture-linkedin-conversation': {
+    type: 'CAPTURE_LINKEDIN_CONVERSATION',
+    prefix: 'Captured Conversation',
+  },
+  'capture-linkedin-notifications': {
+    type: 'CAPTURE_LINKEDIN_NOTIFICATIONS',
+    prefix: 'Captured Notifications',
+  },
+  'capture-linkedin-post': {
+    type: 'CAPTURE_LINKEDIN_POST',
+    prefix: 'Captured Post',
+  },
+};
+
 async function handleMenuAction(option, button) {
-  if (
-    (option.action !== 'capture-dom' && option.action !== 'capture-linkedin-conversation') ||
-    activeTabId === null
-  ) {
+  const actionMeta = CAPTURE_ACTION_MESSAGE_TYPES[option.action];
+  if (!actionMeta || activeTabId === null) {
     return;
   }
 
@@ -81,13 +95,13 @@ async function handleMenuAction(option, button) {
     const messagePayload =
       option.action === 'capture-linkedin-conversation'
         ? {
-            type: 'CAPTURE_LINKEDIN_CONVERSATION',
+            type: actionMeta.type,
             tabId: activeTabId,
             frameId: activePageContext?.linkedInConversationFrameId,
             project,
           }
         : {
-            type: 'CAPTURE_TAB',
+            type: actionMeta.type,
             tabId: activeTabId,
             project,
           };
@@ -117,10 +131,7 @@ async function handleMenuAction(option, button) {
           : '';
       const details = [bytesText, messageCountText, frameText].filter(Boolean).join(', ');
       const suffix = details ? ` (${details})` : '';
-      const prefix =
-        option.action === 'capture-linkedin-conversation'
-          ? 'Captured Conversation'
-          : 'Captured DOM';
+      const prefix = actionMeta.prefix;
       renderStatus('success', `${prefix}${suffix}`, result.filePath || result.endpointUrl);
     } else {
       renderStatus('error', 'Capture failed', response?.error || 'Unknown error');

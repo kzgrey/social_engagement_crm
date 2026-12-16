@@ -9,6 +9,7 @@ from kass_contracts import AssignmentSource, EnrichmentChange
 from kass_enricher.models import (
     ConversationContext,
     EnrichmentScanSummary,
+    NotificationContext,
 )
 
 
@@ -227,6 +228,101 @@ class EnricherService:
             )
             raise
 
+    def enrich_notification(
+        self,
+        ctx: NotificationContext,
+        *,
+        enabled_intents: Optional[list[Intent]] = None,
+    ) -> list[EnrichmentChange]:
+        """Run intent + spam meta + action ownership classification for a notification."""
+        intents = (
+            enabled_intents
+            if enabled_intents is not None
+            else self.repository.list_enabled_intents()
+        )
+        emitted: list[EnrichmentChange] = []
+        version = self.active_model_version
+
+        try:
+            ai_analysis: Optional[OpenAIConversationAnalysis] = None
+            if self.openai_analyzer and self.openai_analyzer.config.enabled:
+                ai_analysis = self.openai_analyzer.analyze_notification(ctx, intents)
+
+            classification = self.intent_classifier.classify_notification(
+                ctx, intents, ai_analysis=ai_analysis
+            )
+            version = classification.model_or_rule_version
+
+            for match in classification.intents:
+                change = self.repository.assign_notification_intent(
+                    notification_id=ctx.notification_id,
+                    intent_id=match.intent_id,
+                    source=classification.assignment_source,
+                    input_revision=ctx.revision,
+                    project_id=ctx.project_id,
+                    confidence=match.confidence,
+                    evidence=match.evidence,
+                    llm_description=match.llm_description,
+                    model_or_rule_version=classification.model_or_rule_version,
+                )
+                if change is not None:
+                    emitted.append(change)
+
+            sync_notif_fn = getattr(
+                self.repository, "sync_non_human_notification_intents", None
+            )
+            if callable(sync_notif_fn):
+                pruned = sync_notif_fn(
+                    notification_id=ctx.notification_id,
+                    keep_intent_ids=[m.intent_id for m in classification.intents],
+                    project_id=ctx.project_id,
+                    input_revision=ctx.revision,
+                    source=classification.assignment_source,
+                    model_or_rule_version=classification.model_or_rule_version,
+                )
+                if pruned:
+                    emitted.extend(pruned)
+
+            action_out = self.action_classifier.classify_notification(
+                ctx,
+                spam=classification.spam,
+                ai_action=ai_analysis.action if ai_analysis is not None else None,
+                ai_model=ai_analysis.model if ai_analysis is not None else None,
+            )
+            assess_changes = self.repository.record_notification_assessment(
+                notification_id=ctx.notification_id,
+                project_id=ctx.project_id,
+                input_revision=ctx.revision,
+                spam=classification.spam,
+                action=action_out.action,
+                source=classification.assignment_source,
+                model_or_rule_version=action_out.model_or_rule_version,
+            )
+            if assess_changes:
+                emitted.extend(assess_changes)
+
+            self.repository.mark_notification_enriched(
+                ctx,
+                status="succeeded",
+                model_or_rule_version=version,
+            )
+            return emitted
+        except Exception as exc:
+            logger.error(
+                "Notification enrichment failed (notification_id=%s, project=%s, model=%s): %s",
+                ctx.notification_id,
+                ctx.project_id,
+                version,
+                exc,
+            )
+            self.repository.mark_notification_enriched(
+                ctx,
+                status="failed",
+                model_or_rule_version=version,
+                error_message=str(exc),
+            )
+            raise
+
     def run_backfill_scan(
         self,
         *,
@@ -234,8 +330,9 @@ class EnricherService:
         force: bool = False,
         identity_limit: int = 200,
         conversation_limit: int = 50,
+        notification_limit: Optional[int] = None,
     ) -> EnrichmentScanSummary:
-        """Auto-detect and enrich un-enriched/updated identities and conversations."""
+        """Auto-detect and enrich un-enriched/updated identities, conversations, and notifications."""
         summary = EnrichmentScanSummary()
 
         repair_fn = getattr(self.repository, "repair_corrupted_person_names", None)
@@ -298,15 +395,48 @@ class EnricherService:
                     summary.conversations_failed,
                 )
 
+        find_notif_fn = getattr(self.repository, "find_notifications_needing_enrichment", None)
+        eff_notif_limit = conversation_limit if notification_limit is None else notification_limit
+        if callable(find_notif_fn):
+            notifications = find_notif_fn(
+                project_id=project_id, force=force, limit=eff_notif_limit
+            )
+            summary.notifications_found = len(notifications)
+            if summary.notifications_found > 0:
+                logger.info(
+                    "Found %d notification(s) needing enrichment (%d enabled intents).",
+                    summary.notifications_found,
+                    len(enabled_intents),
+                )
+            for idx, nctx in enumerate(notifications, start=1):
+                try:
+                    n_changes = self.enrich_notification(nctx, enabled_intents=enabled_intents)
+                    summary.notifications_enriched += 1
+                    summary.changes_emitted += len(n_changes)
+                except Exception as exc:
+                    summary.notifications_failed += 1
+                    summary.errors.append(f"notification {nctx.notification_id}: {exc}")
+                if idx == 1 or idx % 10 == 0 or idx == summary.notifications_found:
+                    logger.info(
+                        "Notification enrichment progress: %d/%d (succeeded=%d, failed=%d)",
+                        idx,
+                        summary.notifications_found,
+                        summary.notifications_enriched,
+                        summary.notifications_failed,
+                    )
+
         summary.completed_at = datetime.now(timezone.utc)
         logger.info(
-            "Backfill scan complete: identities=%d/%d failed=%d, conversations=%d/%d failed=%d, changes=%d",
+            "Backfill scan complete: identities=%d/%d failed=%d, conversations=%d/%d failed=%d, notifications=%d/%d failed=%d, changes=%d",
             summary.identities_resolved,
             summary.identities_found,
             summary.identities_failed,
             summary.conversations_enriched,
             summary.conversations_found,
             summary.conversations_failed,
+            summary.notifications_enriched,
+            summary.notifications_found,
+            summary.notifications_failed,
             summary.changes_emitted,
         )
         return summary

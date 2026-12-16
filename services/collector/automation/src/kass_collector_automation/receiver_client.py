@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from typing import Optional, Protocol
+import time
+from typing import Callable, Optional, Protocol
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from kass_contracts import canonicalize_linkedin_thread_id
+from kass_contracts import canonicalize_linkedin_thread_id, extract_linkedin_activity_urn
 
 
 @dataclass(frozen=True)
@@ -20,12 +21,36 @@ class CaptureReceipt:
     title: Optional[str]
     message_count: int
     captured_at: str
+    activity_urn: Optional[str] = None
+    notification_count: int = 0
 
 
 @dataclass(frozen=True)
 class KnownCaptures:
     thread_ids: frozenset[str]
     titles: frozenset[str]
+    activity_urns: frozenset[str] = frozenset()
+    notification_keys: frozenset[str] = frozenset()
+
+
+def wait_for_new_capture(
+    receiver: "ReceiverClient",
+    previous_id: Optional[str],
+    *,
+    timeout_s: float = 10.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> CaptureReceipt:
+    """Poll GET /captures/latest until a newer capture receipt appears."""
+    deadline = monotonic_fn() + timeout_s
+    while monotonic_fn() < deadline:
+        latest = receiver.get_latest_capture()
+        if latest is not None and latest.capture_id and latest.capture_id != previous_id:
+            return latest
+        sleep_fn(0.25)
+    raise TimeoutError(
+        f"Timed out after {timeout_s:.1f}s waiting for receiver capture confirmation."
+    )
 
 
 class ReceiverClient(Protocol):
@@ -77,6 +102,8 @@ class HttpReceiverClient:
             title=cap.get("title"),
             message_count=int(cap.get("messageCount") or 0),
             captured_at=str(cap.get("capturedAt") or ""),
+            activity_urn=cap.get("activityUrn"),
+            notification_count=int(cap.get("notificationCount") or 0),
         )
 
     def get_known_captures(self, project: str | None = None) -> KnownCaptures:
@@ -104,8 +131,24 @@ class HttpReceiverClient:
                 canon = canonicalize_linkedin_thread_id(tid)
                 if canon:
                     thread_ids.add(canon)
+        activity_urns: set[str] = set()
+        for raw_urn in body.get("activityUrns") or []:
+            urn = str(raw_urn or "").strip()
+            if urn:
+                activity_urns.add(urn)
+                canon_urn = extract_linkedin_activity_urn(urn)
+                if canon_urn:
+                    activity_urns.add(canon_urn)
+        notification_keys: set[str] = {
+            str(k).strip() for k in (body.get("notificationKeys") or []) if str(k or "").strip()
+        }
         titles: set[str] = set()
         for entry in body.get("entries") or []:
             if isinstance(entry, dict) and entry.get("title"):
                 titles.add(str(entry["title"]).strip().lower())
-        return KnownCaptures(thread_ids=frozenset(thread_ids), titles=frozenset(titles))
+        return KnownCaptures(
+            thread_ids=frozenset(thread_ids),
+            titles=frozenset(titles),
+            activity_urns=frozenset(activity_urns),
+            notification_keys=frozenset(notification_keys),
+        )

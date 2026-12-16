@@ -104,9 +104,11 @@ def create_app(
                 summary = run_scan_once()
                 has_more = (
                     summary.conversations_enriched > 0
+                    or summary.notifications_enriched > 0
                     or summary.identities_resolved > 0
                 ) and (
                     summary.conversations_found >= conv_batch
+                    or summary.notifications_found >= conv_batch
                     or summary.identities_found >= 200
                 )
             except Exception:
@@ -175,7 +177,11 @@ def create_app(
         limit: int = Query(default=conv_batch, ge=1, le=500),
     ) -> dict[str, Any]:
         summary = run_scan_once(project_id=project_id, force=force, limit=limit)
-        ok = summary.conversations_failed == 0 and summary.identities_failed == 0
+        ok = (
+            summary.conversations_failed == 0
+            and summary.notifications_failed == 0
+            and summary.identities_failed == 0
+        )
         return {"ok": ok, **summary.to_dict()}
 
     @app.post("/enrich/conversations/{conversation_id}")
@@ -190,6 +196,22 @@ def create_app(
         return {
             "ok": True,
             "conversationId": conversation_id,
+            "changesEmitted": len(changes),
+            "changes": [c.to_dict() for c in changes],
+        }
+
+    @app.post("/enrich/notifications/{notification_id}")
+    def enrich_single_notification(notification_id: str) -> dict[str, Any]:
+        ctx = repo.get_notification_context(notification_id)
+        if ctx is None:
+            raise HTTPException(
+                status_code=404, detail=f"Notification '{notification_id}' not found"
+            )
+        with scan_lock:
+            changes = service.enrich_notification(ctx)
+        return {
+            "ok": True,
+            "notificationId": notification_id,
             "changesEmitted": len(changes),
             "changes": [c.to_dict() for c in changes],
         }

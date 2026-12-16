@@ -7,6 +7,9 @@ from kass_canonical import (
     ConversationIntent,
     ExternalReference,
     Intent,
+    Notification,
+    NotificationAssessment,
+    NotificationIntent,
     Person,
     PlatformIdentity,
     PublishingReference,
@@ -93,6 +96,34 @@ class CanonicalModelTestCase(unittest.TestCase):
         )
         self.assertEqual(cp.checkpoint_data["cursor"], "abc")
         self.assertEqual(pub_ref.last_published_revision, 2)
+
+    def test_notification_and_enrichment_entities(self) -> None:
+        notif = Notification(
+            recipient_identity_id="id-zack",
+            actor_identity_id="id-ryan",
+            type="mention",
+            related_object_type="Conversation",
+            related_object_id="conv-post-1",
+            summary="Ryan Kelly mentioned you in a post.",
+            target_url="https://www.linkedin.com/feed/update/urn:li:activity:7538981316499906560/",
+            project_id="ZackKass_LinkedIn",
+        )
+        n_intent = NotificationIntent(
+            notification_id=notif.id,
+            intent_id="social_engagement.post_mention",
+            assignment_source="ai",
+            confidence=0.9,
+        )
+        n_assess = NotificationAssessment(
+            notification_id=notif.id,
+            is_spam=False,
+            action_owner="recipient",
+            action_status="needs_reply",
+            project_id="ZackKass_LinkedIn",
+        )
+        self.assertEqual(notif.revision, 1)
+        self.assertEqual(n_intent.intent_id, "social_engagement.post_mention")
+        self.assertEqual(n_assess.action_owner, "recipient")
 
 
 if __name__ == "__main__":

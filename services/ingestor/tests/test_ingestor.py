@@ -453,8 +453,18 @@ class IngestorTestCase(unittest.TestCase):
                     pid, name, ptype = params
                     db.platforms.setdefault(pid, {"id": pid, "name": name, "type": ptype})
                 elif "from canonical.external_references" in norm and norm.startswith("select"):
-                    key = params
-                    self._one = db.external_refs.get(key)
+                    if "external_type = 'conversation'" in norm and len(params) == 3:
+                        proj_id, pid, ext_id = params
+                        self._one = next(
+                            (
+                                r
+                                for (p_i, pl_i, ex_t, _ns, ex_i), r in db.external_refs.items()
+                                if p_i == proj_id and pl_i == pid and ex_t == "conversation" and ex_i == ext_id
+                            ),
+                            None,
+                        )
+                    else:
+                        self._one = db.external_refs.get(params)
                 elif "insert into canonical.external_references" in norm:
                     proj_id, etype, eid, pid, ex_type, ex_ns, ex_id, synced = params
                     db.external_refs[(proj_id, pid, ex_type, ex_ns, ex_id)] = {
@@ -510,12 +520,14 @@ class IngestorTestCase(unittest.TestCase):
                 elif "from canonical.platform_connections where id" in norm:
                     self._one = db.connections.get(params[0])
                 elif "insert into canonical.conversations" in norm:
-                    cid, proj_id, pid, subj, rev, cat, uat = params
+                    cid, proj_id, pid, subj, ctype, surl, rev, cat, uat = params
                     db.conversations[cid] = {
                         "id": cid,
                         "project_id": proj_id,
                         "platform_id": pid,
                         "subject": subj,
+                        "conversation_type": ctype,
+                        "source_url": surl,
                         "revision": rev,
                         "created_at": cat,
                         "updated_at": uat,
@@ -523,8 +535,84 @@ class IngestorTestCase(unittest.TestCase):
                 elif "from canonical.conversations where id" in norm:
                     self._one = db.conversations.get(params[0])
                 elif "update canonical.conversations" in norm:
-                    subj, rev, uat, cid = params
-                    db.conversations[cid].update({"subject": subj, "revision": rev, "updated_at": uat})
+                    subj, ctype, surl, rev, uat, cid = params
+                    db.conversations[cid].update(
+                        {
+                            "subject": subj,
+                            "conversation_type": ctype,
+                            "source_url": surl,
+                            "revision": rev,
+                            "updated_at": uat,
+                        }
+                    )
+                elif "insert into canonical.notifications" in norm:
+                    (
+                        nid,
+                        proj_id,
+                        rec_id,
+                        act_id,
+                        ntype,
+                        ro_type,
+                        ro_id,
+                        summ,
+                        surl,
+                        turl,
+                        rel_ts,
+                        rev,
+                        cat,
+                        uat,
+                        rat,
+                    ) = params
+                    db.notifications[nid] = {
+                        "id": nid,
+                        "project_id": proj_id,
+                        "recipient_identity_id": rec_id,
+                        "actor_identity_id": act_id,
+                        "type": ntype,
+                        "related_object_type": ro_type,
+                        "related_object_id": ro_id,
+                        "summary": summ,
+                        "source_url": surl,
+                        "target_url": turl,
+                        "relative_timestamp": rel_ts,
+                        "revision": rev,
+                        "created_at": cat,
+                        "updated_at": uat,
+                        "read_at": rat,
+                    }
+                elif "from canonical.notifications where id" in norm:
+                    self._one = db.notifications.get(params[0])
+                elif "update canonical.notifications set related_object_id" in norm:
+                    conv_id, proj_id, keys, _ = params
+                    cnt = 0
+                    for row in db.notifications.values():
+                        if (
+                            row["project_id"] == proj_id
+                            and row["related_object_type"] == "Conversation"
+                            and row["related_object_id"] in keys
+                            and row["related_object_id"] != conv_id
+                        ):
+                            row["related_object_id"] = conv_id
+                            row["revision"] += 1
+                            cnt += 1
+                    self.rowcount = cnt
+                elif "update canonical.notifications set actor_identity_id" in norm:
+                    act_id, ntype, ro_type, ro_id, summ, surl, turl, rel_ts, rat, rev, uat, nid = params
+                    db.notifications[nid].update(
+                        {
+                            "actor_identity_id": act_id,
+                            "type": ntype,
+                            "related_object_type": ro_type,
+                            "related_object_id": ro_id,
+                            "summary": summ,
+                            "source_url": surl,
+                            "target_url": turl,
+                            "relative_timestamp": rel_ts,
+                            "read_at": rat,
+                            "revision": rev,
+                            "updated_at": uat,
+                        }
+                    )
                 elif "insert into canonical.conversation_participants" in norm:
                     db.participants.add((params[0], params[1]))
                 elif "insert into canonical.messages" in norm:
@@ -1090,6 +1178,284 @@ class IngestorTestCase(unittest.TestCase):
                     "02819b85-e6c2-402d-8742-9ee9ef5fa6ed",
                 ): "conv-keeper-token"
             },
+        )
+
+    def test_notifications_idempotency_mentions_separation_and_out_of_order_linking(self) -> None:
+        repo = InMemoryCanonicalRepository()
+        service = IngestorService(repo)
+
+        # 1. Notification arrives FIRST (unread, 10 reactions, 1h ago) before post capture
+        notif_cap_1 = RawCapture.from_dict(
+            {
+                "captureId": "cap-notif-1",
+                "projectId": "ZackKass_LinkedIn",
+                "platformId": "linkedin",
+                "platformConnectionId": "zackkass",
+                "resourceType": "notifications",
+                "capturedAt": "2026-12-16T18:00:00Z",
+                "payloadFormat": "captured-html",
+                "payloadVersion": "1.0",
+                "payload": {
+                    "url": "https://www.linkedin.com/notifications/",
+                    "viewer": {
+                        "externalId": "ACoAAAP4n-kB-sh0lV6o9PjmU22e71wlPvIz-kY",
+                        "namespace": "linkedin:id",
+                        "vanityName": "zackkass",
+                        "displayName": "Zack Kass",
+                    },
+                    "notifications": [
+                        {
+                            "externalId": "notif:mention:urn:li:activity:7538981316499906560:actor:ryan-kelly",
+                            "notificationType": "mention",
+                            "summary": "Unread notification. Ryan Kelly mentioned you in a post. 10 reactions 1h Apparently, if you post every day...",
+                            "targetUrl": "https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560&highlightedUpdateType=MENTIONED_YOU_IN_THIS",
+                            "relatedObjectType": "Conversation",
+                            "relatedObjectExternalId": "urn:li:activity:7538981316499906560",
+                            "isRead": False,
+                            "relativeTimestamp": "1h",
+                            "actor": {
+                                "externalId": "ryan-kelly",
+                                "namespace": "linkedin:vanity",
+                                "identityType": "person",
+                                "vanityName": "ryan-kelly",
+                                "profileUrl": "https://www.linkedin.com/in/ryan-kelly",
+                                "displayName": "Ryan Kelly",
+                            },
+                        }
+                    ],
+                },
+            }
+        )
+        res1 = service.ingest(notif_cap_1)
+        self.assertFalse(res1.quarantined)
+        self.assertEqual(len(repo.notifications), 1)
+        notif = next(iter(repo.notifications.values()))
+        self.assertEqual(notif.type, "mention")
+        self.assertEqual(notif.related_object_id, "urn:li:activity:7538981316499906560")
+        self.assertIsNone(notif.read_at)
+        self.assertIsNotNone(notif.actor_identity_id)
+
+        # 2. Reload sweep later with changed reaction count (14 reactions -> 2h) and STILL unread:
+        # Must keep single row AND emit NO spurious UPDATE!
+        notif_cap_replay = RawCapture.from_dict(
+            {
+                "captureId": "cap-notif-2",
+                "projectId": "ZackKass_LinkedIn",
+                "platformId": "linkedin",
+                "platformConnectionId": "zackkass",
+                "resourceType": "notifications",
+                "capturedAt": "2026-12-16T19:00:00Z",
+                "payloadFormat": "captured-html",
+                "payloadVersion": "1.0",
+                "payload": {
+                    "url": "https://www.linkedin.com/notifications/",
+                    "viewer": notif_cap_1.payload["viewer"],
+                    "notifications": [
+                        {
+                            "notificationType": "mention",
+                            "summary": "Unread notification. Ryan Kelly mentioned you in a post. 14 reactions 2h Apparently, if you post every day...",
+                            "targetUrl": "https://www.linkedin.com/feed/update/urn:li:activity:7538981316499906560/",
+                            "isRead": False,
+                            "relativeTimestamp": "2h",
+                            "actor": notif_cap_1.payload["notifications"][0]["actor"],
+                        }
+                    ],
+                },
+            }
+        )
+        res2 = service.ingest(notif_cap_replay)
+        self.assertEqual(len(repo.notifications), 1)
+        self.assertEqual([c for c in res2.changes if c.entity_type == "Notification"], [])
+        self.assertEqual(notif.revision, 1)
+
+        # 3. Highlighted post capture arrives AFTER notification -> links notification.related_object_id
+        # to canonical Conversation UUID, sets conversation_type='feed_post', creates comment parent link,
+        # and keeps @mentions SEPARATE from canonical.conversation_participants!
+        post_cap = RawCapture.from_dict(
+            {
+                "captureId": "cap-post-1",
+                "projectId": "ZackKass_LinkedIn",
+                "platformId": "linkedin",
+                "platformConnectionId": "zackkass",
+                "resourceType": "post",
+                "capturedAt": "2026-12-16T19:05:00Z",
+                "payloadFormat": "captured-html",
+                "payloadVersion": "1.0",
+                "payload": {
+                    "captureScope": "linkedin-post",
+                    "conversation": {
+                        "externalId": "urn:li:activity:7538981316499906560",
+                        "namespace": "linkedin:post",
+                        "conversationType": "feed_post",
+                        "subject": "Ryan Kelly: Full post",
+                        "sourceUrl": "https://www.linkedin.com/feed/update/urn:li:activity:7538981316499906560/",
+                        "activityUrn": "urn:li:activity:7538981316499906560",
+                        "participants": [
+                            {
+                                "externalId": "ryan-kelly",
+                                "namespace": "linkedin:vanity",
+                                "identityType": "person",
+                                "vanityName": "ryan-kelly",
+                                "displayName": "Ryan Kelly",
+                                "profileUrl": "https://www.linkedin.com/in/ryan-kelly",
+                            },
+                            {
+                                "externalId": "claire-boston",
+                                "namespace": "linkedin:vanity",
+                                "identityType": "person",
+                                "vanityName": "claire-boston",
+                                "displayName": "Claire Boston",
+                                "profileUrl": "https://www.linkedin.com/in/claire-boston",
+                            },
+                        ],
+                        "messages": [
+                            {
+                                "externalId": "urn:li:activity:7538981316499906560:post",
+                                "namespace": "linkedin:post",
+                                "type": "feed_post",
+                                "content": "Big shoutout to @Zack Kass and @The Wall Street Journal!",
+                                "authorExternalId": "ryan-kelly",
+                                "authorNamespace": "linkedin:vanity",
+                                "authorDisplayName": "Ryan Kelly",
+                                "relativeTimestamp": "2h",
+                                "mentions": [
+                                    {
+                                        "mentionText": "Zack Kass",
+                                        "targetExternalId": "zackkass",
+                                        "targetNamespace": "linkedin:vanity",
+                                        "identityType": "person",
+                                        "displayName": "Zack Kass",
+                                        "targetUrl": "https://www.linkedin.com/in/zackkass",
+                                    },
+                                    {
+                                        "mentionText": "The Wall Street Journal",
+                                        "targetExternalId": "wall-street-journal",
+                                        "targetNamespace": "linkedin:vanity",
+                                        "identityType": "organization",
+                                        "displayName": "The Wall Street Journal",
+                                        "targetUrl": "https://www.linkedin.com/company/wall-street-journal",
+                                    },
+                                ],
+                            },
+                            {
+                                "externalId": "urn:li:comment:999",
+                                "namespace": "linkedin:comment",
+                                "type": "comment",
+                                "parentExternalId": "urn:li:activity:7538981316499906560:post",
+                                "content": "So true!",
+                                "authorExternalId": "claire-boston",
+                                "authorNamespace": "linkedin:vanity",
+                                "authorDisplayName": "Claire Boston",
+                                "relativeTimestamp": "30m",
+                                "mentions": [],
+                            },
+                        ],
+                    },
+                },
+            }
+        )
+        res3 = service.ingest(post_cap)
+        self.assertFalse(res3.quarantined)
+        self.assertEqual(len(repo.conversations), 1)
+        post_conv = next(iter(repo.conversations.values()))
+        self.assertEqual(post_conv.conversation_type, "feed_post")
+        # Notification linked retroactively to Conversation UUID!
+        self.assertEqual(notif.related_object_id, post_conv.id)
+        # Comment linked to parent post message!
+        comment_msg = next(m for m in repo.messages.values() if m.type == "comment")
+        post_msg = next(m for m in repo.messages.values() if m.type == "feed_post")
+        self.assertEqual(comment_msg.parent_message_id, post_msg.id)
+        # Participants = ONLY Ryan Kelly & Claire Boston (authors); Zack Kass & WSJ are ONLY in mentions!
+        participant_ext_ids = {
+            repo.identities[pid].vanity_name or repo.identities[pid].id
+            for (cid, pid) in repo.participants
+            if cid == post_conv.id
+        }
+        self.assertEqual(participant_ext_ids, {"ryan-kelly", "claire-boston"})
+        mention_types = {
+            repo.identities[mn.mentioned_identity_id].vanity_name: repo.identities[mn.mentioned_identity_id].identity_type
+            for mn in repo.mentions.values()
+        }
+        self.assertEqual(
+            mention_types,
+            {"zackkass": "person", "wall-street-journal": "organization"},
+        )
+
+        # 4. Subsequent notifications capture showing item was READ transitions read_at once without duplicating rows
+        notif_cap_read = RawCapture.from_dict(
+            {
+                "captureId": "cap-notif-3",
+                "projectId": "ZackKass_LinkedIn",
+                "platformId": "linkedin",
+                "platformConnectionId": "zackkass",
+                "resourceType": "notifications",
+                "capturedAt": "2026-12-16T19:10:00Z",
+                "payloadFormat": "captured-html",
+                "payloadVersion": "1.0",
+                "payload": {
+                    "url": "https://www.linkedin.com/notifications/",
+                    "viewer": notif_cap_1.payload["viewer"],
+                    "notifications": [
+                        {
+                            "notificationType": "mention",
+                            "summary": "Ryan Kelly mentioned you in a post. 14 reactions 2h Apparently, if you post every day...",
+                            "targetUrl": "https://www.linkedin.com/feed/update/urn:li:activity:7538981316499906560/",
+                            "isRead": True,
+                            "relativeTimestamp": "2h",
+                            "actor": notif_cap_1.payload["notifications"][0]["actor"],
+                        }
+                    ],
+                },
+            }
+        )
+        res4 = service.ingest(notif_cap_read)
+        self.assertEqual(len(repo.notifications), 1)
+        self.assertIsNotNone(notif.read_at)
+        self.assertEqual(notif.related_object_id, post_conv.id)
+        self.assertEqual([c.operation for c in res4.changes if c.entity_type == "Notification"], [ChangeOperation.UPDATE])
+
+        # 5. HTML-only fallback for scoped notifications & highlighted post also normalizes cleanly
+        html_notif_bundle = LinkedInNormalizer().normalize(
+            RawCapture.from_dict(
+                {
+                    "captureId": "cap-notif-html",
+                    "platformId": "linkedin",
+                    "platformConnectionId": "zackkass",
+                    "resourceType": "notifications",
+                    "payloadFormat": "captured-html",
+                    "payloadVersion": "1.0",
+                    "payload": {
+                        "html": '<html data-kass-capture-scope="linkedin-notifications" data-kass-url="https://www.linkedin.com/notifications/"><main><a href="https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560&highlightedUpdateType=MENTIONED_YOU_IN_THIS">Ryan Kelly mentioned you</a></main></html>'
+                    },
+                }
+            )
+        )
+        self.assertEqual(len(html_notif_bundle.notifications), 1)
+        self.assertEqual(html_notif_bundle.notifications[0].notification_type, "mention")
+        self.assertEqual(
+            html_notif_bundle.notifications[0].related_object_external_id,
+            "urn:li:activity:7538981316499906560",
+        )
+
+        html_post_bundle = LinkedInNormalizer().normalize(
+            RawCapture.from_dict(
+                {
+                    "captureId": "cap-post-html",
+                    "platformId": "linkedin",
+                    "platformConnectionId": "zackkass",
+                    "resourceType": "post",
+                    "payloadFormat": "captured-html",
+                    "payloadVersion": "1.0",
+                    "payload": {
+                        "html": '<html data-kass-capture-scope="linkedin-post" data-activity-urn="urn:li:activity:7538981316499906560"><main><p>Full highlighted post text mentioning Zack Kass</p></main></html>'
+                    },
+                }
+            )
+        )
+        self.assertEqual(html_post_bundle.conversations[0].conversation_type, "feed_post")
+        self.assertEqual(
+            html_post_bundle.conversations[0].external_id,
+            "urn:li:activity:7538981316499906560",
         )
 
 

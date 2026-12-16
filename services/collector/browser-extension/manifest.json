@@ -43,7 +43,7 @@
         "default": "Ctrl+Shift+Y",
         "mac": "Command+Shift+Y"
       },
-      "description": "Capture the currently active LinkedIn conversation"
+      "description": "Smart capture the active page (auto-detects LinkedIn thread, notifications, post, or full DOM)"
     }
   }
 }

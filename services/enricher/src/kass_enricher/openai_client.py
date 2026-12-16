@@ -19,6 +19,7 @@ from kass_enricher.models import (
     ConversationContext,
     EventCorrelationMatch,
     IntentMatch,
+    NotificationContext,
     SpamAssessmentResult,
     is_other_review_intent,
 )
@@ -435,6 +436,84 @@ class OpenAIConversationAnalyzer:
         if not raw_content:
             raise ValueError("OpenAI response message content was empty")
 
+        return self._parse_analysis_response(
+            raw_content,
+            allowed_ids=allowed_ids,
+            message_ids=[m.id for m in ctx.messages],
+        )
+
+    def analyze_notification(
+        self,
+        ctx: NotificationContext,
+        enabled_intents: list[Intent],
+    ) -> OpenAIConversationAnalysis:
+        if not self.config.enabled:
+            raise RuntimeError("OPENAI_API_KEY is not configured")
+
+        allowed_ids = {intent.id for intent in enabled_intents}
+        vocab_lines = "\n".join(
+            f"- {intent.id}: {intent.name} — {intent.description}"
+            for intent in enabled_intents
+        )
+        content_block = ctx.format_context() or "(empty notification payload)"
+
+        system_prompt = (
+            "You are an enrichment analyst for a social engagement CRM.\n"
+            "Analyze this LinkedIn notification (such as a post @mention, comment @mention, or share) "
+            "and its linked post content when available. Return ONLY valid JSON matching the exact schema below.\n\n"
+            "Allowed topical intent IDs (choose one or more ONLY from this list; never invent new IDs):\n"
+            f"{vocab_lines}\n\n"
+            "Important rules:\n"
+            "1. Prefer the most specific `category.subcategory` intent ID whenever it applies (e.g. `fan_mail.reader_feedback`, `testimonial.speaking_testimonial`, `social_engagement.post_mention`).\n"
+            "2. Set `is_spam=true` for promotional tag-spam or cold B2B solicitation disguised as a tag.\n"
+            "3. Whenever `intent_id` is `other_review` or starts with `other_review.`, include a concise 1-2 sentence `llm_description`. Otherwise set `llm_description` to null.\n"
+            "4. Set `action.owner` (`owner|staff|correspondent|external|none`) and `action.status` (`awaiting_our_reply|awaiting_their_reply|scheduled|completed|no_action`) reflecting whether Zack/team should respond or engage on the post/mention (set `evidence_message_index` to null).\n\n"
+            "Required JSON schema:\n"
+            "{\n"
+            '  "intents": [{"intent_id": "<allowed_id>", "confidence": 0.0-1.0, "evidence": "<short quote/reason>", "llm_description": "<required when other_review*, else null>"}],\n'
+            '  "spam": {"is_spam": true|false, "confidence": 0.0-1.0, "reason": "<short explanation>"},\n'
+            '  "events": [{"name": "<canonical event name>", "organization": "<org or null>", "location": "<location or null>", "confidence": 0.0-1.0, "evidence": "<short quote>"}],\n'
+            '  "action": {"owner": "owner|correspondent|staff|external|none", "status": "awaiting_our_reply|awaiting_their_reply|scheduled|completed|no_action", "summary": "<concise next step or null>", "evidence_message_index": null, "due_at_iso": null, "confidence": 0.0-1.0},\n'
+            '  "reply": {"draft_text": "<suggested comment or follow-up>", "rationale": "<why>"}\n'
+            "}"
+        )
+        user_prompt = (
+            f"Project: {ctx.project_id}\n"
+            f"Platform: {ctx.platform_id}\n"
+            f"Notification ID: {ctx.notification_id}\n\n"
+            f"{content_block}"
+        )
+        body: dict[str, Any] = {
+            "model": self.config.model,
+            "temperature": 0.2,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        payload = post_openai_chat_completion(
+            self._client,
+            self.config,
+            body,
+            context_label=f"notif:{ctx.notification_id}",
+        )
+        choices = payload.get("choices") or []
+        if not choices:
+            raise ValueError("OpenAI response contained no choices")
+        raw_content = choices[0].get("message", {}).get("content", "")
+        if not raw_content:
+            raise ValueError("OpenAI response message content was empty")
+
+        return self._parse_analysis_response(raw_content, allowed_ids=allowed_ids, message_ids=None)
+
+    def _parse_analysis_response(
+        self,
+        raw_content: str,
+        *,
+        allowed_ids: set[str],
+        message_ids: Optional[list[str]],
+    ) -> OpenAIConversationAnalysis:
         parsed = json.loads(_strip_json_fences(raw_content))
 
         intents: list[IntentMatch] = []
@@ -515,10 +594,11 @@ class OpenAIConversationAnalyzer:
             status = raw_status if raw_status in VALID_ACTION_STATUSES else "no_action"
             ev_idx = action_obj.get("evidence_message_index")
             ev_msg_id: Optional[str] = None
-            if isinstance(ev_idx, int) and 0 <= ev_idx < len(ctx.messages):
-                ev_msg_id = ctx.messages[ev_idx].id
-            elif ctx.messages:
-                ev_msg_id = ctx.messages[-1].id
+            if message_ids:
+                if isinstance(ev_idx, int) and 0 <= ev_idx < len(message_ids):
+                    ev_msg_id = message_ids[ev_idx]
+                else:
+                    ev_msg_id = message_ids[-1]
             due_dt: Optional[datetime] = None
             raw_due = str(action_obj.get("due_at_iso") or "").strip()
             if raw_due:

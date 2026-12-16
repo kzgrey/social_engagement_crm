@@ -19,8 +19,10 @@ from kass_contracts import (
     CanonicalChange,
     ChangeOperation,
     canonicalize_linkedin_thread_id,
+    extract_linkedin_activity_urn,
     normalize_linkedin_profile_url,
     sanitize_display_name,
+    strip_volatile_notification_text,
 )
 
 
@@ -74,6 +76,8 @@ CREATE TABLE IF NOT EXISTS canonical.conversations (
     project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
     platform_id TEXT NOT NULL REFERENCES canonical.platforms(id),
     subject TEXT,
+    conversation_type TEXT NOT NULL DEFAULT 'direct_message',
+    source_url TEXT,
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -113,10 +117,17 @@ CREATE TABLE IF NOT EXISTS canonical.notifications (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL DEFAULT 'Default' REFERENCES canonical.projects(id),
     recipient_identity_id TEXT NOT NULL REFERENCES canonical.platform_identities(id),
+    actor_identity_id TEXT REFERENCES canonical.platform_identities(id),
     type TEXT NOT NULL,
     related_object_type TEXT,
     related_object_id TEXT,
+    summary TEXT,
+    source_url TEXT,
+    target_url TEXT,
+    relative_timestamp TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     read_at TIMESTAMPTZ
 );
 
@@ -989,6 +1000,8 @@ class PostgresCanonicalRepository:
         external_id: str,
         subject: Optional[str],
         capture_id: str,
+        conversation_type: str = "direct_message",
+        source_url: Optional[str] = None,
         project_id: str = "Default",
     ) -> tuple[Conversation, Optional[CanonicalChange]]:
         now = datetime.now(timezone.utc)
@@ -1007,6 +1020,8 @@ class PostgresCanonicalRepository:
                 conv = Conversation(
                     platform_id=platform_id,
                     subject=subject,
+                    conversation_type=conversation_type,
+                    source_url=source_url,
                     created_at=now,
                     updated_at=now,
                     project_id=project_id,
@@ -1014,11 +1029,21 @@ class PostgresCanonicalRepository:
                 cur.execute(
                     """
                     INSERT INTO canonical.conversations (
-                        id, project_id, platform_id, subject, revision, created_at, updated_at
+                        id, project_id, platform_id, subject, conversation_type, source_url, revision, created_at, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (conv.id, project_id, conv.platform_id, conv.subject, conv.revision, now, now),
+                    (
+                        conv.id,
+                        project_id,
+                        conv.platform_id,
+                        conv.subject,
+                        conv.conversation_type,
+                        conv.source_url,
+                        conv.revision,
+                        now,
+                        now,
+                    ),
                 )
                 self._insert_external_ref(
                     cur,
@@ -1051,7 +1076,7 @@ class PostgresCanonicalRepository:
             )
             cur.execute(
                 """
-                SELECT id, project_id, platform_id, subject, revision, created_at, updated_at
+                SELECT id, project_id, platform_id, subject, conversation_type, source_url, revision, created_at, updated_at
                 FROM canonical.conversations
                 WHERE id = %s
                 """,
@@ -1064,23 +1089,34 @@ class PostgresCanonicalRepository:
                 project_id=row["project_id"],
                 platform_id=row["platform_id"],
                 subject=row["subject"],
+                conversation_type=row.get("conversation_type") or "direct_message",
+                source_url=row.get("source_url"),
                 revision=row["revision"],
                 created_at=row["created_at"],
                 updated_at=row["updated_at"],
             )
-            if conv.subject == subject or (subject is None and conv.subject is not None):
+            next_subject = subject if subject is not None else conv.subject
+            next_type = conversation_type or conv.conversation_type
+            next_url = source_url if source_url is not None else conv.source_url
+            if (
+                conv.subject == next_subject
+                and conv.conversation_type == next_type
+                and conv.source_url == next_url
+            ):
                 return conv, None
 
-            conv.subject = subject
+            conv.subject = next_subject
+            conv.conversation_type = next_type
+            conv.source_url = next_url
             conv.updated_at = now
             conv.revision += 1
             cur.execute(
                 """
                 UPDATE canonical.conversations
-                SET subject = %s, revision = %s, updated_at = %s
+                SET subject = %s, conversation_type = %s, source_url = %s, revision = %s, updated_at = %s
                 WHERE id = %s
                 """,
-                (conv.subject, conv.revision, now, conv.id),
+                (conv.subject, conv.conversation_type, conv.source_url, conv.revision, now, conv.id),
             )
             return conv, CanonicalChange(
                 entity_type="Conversation",
@@ -1090,6 +1126,59 @@ class PostgresCanonicalRepository:
                 capture_id=capture_id,
                 project_id=project_id,
             )
+
+    def find_conversation_id_by_external_key(
+        self,
+        *,
+        platform_id: str,
+        external_id: str,
+        project_id: str = "Default",
+    ) -> Optional[str]:
+        if not external_id:
+            return None
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT entity_id
+                FROM canonical.external_references
+                WHERE project_id = %s
+                  AND platform_id = %s
+                  AND external_type = 'conversation'
+                  AND external_id = %s
+                  AND deleted_at IS NULL
+                ORDER BY last_synced_at DESC
+                LIMIT 1
+                """,
+                (project_id, platform_id, external_id),
+            )
+            row = cur.fetchone()
+            return str(row["entity_id"]) if row else None
+
+    def link_notifications_to_conversation(
+        self,
+        *,
+        conversation_id: str,
+        external_keys: list[str],
+        project_id: str = "Default",
+    ) -> int:
+        keys = [k for k in external_keys if k]
+        if not keys:
+            return 0
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                UPDATE canonical.notifications
+                SET related_object_id = %s,
+                    revision = revision + 1,
+                    updated_at = NOW()
+                WHERE project_id = %s
+                  AND related_object_type = 'Conversation'
+                  AND related_object_id = ANY(%s)
+                  AND related_object_id IS DISTINCT FROM %s
+                """,
+                (conversation_id, project_id, keys, conversation_id),
+            )
+            return int(getattr(cur, "rowcount", 0) or 0)
 
     def upsert_participant(self, conversation_id: str, platform_identity_id: str) -> None:
         with self._cursor() as cur:
@@ -1115,6 +1204,7 @@ class PostgresCanonicalRepository:
         capture_id: str,
         created_at: Optional[datetime] = None,
         relative_timestamp: Optional[str] = None,
+        parent_message_id: Optional[str] = None,
         project_id: str = "Default",
     ) -> tuple[Message, Optional[CanonicalChange]]:
         now = datetime.now(timezone.utc)
@@ -1135,6 +1225,7 @@ class PostgresCanonicalRepository:
                     content=content,
                     conversation_id=conversation_id,
                     author_identity_id=author_identity_id,
+                    parent_message_id=parent_message_id,
                     created_at=effective_created_at,
                     updated_at=now,
                     project_id=project_id,
@@ -1416,6 +1507,12 @@ class PostgresCanonicalRepository:
         related_object_type: Optional[str],
         related_object_id: Optional[str],
         capture_id: str,
+        actor_identity_id: Optional[str] = None,
+        summary: Optional[str] = None,
+        source_url: Optional[str] = None,
+        target_url: Optional[str] = None,
+        relative_timestamp: Optional[str] = None,
+        read_at: Optional[datetime] = None,
         created_at: Optional[datetime] = None,
         project_id: str = "Default",
     ) -> tuple[Notification, Optional[CanonicalChange]]:
@@ -1423,6 +1520,7 @@ class PostgresCanonicalRepository:
         effective_created_at = created_at or now
         with self._cursor() as cur:
             self._ensure_project(cur, project_id)
+            self._ensure_platform(cur, platform_id)
             ref = self._get_external_ref(
                 cur,
                 project_id=project_id,
@@ -1434,27 +1532,45 @@ class PostgresCanonicalRepository:
             if ref is None:
                 notif = Notification(
                     recipient_identity_id=recipient_identity_id,
+                    actor_identity_id=actor_identity_id,
                     type=notification_type,
                     related_object_type=related_object_type,
                     related_object_id=related_object_id,
+                    summary=summary,
+                    source_url=source_url,
+                    target_url=target_url,
+                    relative_timestamp=relative_timestamp,
                     created_at=effective_created_at,
+                    updated_at=now,
+                    read_at=read_at,
+                    revision=1,
                     project_id=project_id,
                 )
                 cur.execute(
                     """
                     INSERT INTO canonical.notifications (
-                        id, project_id, recipient_identity_id, type, related_object_type, related_object_id, created_at
+                        id, project_id, recipient_identity_id, actor_identity_id, type,
+                        related_object_type, related_object_id, summary, source_url, target_url,
+                        relative_timestamp, revision, created_at, updated_at, read_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         notif.id,
                         project_id,
                         notif.recipient_identity_id,
+                        notif.actor_identity_id,
                         notif.type,
                         notif.related_object_type,
                         notif.related_object_id,
+                        notif.summary,
+                        notif.source_url,
+                        notif.target_url,
+                        notif.relative_timestamp,
+                        notif.revision,
                         effective_created_at,
+                        now,
+                        notif.read_at,
                     ),
                 )
                 self._insert_external_ref(
@@ -1472,7 +1588,7 @@ class PostgresCanonicalRepository:
                     entity_type="Notification",
                     entity_id=notif.id,
                     operation=ChangeOperation.CREATE,
-                    revision=1,
+                    revision=notif.revision,
                     capture_id=capture_id,
                     project_id=project_id,
                 )
@@ -1488,7 +1604,9 @@ class PostgresCanonicalRepository:
             )
             cur.execute(
                 """
-                SELECT id, project_id, recipient_identity_id, type, related_object_type, related_object_id, created_at, read_at
+                SELECT id, project_id, recipient_identity_id, actor_identity_id, type,
+                       related_object_type, related_object_id, summary, source_url, target_url,
+                       relative_timestamp, revision, created_at, updated_at, read_at
                 FROM canonical.notifications
                 WHERE id = %s
                 """,
@@ -1500,35 +1618,95 @@ class PostgresCanonicalRepository:
                 id=row["id"],
                 project_id=row["project_id"],
                 recipient_identity_id=row["recipient_identity_id"],
+                actor_identity_id=row.get("actor_identity_id"),
                 type=row["type"],
-                related_object_type=row["related_object_type"],
-                related_object_id=row["related_object_id"],
+                related_object_type=row.get("related_object_type"),
+                related_object_id=row.get("related_object_id"),
+                summary=row.get("summary"),
+                source_url=row.get("source_url"),
+                target_url=row.get("target_url"),
+                relative_timestamp=row.get("relative_timestamp"),
+                revision=int(row.get("revision") or 1),
                 created_at=row["created_at"],
-                read_at=row["read_at"],
+                updated_at=row.get("updated_at") or row["created_at"],
+                read_at=row.get("read_at"),
             )
+            next_actor = actor_identity_id if actor_identity_id is not None else notif.actor_identity_id
+            next_rel_type = related_object_type if related_object_type is not None else notif.related_object_type
+            next_rel_id = related_object_id if related_object_id is not None else notif.related_object_id
+            next_summary = summary if summary is not None else notif.summary
+            next_source_url = source_url if source_url is not None else notif.source_url
+            next_target_url = target_url if target_url is not None else notif.target_url
+            next_rel_ts = relative_timestamp if relative_timestamp is not None else notif.relative_timestamp
+            next_read_at = notif.read_at if notif.read_at is not None else read_at
+
             if (
                 notif.type == notification_type
-                and notif.related_object_type == related_object_type
-                and notif.related_object_id == related_object_id
+                and notif.actor_identity_id == next_actor
+                and notif.related_object_type == next_rel_type
+                and notif.related_object_id == next_rel_id
+                and strip_volatile_notification_text(notif.summary)
+                == strip_volatile_notification_text(next_summary)
+                and notif.source_url == next_source_url
+                and (
+                    notif.target_url == next_target_url
+                    or (
+                        bool(extract_linkedin_activity_urn(notif.target_url))
+                        and extract_linkedin_activity_urn(notif.target_url)
+                        == extract_linkedin_activity_urn(next_target_url)
+                    )
+                )
+                and notif.read_at == next_read_at
             ):
                 return notif, None
 
             notif.type = notification_type
-            notif.related_object_type = related_object_type
-            notif.related_object_id = related_object_id
+            notif.actor_identity_id = next_actor
+            notif.related_object_type = next_rel_type
+            notif.related_object_id = next_rel_id
+            notif.summary = next_summary
+            notif.source_url = next_source_url
+            notif.target_url = next_target_url
+            notif.relative_timestamp = next_rel_ts
+            notif.read_at = next_read_at
+            notif.updated_at = now
+            notif.revision += 1
             cur.execute(
                 """
                 UPDATE canonical.notifications
-                SET type = %s, related_object_type = %s, related_object_id = %s
+                SET actor_identity_id = %s,
+                    type = %s,
+                    related_object_type = %s,
+                    related_object_id = %s,
+                    summary = %s,
+                    source_url = %s,
+                    target_url = %s,
+                    relative_timestamp = %s,
+                    read_at = %s,
+                    revision = %s,
+                    updated_at = %s
                 WHERE id = %s
                 """,
-                (notif.type, notif.related_object_type, notif.related_object_id, notif.id),
+                (
+                    notif.actor_identity_id,
+                    notif.type,
+                    notif.related_object_type,
+                    notif.related_object_id,
+                    notif.summary,
+                    notif.source_url,
+                    notif.target_url,
+                    notif.relative_timestamp,
+                    notif.read_at,
+                    notif.revision,
+                    now,
+                    notif.id,
+                ),
             )
             return notif, CanonicalChange(
                 entity_type="Notification",
                 entity_id=notif.id,
                 operation=ChangeOperation.UPDATE,
-                revision=2,
+                revision=notif.revision,
                 capture_id=capture_id,
                 project_id=project_id,
             )

@@ -10,7 +10,10 @@ from urllib.parse import unquote, urlparse
 
 from kass_contracts import (
     RawCapture,
+    canonicalize_linkedin_notification_key,
     canonicalize_linkedin_thread_id,
+    extract_linkedin_activity_urn,
+    extract_linkedin_slug,
     normalize_linkedin_profile_url,
     parse_relative_timestamp,
     sanitize_display_name,
@@ -71,6 +74,49 @@ def _decode_msg_event_urn(urn: Optional[str]) -> Optional[dict[str, Optional[str
         "created_at": created_at,
         "thread_id": thread_id,
     }
+
+
+def _discover_viewer_from_html(html: Optional[str]) -> Optional[str]:
+    if not html:
+        return None
+    m = re.search(r"urn:li:fsd_profile:(ACoAA[A-Za-z0-9_-]{10,})", html)
+    return m.group(1) if m else None
+
+
+def _coerce_normalized_identity(
+    raw: dict[str, Any],
+    *,
+    default_ns: str = "linkedin:id",
+    default_type: str = "person",
+) -> Optional[NormalizedIdentity]:
+    ext_id = _as_opt_str(raw.get("externalId")) or _as_opt_str(raw.get("targetExternalId")) or _as_opt_str(raw.get("targetIdentityExternalId"))
+    prof_url = normalize_linkedin_profile_url(_as_opt_str(raw.get("profileUrl")) or _as_opt_str(raw.get("targetUrl")))
+    if not ext_id and prof_url:
+        ext_id = extract_linkedin_slug(prof_url)
+    if not ext_id:
+        return None
+    raw_ns = _as_opt_str(raw.get("namespace")) or _as_opt_str(raw.get("targetNamespace")) or _as_opt_str(raw.get("targetIdentityNamespace")) or default_ns
+    is_native = _is_native_member_id(ext_id)
+    ns = "linkedin:id" if (is_native and raw_ns == "linkedin:vanity") else raw_ns
+    inferred_type = default_type
+    if prof_url and "/company/" in prof_url.lower():
+        inferred_type = "organization"
+    identity_type = str(raw.get("identityType") or inferred_type)
+    raw_vanity = _as_opt_str(raw.get("vanityName"))
+    vanity_name = None if (is_native and raw_vanity == ext_id) else (unquote(raw_vanity).strip() if raw_vanity else None)
+    if not vanity_name and not is_native and ns == "linkedin:vanity" and prof_url:
+        vanity_name = extract_linkedin_slug(prof_url)
+    native_profile_id = _as_opt_str(raw.get("nativeProfileId")) or (ext_id if is_native else None)
+    return NormalizedIdentity(
+        external_id=ext_id,
+        external_namespace=ns,
+        identity_type=identity_type,
+        native_profile_id=native_profile_id,
+        entity_urn=_as_opt_str(raw.get("entityUrn")),
+        vanity_name=vanity_name,
+        display_name=sanitize_display_name(_as_opt_str(raw.get("displayName"))),
+        profile_url=prof_url,
+    )
 
 
 def _dedupe_relative_timestamp(raw: Optional[str]) -> Optional[str]:
@@ -1096,23 +1142,36 @@ class LinkedInNormalizer:
             raise ValueError(f"Unsupported platform '{capture.platform_id}' for LinkedInNormalizer")
 
         payload = capture.payload
-        if isinstance(payload.get("conversation"), dict):
+        if (
+            isinstance(payload.get("conversation"), dict)
+            or isinstance(payload.get("conversations"), list)
+            or isinstance(payload.get("notifications"), list)
+        ):
+            structured: dict[str, Any] = dict(payload)
+            if isinstance(payload.get("conversation"), dict) and "conversations" not in structured:
+                structured["conversations"] = [payload["conversation"]]
             html_fallback = payload.get("html") if isinstance(payload.get("html"), str) else None
             return self._normalize_structured_payload(
-                {"conversations": [payload["conversation"]]},
+                structured,
                 html_fallback=html_fallback,
                 reference_dt=capture.captured_at,
+                platform_connection_id=capture.platform_connection_id,
             )
-
-        if isinstance(payload.get("conversations"), list) or isinstance(
-            payload.get("notifications"), list
-        ):
-            return self._normalize_structured_payload(payload, reference_dt=capture.captured_at)
 
         html = payload.get("html")
         if isinstance(html, str) and html.strip():
             if 'data-kass-capture-scope="linkedin-conversation"' in html:
                 return self._normalize_scoped_conversation_html(
+                    html, reference_dt=capture.captured_at
+                )
+            if 'data-kass-capture-scope="linkedin-notifications"' in html:
+                return self._normalize_scoped_notifications_html(
+                    html,
+                    reference_dt=capture.captured_at,
+                    platform_connection_id=capture.platform_connection_id,
+                )
+            if 'data-kass-capture-scope="linkedin-post"' in html:
+                return self._normalize_scoped_post_html(
                     html, reference_dt=capture.captured_at
                 )
             frame_htmls = [
@@ -1124,6 +1183,105 @@ class LinkedInNormalizer:
 
         raise ValueError(
             "LinkedIn capture payload must include 'conversations'/'notifications' or 'html'"
+        )
+
+    def _normalize_scoped_notifications_html(
+        self,
+        html: str,
+        *,
+        reference_dt: Optional[datetime] = None,
+        platform_connection_id: Optional[str] = None,
+    ) -> NormalizedBundle:
+        viewer_id = _discover_viewer_from_html(html) or (platform_connection_id or "viewer")
+        identities: dict[tuple[str, str], NormalizedIdentity] = {}
+        viewer_ns = "linkedin:id" if _is_native_member_id(viewer_id) else "linkedin:vanity"
+        identities[(viewer_ns, viewer_id)] = NormalizedIdentity(
+            external_id=viewer_id,
+            external_namespace=viewer_ns,
+            identity_type="person" if _is_native_member_id(viewer_id) else "unknown",
+            native_profile_id=viewer_id if _is_native_member_id(viewer_id) else None,
+        )
+        connections = (
+            NormalizedConnection(
+                platform_id="linkedin",
+                external_id=viewer_id,
+                external_namespace="linkedin:connection",
+                viewer_profile_id=viewer_id if _is_native_member_id(viewer_id) else None,
+                account_identity_external_id=viewer_id,
+            ),
+        )
+        source_url_m = re.search(r'data-kass-url="([^"]+)"', html)
+        source_url = source_url_m.group(1) if source_url_m else None
+        notifications: list[NormalizedNotification] = []
+        seen_keys: set[str] = set()
+        for match in re.finditer(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', html, re.DOTALL | re.IGNORECASE):
+            href = match.group(1)
+            activity_urn = extract_linkedin_activity_urn(href)
+            if not activity_urn:
+                continue
+            notif_type = "mention" if "MENTIONED_YOU" in href.upper() else "notification"
+            text = " ".join(re.sub(r"<[^>]+>", " ", match.group(2)).split()).strip()
+            key = canonicalize_linkedin_notification_key(
+                notification_type=notif_type,
+                target_url=href,
+                related_object_external_id=activity_urn,
+                summary=text,
+            )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            notifications.append(
+                NormalizedNotification(
+                    external_id=key,
+                    external_namespace="linkedin:notification",
+                    recipient_external_id=viewer_id,
+                    recipient_namespace=viewer_ns,
+                    notification_type=notif_type,
+                    related_object_type="Conversation",
+                    related_object_external_id=activity_urn,
+                    summary=text or None,
+                    source_url=source_url,
+                    target_url=href,
+                    created_at=reference_dt.isoformat() if reference_dt else None,
+                )
+            )
+        return NormalizedBundle(
+            platform=NormalizedPlatformMetadata(platform_id="linkedin"),
+            connections=connections,
+            identities=tuple(identities.values()),
+            notifications=tuple(notifications),
+        )
+
+    def _normalize_scoped_post_html(
+        self,
+        html: str,
+        *,
+        reference_dt: Optional[datetime] = None,
+    ) -> NormalizedBundle:
+        urn_m = re.search(r'data-activity-urn="([^"]+)"', html)
+        activity_urn = extract_linkedin_activity_urn(urn_m.group(1)) if urn_m else None
+        if not activity_urn:
+            activity_urn = extract_linkedin_activity_urn(html) or "linkedin-post"
+        stripped = " ".join(re.sub(r"<script\b[\s\S]*?</script>|<style\b[\s\S]*?</style>|<[^>]+>", " ", html).split()).strip()
+        msg = NormalizedMessage(
+            external_id=f"{activity_urn}:post",
+            external_namespace="linkedin:post",
+            content=stripped,
+            message_type="feed_post",
+            conversation_external_id=activity_urn,
+            activity_urn=activity_urn,
+            created_at=reference_dt.isoformat() if reference_dt else None,
+        )
+        conv = NormalizedConversation(
+            external_id=activity_urn,
+            external_namespace="linkedin:post",
+            subject=stripped[:90] or activity_urn,
+            conversation_type="feed_post",
+            messages=(msg,),
+        )
+        return NormalizedBundle(
+            platform=NormalizedPlatformMetadata(platform_id="linkedin"),
+            conversations=(conv,),
         )
 
     def _normalize_scoped_conversation_html(
@@ -1285,11 +1443,34 @@ class LinkedInNormalizer:
         *,
         html_fallback: Optional[str] = None,
         reference_dt: Optional[datetime] = None,
+        platform_connection_id: Optional[str] = None,
     ) -> NormalizedBundle:
         conversations: list[NormalizedConversation] = []
         identities: dict[tuple[str, str], NormalizedIdentity] = {}
         connections: dict[str, NormalizedConnection] = {}
         all_mentions: list[NormalizedMention] = []
+
+        viewer_dict = payload.get("viewer") if isinstance(payload.get("viewer"), dict) else None
+        top_viewer_id = (
+            _as_opt_str((viewer_dict or {}).get("viewerProfileId"))
+            or _as_opt_str((viewer_dict or {}).get("externalId"))
+            or _discover_viewer_from_html(html_fallback)
+        )
+        if viewer_dict:
+            v_ident = _coerce_normalized_identity(viewer_dict, default_ns="linkedin:vanity")
+            if v_ident is not None:
+                identities[(v_ident.external_namespace, v_ident.external_id)] = v_ident
+                top_viewer_id = v_ident.external_id
+                conn_id = v_ident.native_profile_id or v_ident.external_id
+                connections[conn_id] = NormalizedConnection(
+                    platform_id="linkedin",
+                    external_id=conn_id,
+                    external_namespace="linkedin:connection",
+                    viewer_profile_id=v_ident.native_profile_id,
+                    account_identity_external_id=v_ident.external_id,
+                )
+
+        top_source_url = _as_opt_str(payload.get("url"))
 
         html_rel_ts_by_msg_id: dict[str, str] = {}
         if html_fallback and 'data-kass-capture-scope="linkedin-conversation"' in html_fallback:
@@ -1379,12 +1560,18 @@ class LinkedInNormalizer:
                     str(msg["authorDisplayName"]) if msg.get("authorDisplayName") else None
                 )
                 if author_ext_id:
+                    author_identity_type = str(
+                        msg.get("authorIdentityType")
+                        or ("organization" if author_ext_id in {
+                            i.external_id for i in identities.values() if i.identity_type == "organization"
+                        } else "person")
+                    )
                     identities.setdefault(
                         (author_ns, author_ext_id),
                         NormalizedIdentity(
                             external_id=author_ext_id,
                             external_namespace=author_ns,
-                            identity_type="person",
+                            identity_type=author_identity_type,
                             native_profile_id=author_ext_id if author_is_native else None,
                             display_name=author_name,
                         ),
@@ -1392,43 +1579,45 @@ class LinkedInNormalizer:
                     if author_ext_id not in participants:
                         participants.append(author_ext_id)
 
+                # Explicit @mentions stay strictly separated from conversation_participants
                 msg_mentions: list[NormalizedMention] = []
                 for raw_m in msg.get("mentions") or []:
                     if not isinstance(raw_m, dict) or not raw_m.get("mentionText"):
                         continue
-                    target_id = _as_opt_str(raw_m.get("targetIdentityExternalId"))
-                    raw_target_ns = _as_opt_str(raw_m.get("targetIdentityNamespace")) or "linkedin:id"
+                    target_id = _as_opt_str(raw_m.get("targetIdentityExternalId")) or _as_opt_str(
+                        raw_m.get("targetExternalId")
+                    )
+                    raw_target_ns = (
+                        _as_opt_str(raw_m.get("targetIdentityNamespace"))
+                        or _as_opt_str(raw_m.get("targetNamespace"))
+                        or "linkedin:id"
+                    )
                     target_is_native = _is_native_member_id(target_id)
                     target_ns = (
                         "linkedin:id"
                         if (target_is_native and raw_target_ns == "linkedin:vanity")
                         else raw_target_ns
                     )
-                    raw_target_ident = raw_m.get("targetIdentity")
-                    if target_id and isinstance(raw_target_ident, dict):
-                        raw_t_vanity = _as_opt_str(raw_target_ident.get("vanityName"))
-                        clean_t_vanity = (
-                            None
-                            if (target_is_native and raw_t_vanity == target_id)
-                            else (unquote(raw_t_vanity).strip() if raw_t_vanity else None)
-                        )
+                    raw_target_ident = (
+                        raw_m.get("targetIdentity")
+                        if isinstance(raw_m.get("targetIdentity"), dict)
+                        else raw_m
+                    )
+                    coerced_target = (
+                        _coerce_normalized_identity(raw_target_ident, default_ns=target_ns)
+                        if isinstance(raw_target_ident, dict)
+                        else None
+                    )
+                    if coerced_target is not None:
+                        target_id = coerced_target.external_id
+                        target_ns = coerced_target.external_namespace
                         identities.setdefault(
-                            (target_ns, target_id),
-                            NormalizedIdentity(
-                                external_id=target_id,
-                                external_namespace=target_ns,
-                                identity_type=str(raw_target_ident.get("identityType") or "person"),
-                                native_profile_id=_as_opt_str(raw_target_ident.get("nativeProfileId"))
-                                or (target_id if target_is_native else None),
-                                entity_urn=_as_opt_str(raw_target_ident.get("entityUrn")),
-                                vanity_name=clean_t_vanity,
-                                display_name=sanitize_display_name(_as_opt_str(raw_target_ident.get("displayName"))),
-                                profile_url=normalize_linkedin_profile_url(_as_opt_str(raw_target_ident.get("profileUrl"))),
-                            ),
+                            (coerced_target.external_namespace, coerced_target.external_id),
+                            coerced_target,
                         )
                     mention = NormalizedMention(
                         external_id=str(
-                            raw_m.get("externalId") or f"{msg_ext_id}:{raw_m['mentionText']}"
+                            raw_m.get("externalId") or f"{msg_ext_id}:{target_id or raw_m['mentionText']}"
                         ),
                         external_namespace=str(raw_m.get("namespace") or "linkedin:mention"),
                         message_external_id=msg_ext_id,
@@ -1488,43 +1677,147 @@ class LinkedInNormalizer:
                     account_identity_external_id=viewer_profile_id,
                 )
 
+            inferred_conv_type = _as_opt_str(conv.get("conversationType"))
+            if not inferred_conv_type:
+                if conv_ns == "linkedin:post" or (
+                    messages and all(m.message_type in ("feed_post", "post", "comment") for m in messages)
+                ):
+                    inferred_conv_type = "feed_post"
+                else:
+                    inferred_conv_type = "direct_message"
+
             conversations.append(
                 NormalizedConversation(
                     external_id=conv_ext_id,
                     external_namespace=conv_ns,
                     subject=conv.get("subject"),
+                    conversation_type=inferred_conv_type,
+                    source_url=_as_opt_str(conv.get("sourceUrl")) or top_source_url,
                     thread_urn=conv_thread_urn,
+                    activity_id=_as_opt_str(conv.get("activityUrn")),
                     participant_external_ids=tuple(participants),
                     messages=tuple(messages),
                 )
             )
 
         notifications: list[NormalizedNotification] = []
+        seen_notif_keys: set[str] = set()
+        fallback_recipient = top_viewer_id or (
+            next(iter(connections.values())).account_identity_external_id if connections else None
+        ) or (platform_connection_id or "viewer")
         for raw_notif in payload.get("notifications") or []:
-            if not isinstance(raw_notif, dict) or not raw_notif.get("externalId"):
-                raise ValueError("Each LinkedIn notification requires a non-empty 'externalId'")
-            recipient_id = _as_opt_str(raw_notif.get("recipientExternalId"))
-            if not recipient_id:
-                raise ValueError("Each LinkedIn notification requires 'recipientExternalId'")
-            recipient_ns = _as_opt_str(raw_notif.get("recipientNamespace")) or "linkedin:id"
+            if not isinstance(raw_notif, dict):
+                continue
+            notif_type = str(
+                raw_notif.get("type") or raw_notif.get("notificationType") or "generic"
+            )
+            summary = _as_opt_str(raw_notif.get("summary"))
+            target_url = _as_opt_str(raw_notif.get("targetUrl"))
+            rel_obj_ext_id = _as_opt_str(raw_notif.get("relatedObjectExternalId")) or (
+                extract_linkedin_activity_urn(target_url)
+            )
+            rel_obj_type = _as_opt_str(raw_notif.get("relatedObjectType")) or (
+                "Conversation" if rel_obj_ext_id else None
+            )
+
+            actor_raw = raw_notif.get("actor") if isinstance(raw_notif.get("actor"), dict) else None
+            actor_ident: Optional[NormalizedIdentity] = None
+            if actor_raw:
+                actor_ident = _coerce_normalized_identity(actor_raw, default_ns="linkedin:vanity")
+            elif raw_notif.get("actorExternalId"):
+                actor_ident = _coerce_normalized_identity(
+                    {
+                        "externalId": raw_notif.get("actorExternalId"),
+                        "namespace": raw_notif.get("actorNamespace") or "linkedin:id",
+                        "displayName": raw_notif.get("actorDisplayName"),
+                        "profileUrl": raw_notif.get("actorProfileUrl"),
+                    },
+                    default_ns=str(raw_notif.get("actorNamespace") or "linkedin:id"),
+                )
+            if actor_ident is not None:
+                identities.setdefault(
+                    (actor_ident.external_namespace, actor_ident.external_id),
+                    actor_ident,
+                )
+
+            native_urn = _as_opt_str(raw_notif.get("nativeUrn"))
+            raw_ext_id = _as_opt_str(raw_notif.get("externalId"))
+            if native_urn:
+                canon_notif_id = canonicalize_linkedin_notification_key(native_urn=native_urn)
+            elif raw_ext_id and (raw_ext_id.startswith("notif:") or "notification:" in raw_ext_id.lower()):
+                canon_notif_id = canonicalize_linkedin_notification_key(
+                    native_urn=raw_ext_id if "notification:" in raw_ext_id.lower() else None,
+                    notification_type=notif_type,
+                    target_url=target_url,
+                    related_object_external_id=rel_obj_ext_id,
+                    actor_external_id=actor_ident.external_id if actor_ident else None,
+                    actor_name=actor_ident.display_name if actor_ident else None,
+                    summary=summary,
+                )
+            elif raw_ext_id and not (target_url or rel_obj_ext_id or summary):
+                canon_notif_id = raw_ext_id
+            else:
+                canon_notif_id = canonicalize_linkedin_notification_key(
+                    native_urn=native_urn,
+                    notification_type=notif_type,
+                    target_url=target_url,
+                    related_object_external_id=rel_obj_ext_id,
+                    actor_external_id=actor_ident.external_id if actor_ident else None,
+                    actor_name=actor_ident.display_name if actor_ident else None,
+                    summary=summary,
+                )
+
+            if canon_notif_id in seen_notif_keys:
+                continue
+            seen_notif_keys.add(canon_notif_id)
+
+            recipient_id = _as_opt_str(raw_notif.get("recipientExternalId")) or fallback_recipient
+            recipient_ns = _as_opt_str(raw_notif.get("recipientNamespace")) or (
+                "linkedin:id" if _is_native_member_id(recipient_id) else "linkedin:vanity"
+            )
             identities.setdefault(
                 (recipient_ns, recipient_id),
                 NormalizedIdentity(
                     external_id=recipient_id,
                     external_namespace=recipient_ns,
+                    identity_type="person" if _is_native_member_id(recipient_id) else "unknown",
+                    native_profile_id=recipient_id if _is_native_member_id(recipient_id) else None,
                 ),
             )
+
+            rel_ts = _dedupe_relative_timestamp(_as_opt_str(raw_notif.get("relativeTimestamp")))
+            notif_created_at = _as_opt_str(raw_notif.get("createdAt"))
+            if not notif_created_at and rel_ts:
+                parsed_rel = parse_relative_timestamp(rel_ts, reference_dt=reference_dt)
+                if parsed_rel is not None:
+                    notif_created_at = parsed_rel.isoformat()
+            elif not notif_created_at and reference_dt is not None:
+                notif_created_at = reference_dt.isoformat()
+
+            is_read = raw_notif.get("isRead") if isinstance(raw_notif.get("isRead"), bool) else None
+            read_at = _as_opt_str(raw_notif.get("readAt"))
+            if not read_at and is_read is True and reference_dt is not None:
+                read_at = reference_dt.isoformat()
+
             notifications.append(
                 NormalizedNotification(
-                    external_id=str(raw_notif["externalId"]),
+                    external_id=canon_notif_id,
                     external_namespace=str(raw_notif.get("namespace") or "linkedin:notification"),
                     recipient_external_id=recipient_id,
                     recipient_namespace=recipient_ns,
-                    notification_type=str(raw_notif.get("type") or "generic"),
-                    related_object_type=_as_opt_str(raw_notif.get("relatedObjectType")),
-                    related_object_external_id=_as_opt_str(raw_notif.get("relatedObjectExternalId")),
-                    read_at=_as_opt_str(raw_notif.get("readAt")),
-                    actor_external_id=_as_opt_str(raw_notif.get("actorExternalId")),
+                    notification_type=notif_type,
+                    related_object_type=rel_obj_type,
+                    related_object_external_id=rel_obj_ext_id,
+                    read_at=read_at,
+                    actor_external_id=actor_ident.external_id if actor_ident else None,
+                    actor_namespace=actor_ident.external_namespace if actor_ident else None,
+                    actor_display_name=actor_ident.display_name if actor_ident else None,
+                    summary=summary,
+                    source_url=_as_opt_str(raw_notif.get("sourceUrl")) or top_source_url,
+                    target_url=target_url,
+                    relative_timestamp=rel_ts,
+                    created_at=notif_created_at,
+                    is_read=is_read,
                 )
             )
 
@@ -1850,6 +2143,8 @@ class LinkedInNormalizer:
                         external_id=conv_external_id,
                         external_namespace="linkedin:thread",
                         subject=subject_preview,
+                        conversation_type="feed_post",
+                        source_url=post_slug_url,
                         thread_urn=thread_urn,
                         activity_id=activity_id,
                         root_urn=root_urn,

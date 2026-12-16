@@ -18,12 +18,14 @@ from kass_contracts import (
 )
 from kass_enricher.models import (
     CONVERSATION_ENRICHMENT_PIPELINE,
+    NOTIFICATION_ENRICHMENT_PIPELINE,
     PERSON_RESOLUTION_PIPELINE,
     ActionAssessmentResult,
     ConversationContext,
     ConversationMessageRecord,
     ConversationParticipantRecord,
     EventCorrelationMatch,
+    NotificationContext,
     SpamAssessmentResult,
     UnresolvedIdentity,
     is_other_review_intent,
@@ -762,7 +764,7 @@ class PostgresEnrichmentRepository:
         force: bool = False,
         limit: int = 50,
     ) -> list[ConversationContext]:
-        filters = ["1=1"]
+        filters = ["COALESCE(c.conversation_type, 'direct_message') = 'direct_message'"]
         params: list[Any] = [CONVERSATION_ENRICHMENT_PIPELINE]
 
         if project_id:
@@ -1708,6 +1710,504 @@ class PostgresEnrichmentRepository:
                 error_message=error_message,
             )
 
+    def find_notifications_needing_enrichment(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        force: bool = False,
+        limit: int = 50,
+    ) -> list[NotificationContext]:
+        filters = ["1=1"]
+        params: list[Any] = [NOTIFICATION_ENRICHMENT_PIPELINE]
+        if project_id:
+            filters.append("n.project_id = %s")
+            params.append(project_id)
+        if not force:
+            filters.append(
+                """(
+                    es.entity_id IS NULL
+                    OR n.revision > es.last_enriched_input_revision
+                    OR (
+                        es.last_source_updated_at IS NOT NULL
+                        AND GREATEST(
+                            COALESCE(n.updated_at, n.created_at),
+                            COALESCE(rc.updated_at, COALESCE(n.updated_at, n.created_at))
+                        ) > es.last_source_updated_at
+                    )
+                    OR (es.status = 'failed' AND es.updated_at < NOW() - INTERVAL '30 seconds')
+                )"""
+            )
+        where_sql = " AND ".join(filters)
+        limit_sql = ""
+        if limit > 0:
+            limit_sql = "LIMIT %s"
+            params.append(limit)
+        with self._cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT n.id
+                FROM canonical.notifications n
+                LEFT JOIN enrichment.entity_state es
+                  ON es.entity_type = 'Notification'
+                 AND es.entity_id = n.id
+                 AND es.pipeline_name = %s
+                LEFT JOIN canonical.conversations rc
+                  ON n.related_object_type = 'Conversation'
+                 AND rc.id = n.related_object_id
+                WHERE {where_sql}
+                ORDER BY CASE WHEN es.entity_id IS NULL THEN 0 ELSE 1 END,
+                         GREATEST(COALESCE(n.updated_at, n.created_at), COALESCE(rc.updated_at, n.created_at)) DESC,
+                         n.id ASC
+                {limit_sql}
+                """,
+                params,
+            )
+            notif_ids = [row["id"] for row in cur.fetchall()]
+            return [
+                ctx
+                for nid in notif_ids
+                if (ctx := self._load_notification_context(cur, nid)) is not None
+            ]
+
+    def get_notification_context(
+        self, notification_id: str
+    ) -> Optional[NotificationContext]:
+        with self._cursor() as cur:
+            return self._load_notification_context(cur, notification_id)
+
+    def _load_notification_context(
+        self, cur: Any, notification_id: str
+    ) -> Optional[NotificationContext]:
+        cur.execute(
+            """
+            SELECT
+                n.id,
+                n.project_id,
+                COALESCE(pi_rec.platform_id, 'linkedin') AS platform_id,
+                n.recipient_identity_id,
+                n.actor_identity_id,
+                n.type,
+                n.related_object_type,
+                n.related_object_id,
+                n.summary,
+                n.target_url,
+                COALESCE(n.revision, 1) AS revision,
+                COALESCE(n.updated_at, n.created_at) AS updated_at,
+                n.created_at,
+                n.read_at,
+                pi_act.display_name AS actor_display_name,
+                pi_act.vanity_name AS actor_vanity_name,
+                pi_act.profile_url AS actor_profile_url,
+                rc.subject AS related_conversation_subject,
+                rc.updated_at AS related_conversation_updated_at
+            FROM canonical.notifications n
+            LEFT JOIN canonical.platform_identities pi_rec
+              ON pi_rec.id = n.recipient_identity_id
+            LEFT JOIN canonical.platform_identities pi_act
+              ON pi_act.id = n.actor_identity_id
+            LEFT JOIN canonical.conversations rc
+              ON n.related_object_type = 'Conversation'
+             AND rc.id = n.related_object_id
+            WHERE n.id = %s
+            """,
+            (notification_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+
+        related_post_content: Optional[str] = None
+        mentioned_names: list[str] = []
+        if row.get("related_object_type") == "Conversation" and row.get("related_object_id") and row.get("related_conversation_updated_at") is not None:
+            cur.execute(
+                """
+                SELECT m.id, m.type, m.content, COALESCE(pi.display_name, pi.vanity_name) AS author_name
+                FROM canonical.messages m
+                LEFT JOIN canonical.platform_identities pi ON pi.id = m.author_identity_id
+                WHERE m.conversation_id = %s
+                ORDER BY m.created_at ASC, m.id ASC
+                """,
+                (row["related_object_id"],),
+            )
+            msg_rows = cur.fetchall()
+            if msg_rows:
+                parts = []
+                msg_ids = []
+                for mr in msg_rows:
+                    msg_ids.append(mr["id"])
+                    author = mr.get("author_name") or "Author"
+                    parts.append(f"[{mr['type']}] {author}: {mr['content']}")
+                related_post_content = "\n".join(parts)
+                cur.execute(
+                    """
+                    SELECT DISTINCT COALESCE(pi.display_name, mn.mention_text) AS name
+                    FROM canonical.mentions mn
+                    LEFT JOIN canonical.platform_identities pi ON pi.id = mn.mentioned_identity_id
+                    WHERE mn.message_id = ANY(%s)
+                    """,
+                    (msg_ids,),
+                )
+                mentioned_names = [r["name"] for r in cur.fetchall() if r.get("name")]
+
+        return NotificationContext(
+            notification_id=row["id"],
+            project_id=row["project_id"],
+            platform_id=row["platform_id"],
+            recipient_identity_id=row["recipient_identity_id"],
+            actor_identity_id=row.get("actor_identity_id"),
+            actor_display_name=row.get("actor_display_name"),
+            actor_vanity_name=row.get("actor_vanity_name"),
+            actor_profile_url=row.get("actor_profile_url"),
+            notification_type=row["type"],
+            summary=row.get("summary"),
+            target_url=row.get("target_url"),
+            related_object_type=row.get("related_object_type"),
+            related_object_id=row.get("related_object_id"),
+            related_conversation_subject=row.get("related_conversation_subject"),
+            related_post_content=related_post_content,
+            related_conversation_updated_at=row.get("related_conversation_updated_at"),
+            mentioned_names=tuple(mentioned_names),
+            revision=int(row["revision"]),
+            updated_at=row["updated_at"],
+            created_at=row["created_at"],
+            read_at=row.get("read_at"),
+        )
+
+    def assign_notification_intent(
+        self,
+        *,
+        notification_id: str,
+        intent_id: str,
+        source: AssignmentSource,
+        input_revision: int,
+        project_id: str = "Default",
+        confidence: float | None = None,
+        evidence: str | None = None,
+        llm_description: str | None = None,
+        model_or_rule_version: str | None = None,
+    ) -> EnrichmentChange | None:
+        now = datetime.now(timezone.utc)
+        stored_llm_desc = (
+            (llm_description.strip() or None)
+            if (llm_description and is_other_review_intent(intent_id))
+            else None
+        )
+        with self._cursor() as cur:
+            cur.execute("SELECT id, enabled FROM enrichment.intents WHERE id = %s", (intent_id,))
+            intent_row = cur.fetchone()
+            if intent_row is None or not intent_row["enabled"]:
+                raise ValueError(f"Intent '{intent_id}' is missing or disabled")
+
+            cur.execute(
+                """
+                SELECT assignment_source, confidence, evidence, llm_description
+                FROM enrichment.notification_intents
+                WHERE notification_id = %s AND intent_id = %s
+                """,
+                (notification_id, intent_id),
+            )
+            existing = cur.fetchone()
+            if existing is not None:
+                if (
+                    existing["assignment_source"] == AssignmentSource.HUMAN.value
+                    and source != AssignmentSource.HUMAN
+                ):
+                    return None
+                if (
+                    existing["assignment_source"] == source.value
+                    and existing["confidence"] == confidence
+                    and existing["evidence"] == evidence
+                    and existing.get("llm_description") == stored_llm_desc
+                ):
+                    return None
+                cur.execute(
+                    """
+                    UPDATE enrichment.notification_intents
+                    SET assignment_source = %s,
+                        confidence = %s,
+                        evidence = %s,
+                        llm_description = %s,
+                        input_revision = %s,
+                        model_or_rule_version = %s,
+                        updated_at = %s
+                    WHERE notification_id = %s AND intent_id = %s
+                    """,
+                    (
+                        source.value,
+                        confidence,
+                        evidence,
+                        stored_llm_desc,
+                        input_revision,
+                        model_or_rule_version,
+                        now,
+                        notification_id,
+                        intent_id,
+                    ),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO enrichment.notification_intents (
+                        notification_id, intent_id, project_id, assignment_source,
+                        confidence, evidence, llm_description, input_revision,
+                        model_or_rule_version, assigned_at, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        notification_id,
+                        intent_id,
+                        project_id,
+                        source.value,
+                        confidence,
+                        evidence,
+                        stored_llm_desc,
+                        input_revision,
+                        model_or_rule_version,
+                        now,
+                        now,
+                    ),
+                )
+            change = EnrichmentChange(
+                entity_type="Notification",
+                entity_id=notification_id,
+                enrichment_type="intent",
+                revision=self._next_change_revision(cur, "Notification", notification_id),
+                input_revision=input_revision,
+                assignment_source=source,
+                project_id=project_id,
+                confidence=confidence,
+                model_or_rule_version=model_or_rule_version,
+                evidence=stored_llm_desc or evidence,
+                occurred_at=now,
+            )
+            self._record_change(cur, change)
+            return change
+
+    def sync_non_human_notification_intents(
+        self,
+        *,
+        notification_id: str,
+        keep_intent_ids: list[str],
+        project_id: str,
+        input_revision: int,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> list[EnrichmentChange]:
+        now = datetime.now(timezone.utc)
+        with self._cursor() as cur:
+            if keep_intent_ids:
+                cur.execute(
+                    """
+                    DELETE FROM enrichment.notification_intents
+                    WHERE notification_id = %s
+                      AND assignment_source <> %s
+                      AND NOT (intent_id = ANY(%s))
+                    RETURNING intent_id
+                    """,
+                    (notification_id, AssignmentSource.HUMAN.value, keep_intent_ids),
+                )
+            else:
+                cur.execute(
+                    """
+                    DELETE FROM enrichment.notification_intents
+                    WHERE notification_id = %s
+                      AND assignment_source <> %s
+                    RETURNING intent_id
+                    """,
+                    (notification_id, AssignmentSource.HUMAN.value),
+                )
+            removed_rows = cur.fetchall()
+            changes: list[EnrichmentChange] = []
+            for row in removed_rows:
+                change = EnrichmentChange(
+                    entity_type="Notification",
+                    entity_id=notification_id,
+                    enrichment_type="intent",
+                    revision=self._next_change_revision(cur, "Notification", notification_id),
+                    input_revision=input_revision,
+                    assignment_source=source,
+                    project_id=project_id,
+                    model_or_rule_version=model_or_rule_version,
+                    evidence=f"removed stale intent: {row['intent_id']}",
+                    occurred_at=now,
+                )
+                self._record_change(cur, change)
+                changes.append(change)
+            return changes
+
+    def record_notification_assessment(
+        self,
+        *,
+        notification_id: str,
+        project_id: str,
+        input_revision: int,
+        spam: SpamAssessmentResult,
+        action: ActionAssessmentResult,
+        source: AssignmentSource,
+        model_or_rule_version: str,
+    ) -> list[EnrichmentChange]:
+        now = datetime.now(timezone.utc)
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    is_spam, spam_confidence, spam_reason, spam_assignment_source,
+                    action_owner, action_status, action_summary,
+                    action_assignment_source, action_confidence
+                FROM enrichment.notification_assessments
+                WHERE notification_id = %s
+                """,
+                (notification_id,),
+            )
+            existing = cur.fetchone()
+            spam_src = source
+            action_src = source
+            if existing is not None:
+                if (
+                    existing.get("spam_assignment_source") == AssignmentSource.HUMAN.value
+                    and source != AssignmentSource.HUMAN
+                ):
+                    spam = SpamAssessmentResult(
+                        is_spam=bool(existing["is_spam"]),
+                        confidence=existing.get("spam_confidence"),
+                        reason=existing.get("spam_reason"),
+                    )
+                    spam_src = AssignmentSource.HUMAN
+                if (
+                    existing.get("action_assignment_source") == AssignmentSource.HUMAN.value
+                    and source != AssignmentSource.HUMAN
+                ):
+                    action = ActionAssessmentResult(
+                        action_owner=existing.get("action_owner") or "none",
+                        action_status=existing.get("action_status") or "no_action",
+                        action_summary=existing.get("action_summary"),
+                        confidence=existing.get("action_confidence"),
+                    )
+                    action_src = AssignmentSource.HUMAN
+
+            spam_unchanged = (
+                existing is not None
+                and bool(existing["is_spam"]) == spam.is_spam
+                and existing.get("spam_assignment_source") == spam_src.value
+                and existing.get("spam_confidence") == spam.confidence
+                and existing.get("spam_reason") == spam.reason
+            )
+            action_unchanged = (
+                existing is not None
+                and existing.get("action_owner") == action.action_owner
+                and existing.get("action_status") == action.action_status
+                and existing.get("action_summary") == action.action_summary
+                and existing.get("action_assignment_source") == action_src.value
+            )
+            if spam_unchanged and action_unchanged:
+                return []
+
+            cur.execute(
+                """
+                INSERT INTO enrichment.notification_assessments (
+                    notification_id, project_id, is_spam, spam_confidence, spam_reason,
+                    spam_assignment_source, action_owner, action_status, action_summary,
+                    action_due_at, action_assignment_source, action_confidence,
+                    action_updated_at, input_revision, model_or_rule_version,
+                    assessed_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (notification_id) DO UPDATE SET
+                    is_spam = EXCLUDED.is_spam,
+                    spam_confidence = EXCLUDED.spam_confidence,
+                    spam_reason = EXCLUDED.spam_reason,
+                    spam_assignment_source = EXCLUDED.spam_assignment_source,
+                    action_owner = EXCLUDED.action_owner,
+                    action_status = EXCLUDED.action_status,
+                    action_summary = EXCLUDED.action_summary,
+                    action_due_at = EXCLUDED.action_due_at,
+                    action_assignment_source = EXCLUDED.action_assignment_source,
+                    action_confidence = EXCLUDED.action_confidence,
+                    action_updated_at = EXCLUDED.action_updated_at,
+                    input_revision = EXCLUDED.input_revision,
+                    model_or_rule_version = EXCLUDED.model_or_rule_version,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (
+                    notification_id,
+                    project_id,
+                    spam.is_spam,
+                    spam.confidence,
+                    spam.reason,
+                    spam_src.value,
+                    action.action_owner,
+                    action.action_status,
+                    action.action_summary,
+                    action.action_due_at,
+                    action_src.value,
+                    action.confidence,
+                    now,
+                    input_revision,
+                    model_or_rule_version,
+                    now,
+                    now,
+                ),
+            )
+            emitted: list[EnrichmentChange] = []
+            if not spam_unchanged:
+                ch = EnrichmentChange(
+                    entity_type="Notification",
+                    entity_id=notification_id,
+                    enrichment_type="spam_assessment",
+                    revision=self._next_change_revision(cur, "Notification", notification_id),
+                    input_revision=input_revision,
+                    assignment_source=spam_src,
+                    project_id=project_id,
+                    confidence=spam.confidence,
+                    model_or_rule_version=model_or_rule_version,
+                    evidence=spam.reason,
+                    occurred_at=now,
+                )
+                self._record_change(cur, ch)
+                emitted.append(ch)
+            if not action_unchanged:
+                ch = EnrichmentChange(
+                    entity_type="Notification",
+                    entity_id=notification_id,
+                    enrichment_type="action_assessment",
+                    revision=self._next_change_revision(cur, "Notification", notification_id),
+                    input_revision=input_revision,
+                    assignment_source=action_src,
+                    project_id=project_id,
+                    confidence=action.confidence,
+                    model_or_rule_version=model_or_rule_version,
+                    evidence=action.action_summary,
+                    occurred_at=now,
+                )
+                self._record_change(cur, ch)
+                emitted.append(ch)
+            return emitted
+
+    def mark_notification_enriched(
+        self,
+        ctx: NotificationContext,
+        *,
+        status: str,
+        model_or_rule_version: str,
+        error_message: Optional[str] = None,
+    ) -> None:
+        with self._cursor() as cur:
+            self._upsert_entity_state(
+                cur,
+                entity_type="Notification",
+                entity_id=ctx.notification_id,
+                pipeline_name=NOTIFICATION_ENRICHMENT_PIPELINE,
+                project_id=ctx.project_id,
+                revision=ctx.revision,
+                source_updated_at=ctx.latest_source_updated_at
+                if status == "succeeded"
+                else None,
+                model_or_rule_version=model_or_rule_version,
+                status=status,
+                error_message=error_message,
+            )
+
     def get_stats(self) -> dict[str, Any]:
         with self._cursor() as cur:
             cur.execute(
@@ -1734,10 +2234,41 @@ class PostgresEnrichmentRepository:
                     FROM canonical.messages
                     GROUP BY conversation_id
                 ) msg_agg ON msg_agg.conversation_id = c.id
+                WHERE COALESCE(c.conversation_type, 'direct_message') = 'direct_message'
                 """,
                 (CONVERSATION_ENRICHMENT_PIPELINE,),
             )
             conv_stats = dict(cur.fetchone() or {})
+
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) AS canonical_notifications,
+                    COUNT(es.entity_id) FILTER (WHERE es.status = 'succeeded') AS enriched_notifications,
+                    COUNT(es.entity_id) FILTER (WHERE es.status = 'failed') AS failed_notifications,
+                    COUNT(*) FILTER (
+                        WHERE es.entity_id IS NULL
+                           OR COALESCE(n.revision, 1) > es.last_enriched_input_revision
+                           OR (
+                               es.last_source_updated_at IS NOT NULL
+                               AND GREATEST(
+                                   COALESCE(n.updated_at, n.created_at),
+                                   COALESCE(rc.updated_at, COALESCE(n.updated_at, n.created_at))
+                               ) > es.last_source_updated_at
+                           )
+                    ) AS pending_notifications
+                FROM canonical.notifications n
+                LEFT JOIN enrichment.entity_state es
+                  ON es.entity_type = 'Notification'
+                 AND es.entity_id = n.id
+                 AND es.pipeline_name = %s
+                LEFT JOIN canonical.conversations rc
+                  ON n.related_object_type = 'Conversation'
+                 AND rc.id = n.related_object_id
+                """,
+                (NOTIFICATION_ENRICHMENT_PIPELINE,),
+            )
+            notif_stats = dict(cur.fetchone() or {})
 
             cur.execute(
                 """
@@ -1755,6 +2286,12 @@ class PostgresEnrichmentRepository:
 
             cur.execute("SELECT COUNT(*) AS cnt FROM enrichment.conversation_intents")
             ci_cnt = int((cur.fetchone() or {}).get("cnt", 0))
+
+            cur.execute("SELECT COUNT(*) AS cnt FROM enrichment.notification_intents")
+            ni_cnt = int((cur.fetchone() or {}).get("cnt", 0))
+
+            cur.execute("SELECT COUNT(*) AS cnt FROM enrichment.notification_assessments")
+            na_cnt = int((cur.fetchone() or {}).get("cnt", 0))
 
             cur.execute(
                 """
@@ -1789,10 +2326,13 @@ class PostgresEnrichmentRepository:
 
             return {
                 "conversations": conv_stats,
+                "notifications": notif_stats,
                 "identities": id_stats,
                 "counts": {
                     "people": people_cnt,
                     "conversationIntents": ci_cnt,
+                    "notificationIntents": ni_cnt,
+                    "notificationAssessments": na_cnt,
                     "assessments": int(spam_stats.get("assessed", 0)),
                     "spamFlagged": int(spam_stats.get("spam_flagged", 0)),
                     "events": events_cnt,

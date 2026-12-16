@@ -185,8 +185,30 @@ class CaptureDirectoryIngestor:
                     "html": html_text,
                     "frames": frames,
                 }
-                if capture_meta and isinstance(capture_meta.get("conversation"), dict):
-                    payload["conversation"] = capture_meta["conversation"]
+                if capture_meta:
+                    if isinstance(capture_meta.get("conversation"), dict):
+                        payload["conversation"] = capture_meta["conversation"]
+                    if isinstance(capture_meta.get("notifications"), list):
+                        payload["notifications"] = capture_meta["notifications"]
+                    if isinstance(capture_meta.get("viewer"), dict):
+                        payload["viewer"] = capture_meta["viewer"]
+                    if isinstance(capture_meta.get("url"), str) and capture_meta["url"].strip():
+                        payload["url"] = capture_meta["url"].strip()
+                    if isinstance(capture_meta.get("captureScope"), str) and capture_meta["captureScope"].strip():
+                        payload["captureScope"] = capture_meta["captureScope"].strip()
+
+                captured_at_dt: datetime | None = None
+                if capture_meta and isinstance(capture_meta.get("capturedAt"), str):
+                    try:
+                        raw_ts = capture_meta["capturedAt"].strip().replace("Z", "+00:00")
+                        parsed_ts = datetime.fromisoformat(raw_ts)
+                        captured_at_dt = (
+                            parsed_ts
+                            if parsed_ts.tzinfo is not None
+                            else parsed_ts.replace(tzinfo=timezone.utc)
+                        )
+                    except ValueError:
+                        captured_at_dt = None
 
                 resource_type = (
                     str(capture_meta["resourceType"])
@@ -203,6 +225,11 @@ class CaptureDirectoryIngestor:
                     payload_format="captured-html",
                     payload_version="1.0",
                     payload=payload,
+                    **(
+                        {"captured_at": captured_at_dt}
+                        if captured_at_dt is not None
+                        else {}
+                    ),
                 )
 
                 with self.repository.transaction():

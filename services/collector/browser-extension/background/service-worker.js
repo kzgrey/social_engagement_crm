@@ -11,6 +11,11 @@ import {
 } from '../shared/config.js';
 import { serializePageDom } from '../shared/dom-serializer.js';
 import { serializeActiveLinkedInConversation } from '../shared/linkedin-conversation-serializer.js';
+import {
+  classifyLinkedInUrl,
+  serializeLinkedInNotificationsPage,
+  serializeLinkedInPostPage,
+} from '../shared/linkedin-notification-serializer.js';
 import { probePageContext } from '../shared/page-probe.js';
 
 function isLinkedInMessagingTabUrl(rawUrl) {
@@ -257,7 +262,7 @@ async function executeDomCapture(tabId, options = {}) {
   });
 }
 
-async function executeLinkedInConversationCapture(tabId, options = {}) {
+async function assertCapturableAndNoCaptcha(tabId, options = {}) {
   const tab = await chrome.tabs.get(tabId);
   if (!tab || !isCapturableUrl(tab.url)) {
     throw new Error('This page cannot be captured. Open an http:// or https:// page.');
@@ -269,22 +274,39 @@ async function executeLinkedInConversationCapture(tabId, options = {}) {
     );
   }
 
-  try {
-    const probeResults = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      func: probePageContext,
-    });
-    if (
-      Array.isArray(probeResults) &&
-      probeResults.some((entry) => entry?.result?.hasVisibleCaptcha)
-    ) {
-      throw new Error('Safety stop: a visible CAPTCHA iframe was detected on the page.');
-    }
-  } catch (err) {
-    if (err?.message?.startsWith('Safety stop:')) {
-      throw err;
+  let probeResults = [];
+  if (!options.skipCaptchaCheck) {
+    try {
+      probeResults = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: probePageContext,
+      });
+      if (
+        Array.isArray(probeResults) &&
+        probeResults.some((entry) => entry?.result?.hasVisibleCaptcha)
+      ) {
+        throw new Error('Safety stop: a visible CAPTCHA iframe was detected on the page.');
+      }
+    } catch (err) {
+      if (err?.message?.startsWith('Safety stop:')) {
+        throw err;
+      }
     }
   }
+  return { tab, probeResults };
+}
+
+async function resolveProjectAndSettings(options = {}) {
+  const project =
+    options.project !== undefined
+      ? normalizeProjectName(options.project)
+      : (await getProjectState()).lastProject;
+  const settings = await getSettings();
+  return { project, settings };
+}
+
+async function executeLinkedInConversationCapture(tabId, options = {}) {
+  await assertCapturableAndNoCaptcha(tabId, options);
 
   const target =
     typeof options.frameId === 'number'
@@ -317,12 +339,7 @@ async function executeLinkedInConversationCapture(tabId, options = {}) {
     throw new Error('No active LinkedIn conversation was found in the current view.');
   }
 
-  const project =
-    options.project !== undefined
-      ? normalizeProjectName(options.project)
-      : (await getProjectState()).lastProject;
-
-  const settings = await getSettings();
+  const { project, settings } = await resolveProjectAndSettings(options);
   const payload = {
     url: captured.url,
     title: captured.title,
@@ -350,6 +367,120 @@ async function executeLinkedInConversationCapture(tabId, options = {}) {
     frameCount: 0,
     messageCount: captured.conversation?.messages?.length || 0,
   });
+}
+
+async function executeLinkedInNotificationsCapture(tabId, options = {}) {
+  await assertCapturableAndNoCaptcha(tabId, options);
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: serializeLinkedInNotificationsPage,
+  });
+  const captured = Array.isArray(results) ? results[0]?.result : null;
+  if (!captured || !captured.found || typeof captured.html !== 'string') {
+    throw new Error('Could not extract LinkedIn notifications from the current page.');
+  }
+
+  const { project, settings } = await resolveProjectAndSettings(options);
+  const payload = {
+    url: captured.url,
+    title: captured.title,
+    capturedAt: captured.capturedAt,
+    doctype: captured.doctype,
+    html: captured.html,
+    characterSet: captured.characterSet,
+    contentType: captured.contentType,
+    referrer: captured.referrer,
+    captureScope: 'linkedin-notifications',
+    resourceType: 'notifications',
+    source: 'LinkedIn',
+    viewer: captured.viewer,
+    notifications: captured.notifications || [],
+    stats: captured.stats,
+    project: project || undefined,
+    tag: settings.tag || undefined,
+  };
+
+  return submitCapturePayload(payload, project, settings, {
+    url: captured.url,
+    title: captured.title,
+    capturedAt: captured.capturedAt,
+    serializedChars: captured.stats?.serializedChars,
+    elementCount: captured.stats?.elementCount,
+    frameCount: 0,
+    messageCount: 0,
+    notificationCount: captured.notifications?.length || 0,
+  });
+}
+
+async function executeLinkedInPostCapture(tabId, options = {}) {
+  await assertCapturableAndNoCaptcha(tabId, options);
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: serializeLinkedInPostPage,
+  });
+  const captured = Array.isArray(results) ? results[0]?.result : null;
+  if (!captured || !captured.found || typeof captured.html !== 'string') {
+    throw new Error(captured?.reason || 'No LinkedIn post was found in the current view.');
+  }
+
+  const { project, settings } = await resolveProjectAndSettings(options);
+  const payload = {
+    url: captured.url,
+    title: captured.title,
+    capturedAt: captured.capturedAt,
+    doctype: captured.doctype,
+    html: captured.html,
+    characterSet: captured.characterSet,
+    contentType: captured.contentType,
+    referrer: captured.referrer,
+    captureScope: 'linkedin-post',
+    resourceType: 'post',
+    source: 'LinkedIn',
+    conversation: captured.conversation,
+    stats: captured.stats,
+    project: project || undefined,
+    tag: settings.tag || undefined,
+  };
+
+  return submitCapturePayload(payload, project, settings, {
+    url: captured.url,
+    title: captured.title,
+    capturedAt: captured.capturedAt,
+    serializedChars: captured.stats?.serializedChars,
+    elementCount: captured.stats?.elementCount,
+    frameCount: 0,
+    messageCount: captured.conversation?.messages?.length || 0,
+  });
+}
+
+async function executeSmartCapture(tabId, options = {}) {
+  const { tab, probeResults } = await assertCapturableAndNoCaptcha(tabId, options);
+  const probes = Array.isArray(probeResults)
+    ? probeResults.map((entry) => entry?.result).filter(Boolean)
+    : [];
+
+  let kind = classifyLinkedInUrl(tab.url);
+  if (kind === 'linkedin-dom' || kind === 'dom') {
+    if (probes.some((p) => p.hasLinkedInNotifications)) {
+      kind = 'notifications';
+    } else if (probes.some((p) => p.hasLinkedInPost)) {
+      kind = 'post';
+    } else if (probes.some((p) => p.isLinkedIn && p.hasLinkedInConversation)) {
+      kind = 'conversation';
+    }
+  }
+
+  const forwardedOptions = { ...options, skipCaptchaCheck: true };
+  if (kind === 'conversation') {
+    return executeLinkedInConversationCapture(tabId, forwardedOptions);
+  }
+  if (kind === 'notifications') {
+    return executeLinkedInNotificationsCapture(tabId, forwardedOptions);
+  }
+  if (kind === 'post') {
+    return executeLinkedInPostCapture(tabId, forwardedOptions);
+  }
+  return executeDomCapture(tabId, forwardedOptions);
 }
 
 async function submitCapturePayload(payload, project, settings, meta) {
@@ -410,6 +541,7 @@ async function submitCapturePayload(payload, project, settings, meta) {
     elementCount: meta.elementCount,
     frameCount: bodyJson?.frameCount ?? meta.frameCount,
     messageCount: meta.messageCount || 0,
+    notificationCount: bodyJson?.notificationCount ?? meta.notificationCount ?? 0,
     captureScope: bodyJson?.captureScope || payload.captureScope || 'full-page',
     sidecarFiles: Array.isArray(bodyJson?.sidecarFiles) ? bodyJson.sidecarFiles : [],
     endpointUrl: settings.endpointUrl,
@@ -566,7 +698,7 @@ if (chrome.commands?.onCommand) {
     try {
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!activeTab?.id) return;
-      await executeLinkedInConversationCapture(activeTab.id, { requireMessagingPath: true });
+      await executeSmartCapture(activeTab.id);
     } catch (err) {
       const error = err?.message || 'Capture failed';
       await flashBadge('ERR', '#dc2626');
@@ -597,6 +729,30 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           project: message.project,
           frameId: message.frameId,
         }),
+      sendResponse
+    );
+    return true;
+  }
+
+  if (message?.type === 'CAPTURE_LINKEDIN_NOTIFICATIONS') {
+    handleCaptureMessage(
+      () => executeLinkedInNotificationsCapture(message.tabId, { project: message.project }),
+      sendResponse
+    );
+    return true;
+  }
+
+  if (message?.type === 'CAPTURE_LINKEDIN_POST') {
+    handleCaptureMessage(
+      () => executeLinkedInPostCapture(message.tabId, { project: message.project }),
+      sendResponse
+    );
+    return true;
+  }
+
+  if (message?.type === 'CAPTURE_SMART') {
+    handleCaptureMessage(
+      () => executeSmartCapture(message.tabId, { project: message.project }),
       sendResponse
     );
     return true;

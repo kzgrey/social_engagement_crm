@@ -200,6 +200,30 @@ export function probePageContext() {
     };
   }
 
+  function detectLinkedInPageFeatures() {
+    const hostname = (window.location.hostname || '').toLowerCase();
+    const isLinkedIn = hostname === 'linkedin.com' || hostname.endsWith('.linkedin.com');
+    if (!isLinkedIn) {
+      return {
+        hasLinkedInNotifications: false,
+        hasLinkedInPost: false,
+      };
+    }
+    const path = (window.location.pathname || '/').toLowerCase();
+    const search = window.location.search || '';
+    const hasLinkedInNotifications =
+      path === '/notifications' || path.startsWith('/notifications/');
+    const hasLinkedInPost =
+      /highlightedUpdateUrn=/i.test(search) ||
+      path.startsWith('/feed/update/') ||
+      path.startsWith('/posts/') ||
+      path.startsWith('/pulse/');
+    return {
+      hasLinkedInNotifications,
+      hasLinkedInPost,
+    };
+  }
+
   const roots = collectRoots();
   const selectionText = window.getSelection ? String(window.getSelection()).trim() : '';
   const hasArticle = Boolean(document.querySelector('article, main, [role="main"]'));
@@ -208,6 +232,7 @@ export function probePageContext() {
   const mediaCount = document.querySelectorAll('img, video, audio, svg').length;
   const elementCount = document.querySelectorAll('*').length;
   const linkedInInfo = detectLinkedInConversation(roots);
+  const linkedInFeatures = detectLinkedInPageFeatures();
   const captchaInfo = detectVisibleCaptcha(roots);
 
   return {
@@ -224,6 +249,7 @@ export function probePageContext() {
     hasSelection: selectionText.length > 0,
     selectionLength: selectionText.length,
     ...linkedInInfo,
+    ...linkedInFeatures,
     ...captchaInfo,
   };
 }

@@ -21,7 +21,12 @@ from kass_enricher import (
     SpamAssessmentResult,
     UnresolvedIdentity,
 )
-from kass_enricher.models import CONVERSATION_ENRICHMENT_PIPELINE
+from kass_enricher.models import (
+    CONVERSATION_ENRICHMENT_PIPELINE,
+    NOTIFICATION_ENRICHMENT_PIPELINE,
+    ActionAssessmentResult,
+    NotificationContext,
+)
 
 
 class _FakeCursor:
@@ -485,9 +490,18 @@ class EnricherTestCase(unittest.TestCase):
         conv_sql = next(
             sql for sql, _ in recorded_queries if "SELECT c.id" in sql
         )
+        self.assertIn("COALESCE(c.conversation_type, 'direct_message') = 'direct_message'", conv_sql)
         self.assertIn("es.entity_id IS NULL", conv_sql)
         self.assertIn("c.revision > es.last_enriched_input_revision", conv_sql)
         self.assertIn("msg_agg.max_msg_updated_at", conv_sql)
+
+        notifs = repo.find_notifications_needing_enrichment()
+        self.assertEqual(notifs, [])
+        notif_sql = next(
+            sql for sql, _ in recorded_queries if "SELECT n.id" in sql
+        )
+        self.assertIn("FROM canonical.notifications n", notif_sql)
+        self.assertIn("LEFT JOIN canonical.conversations rc", notif_sql)
 
         ident_sql = next(
             sql for sql, _ in recorded_queries if "FROM canonical.platform_identities pi" in sql
@@ -769,8 +783,8 @@ class EnricherTestCase(unittest.TestCase):
 
     def test_extended_taxonomy_other_review_llm_description_and_idempotent_reprocessing(self) -> None:
         repo = InMemoryEnrichmentRepository(seed_default_intents=True)
-        # Verify all 9 legacy intents + 172 extended dotted intents = 181 enabled intents
-        self.assertEqual(len(repo.intents), 182)
+        # Verify all 9 legacy intents + 176 extended dotted intents = 185 enabled intents
+        self.assertEqual(len(repo.intents), 185)
         self.assertIn("speaking_request", repo.intents)
         self.assertIn("speaking_request.keynote", repo.intents)
         self.assertIn("vendor_pitch.software_sales", repo.intents)
@@ -1393,6 +1407,153 @@ class EnricherTestCase(unittest.TestCase):
         service.run_backfill_scan(force=True)
         self.assertEqual(repo.conversation_actions["conv-act-1"]["action_owner"], "staff")
         self.assertEqual(repo.conversation_actions["conv-act-1"]["action_status"], "completed")
+
+    def test_notification_enrichment_rule_openai_human_override_and_person_isolation(self) -> None:
+        repo = InMemoryEnrichmentRepository(seed_default_intents=True)
+        t0 = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        # Actor (person) + Mentioned org must behave strictly as person vs organization in PersonResolver
+        repo.add_identity(
+            UnresolvedIdentity(
+                identity_id="ident-actor-ryan",
+                project_id="ZackKass_LinkedIn",
+                platform_id="linkedin",
+                identity_type="person",
+                vanity_name="ryan-kelly",
+                display_name="Ryan Kelly",
+                profile_url="https://www.linkedin.com/in/ryan-kelly",
+            )
+        )
+        repo.add_identity(
+            UnresolvedIdentity(
+                identity_id="ident-mention-wsj",
+                project_id="ZackKass_LinkedIn",
+                platform_id="linkedin",
+                identity_type="organization",
+                vanity_name="wall-street-journal",
+                display_name="The Wall Street Journal",
+                profile_url="https://www.linkedin.com/company/wall-street-journal",
+            )
+        )
+        nctx = NotificationContext(
+            notification_id="notif-1",
+            project_id="ZackKass_LinkedIn",
+            platform_id="linkedin",
+            recipient_identity_id="ident-zack",
+            actor_identity_id="ident-actor-ryan",
+            actor_display_name="Ryan Kelly",
+            actor_vanity_name="ryan-kelly",
+            actor_profile_url="https://www.linkedin.com/in/ryan-kelly",
+            notification_type="mention",
+            summary="Ryan Kelly mentioned you in a post. 14 reactions 1h",
+            target_url="https://www.linkedin.com/feed/update/urn:li:activity:7538981316499906560/",
+            related_object_type="Conversation",
+            related_object_id="conv-post-1",
+            related_post_content="[feed_post] Ryan Kelly: Big fan of your book, @Zack Kass — great keynote!",
+            mentioned_names=("Zack Kass", "The Wall Street Journal"),
+            revision=1,
+            updated_at=t0,
+            created_at=t0,
+        )
+        repo.add_notification(nctx)
+
+        # 1. Rule-based backfill resolves person identity ONLY (skipping organization), enriches notification, and is idempotent
+        rule_service = EnricherService(repo)
+        rule_summary = rule_service.run_backfill_scan()
+        self.assertEqual(rule_summary.identities_found, 1)
+        self.assertEqual(rule_summary.identities_resolved, 1)
+        self.assertEqual(len(repo.people), 1)
+        self.assertEqual(next(iter(repo.people.values())).name, "Ryan Kelly")
+        self.assertEqual(rule_summary.notifications_found, 1)
+        self.assertEqual(rule_summary.notifications_enriched, 1)
+        self.assertEqual(
+            {ni.intent_id for ni in repo.notification_intents["notif-1"]},
+            {"speaking_request", "fan_mail", "social_engagement.post_mention"},
+        )
+        self.assertEqual(
+            repo.entity_state[("Notification", "notif-1", NOTIFICATION_ENRICHMENT_PIPELINE)]["status"],
+            "succeeded",
+        )
+        self.assertEqual(rule_service.run_backfill_scan().notifications_found, 0)
+
+        # 2. When linked post content updates later, backfill auto-detects and re-enriches via OpenAI (including other_review llm_description)
+        nctx.related_conversation_updated_at = t0 + timedelta(minutes=10)
+        ai_calls: list[str] = []
+
+        def ai_handler(request: httpx.Request) -> httpx.Response:
+            ai_calls.append(request.url.path)
+            content = json.dumps(
+                {
+                    "intents": [
+                        {
+                            "intent_id": "fan_mail.reader_feedback",
+                            "confidence": 0.93,
+                            "evidence": "Big fan of your book",
+                            "llm_description": None,
+                        },
+                        {
+                            "intent_id": "other_review.unclassified",
+                            "confidence": 0.62,
+                            "evidence": "Public WSJ tag alongside book praise",
+                            "llm_description": "Press-adjacent reader shoutout tagging both Zack and WSJ.",
+                        },
+                    ],
+                    "spam": {"is_spam": False, "confidence": 0.95, "reason": "Authentic reader mention"},
+                    "events": [],
+                    "action": {
+                        "owner": "owner",
+                        "status": "awaiting_our_reply",
+                        "summary": "Like or leave a thank-you comment on Ryan's post.",
+                        "evidence_message_index": None,
+                        "due_at_iso": None,
+                        "confidence": 0.88,
+                    },
+                    "reply": {"draft_text": "Thanks so much, Ryan!", "rationale": "Warm acknowledgment"},
+                }
+            )
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        ai_client = httpx.Client(transport=httpx.MockTransport(ai_handler))
+        ai_service = EnricherService(
+            repo,
+            openai_analyzer=OpenAIConversationAnalyzer(
+                OpenAIConfig(api_key="test-key", model="gpt-6-luna"),
+                client=ai_client,
+            ),
+        )
+        ai_summary = ai_service.run_backfill_scan()
+        self.assertEqual(len(ai_calls), 1)
+        self.assertEqual(ai_summary.notifications_enriched, 1)
+        intents_by_id = {ni.intent_id: ni for ni in repo.notification_intents["notif-1"]}
+        self.assertEqual(set(intents_by_id), {"fan_mail.reader_feedback", "other_review.unclassified"})
+        self.assertEqual(
+            intents_by_id["other_review.unclassified"].llm_description,
+            "Press-adjacent reader shoutout tagging both Zack and WSJ.",
+        )
+        self.assertEqual(repo.notification_assessments["notif-1"].action_owner, "owner")
+        self.assertFalse(repo.notification_assessments["notif-1"].is_spam)
+
+        # 3. Human spam override & intent override survive subsequent AI --force runs
+        repo.record_notification_assessment(
+            notification_id="notif-1",
+            project_id="ZackKass_LinkedIn",
+            input_revision=1,
+            spam=SpamAssessmentResult(is_spam=True, confidence=1.0, reason="Staff marked promotional"),
+            action=ActionAssessmentResult(
+                action_owner="none", action_status="no_action", action_summary="Marked spam by staff"
+            ),
+            source=AssignmentSource.HUMAN,
+            model_or_rule_version="human",
+        )
+        repo.assign_notification_intent(
+            notification_id="notif-1",
+            intent_id="testimonial.book_review",
+            source=AssignmentSource.HUMAN,
+            input_revision=1,
+            project_id="ZackKass_LinkedIn",
+        )
+        ai_service.run_backfill_scan(force=True)
+        self.assertTrue(repo.notification_assessments["notif-1"].is_spam)
+        self.assertIn("testimonial.book_review", {ni.intent_id for ni in repo.notification_intents["notif-1"]})
 
 
 if __name__ == "__main__":

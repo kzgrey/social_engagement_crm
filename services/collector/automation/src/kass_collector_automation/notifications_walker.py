@@ -6,11 +6,19 @@ import re
 import time
 from typing import Callable, Optional, Protocol
 
+from kass_canonical import SyncCheckpoint
+from kass_collector_automation.checkpoint import CheckpointStore, InMemoryCheckpointStore
 from kass_collector_automation.mouse import (
     InputBackend,
     ScreenRect,
     pick_random_screen_point,
     pick_safe_target_point,
+)
+from kass_collector_automation.receiver_client import (
+    CaptureReceipt,
+    KnownCaptures,
+    ReceiverClient,
+    wait_for_new_capture,
 )
 from kass_collector_automation.windows_chrome_uia import (
     FilterControl,
@@ -18,9 +26,11 @@ from kass_collector_automation.windows_chrome_uia import (
     NotificationSnapshot,
     PostExpansionSnapshot,
     classify_linkedin_page,
+    extract_thread_id_from_url,
     is_linkedin_notifications_url,
     match_notification_filter_label,
 )
+from kass_contracts import extract_linkedin_activity_urn
 
 
 DEFAULT_NOTIFICATIONS_URL = "https://www.linkedin.com/notifications/"
@@ -79,6 +89,12 @@ class NotificationWalkConfig:
     scroll_ticks_per_attempt: int = -4
     wander_probability: float = 0.20
     force_navigate: bool = False
+    capture_enabled: bool = True
+    capture_hotkey: str = "ctrl+shift+y"
+    capture_timeout_s: float = 10.0
+    skip_known: bool = True
+    seen_streak_limit: int = 0
+    project: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -88,24 +104,35 @@ class VisitedNotification:
     destination_url: Optional[str]
     destination_kind: str
     expansions_clicked: int
+    capture_filename: Optional[str] = None
+    capture_scope: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class NotificationWalkSummary:
     visited_count: int
     expanded_count: int
-    visited: tuple[VisitedNotification, ...]
-    stopped_reason: str
+    visited: tuple[VisitedNotification, ...] = ()
+    stopped_reason: str = ""
+    captured_count: int = 0
+    list_captured_count: int = 0
+    skipped_known_count: int = 0
 
 
 class LinkedInNotificationWalker:
-    """Drives Chrome purely via OS mouse & keyboard to open LinkedIn notifications, expand posts, and return."""
+    """Drives Chrome purely via OS mouse & keyboard to open LinkedIn notifications, expand posts, capture, and return."""
+
+    PLATFORM_CONNECTION_ID = "linkedin-browser"
+    RESOURCE_TYPE = "notifications"
+    SCOPE_KEY = "linkedin-notifications-feed"
 
     def __init__(
         self,
         *,
         ui: NotificationUIBackend,
         input_backend: InputBackend,
+        receiver: ReceiverClient | None = None,
+        checkpoint_store: CheckpointStore | None = None,
         config: NotificationWalkConfig | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
@@ -113,10 +140,60 @@ class LinkedInNotificationWalker:
     ) -> None:
         self.ui = ui
         self.input_backend = input_backend
+        self.receiver = receiver
+        self.checkpoint_store = checkpoint_store or InMemoryCheckpointStore()
         self.config = config or NotificationWalkConfig()
         self.sleep = sleep_fn
         self.monotonic = monotonic_fn
         self.rng = rng or random.Random()
+
+    def _scope_key(self) -> str:
+        flt = (self.config.notification_filter or "default").strip().lower() or "default"
+        return f"{self.SCOPE_KEY}:{flt}"
+
+    def _load_checkpoint_fps(self) -> list[str]:
+        cp = self.checkpoint_store.get(
+            self.PLATFORM_CONNECTION_ID,
+            self.RESOURCE_TYPE,
+            self._scope_key(),
+        )
+        if not cp or not isinstance(cp.checkpoint_data, dict):
+            return []
+        raw = cp.checkpoint_data.get("seen_notification_fps") or []
+        return [str(fp) for fp in raw if isinstance(fp, str) and fp]
+
+    def _save_checkpoint_fps(self, seen_fps: list[str], *, last_capture_id: Optional[str]) -> None:
+        self.checkpoint_store.save(
+            SyncCheckpoint(
+                platform_connection_id=self.PLATFORM_CONNECTION_ID,
+                resource_type=self.RESOURCE_TYPE,
+                scope_key=self._scope_key(),
+                checkpoint_data={
+                    "seen_notification_fps": seen_fps[-1500:],
+                    "last_capture_id": last_capture_id,
+                },
+            )
+        )
+
+    def _trigger_capture_and_wait(self, *, label: str, log: Callable[[str], None]) -> Optional[CaptureReceipt]:
+        if self.receiver is None or not self.config.capture_enabled:
+            return None
+        prev_receipt = self.receiver.get_latest_capture()
+        prev_id = prev_receipt.capture_id if prev_receipt is not None else None
+        log(f"    Triggering {self.config.capture_hotkey} for {label}...")
+        self.input_backend.press_hotkey(self.config.capture_hotkey)
+        receipt = wait_for_new_capture(
+            self.receiver,
+            prev_id,
+            timeout_s=self.config.capture_timeout_s,
+            sleep_fn=self.sleep,
+            monotonic_fn=self.monotonic,
+        )
+        log(
+            f"    Saved {receipt.filename} (scope={receipt.capture_scope}, "
+            f"msgs={receipt.message_count}, notifs={receipt.notification_count})"
+        )
+        return receipt
 
     def _inspect_notifications_resilient(
         self, *, require_linkedin_host: bool = True, retries: int = 3
@@ -294,16 +371,33 @@ class LinkedInNotificationWalker:
         snap = self._ensure_on_notifications(log=log)
         if snap.safety_stop_reason:
             log(f"Safety stop ({snap.safety_stop_reason}): {snap.safety_stop_detail or 'aborted'}")
-            return NotificationWalkSummary(0, 0, (), snap.safety_stop_reason)
+            return NotificationWalkSummary(0, 0, stopped_reason=snap.safety_stop_reason)
 
         snap = self._apply_filter_if_requested(snap, log=log)
         if snap.safety_stop_reason:
             log(f"Safety stop ({snap.safety_stop_reason}): {snap.safety_stop_detail or 'aborted'}")
-            return NotificationWalkSummary(0, 0, (), snap.safety_stop_reason)
+            return NotificationWalkSummary(0, 0, stopped_reason=snap.safety_stop_reason)
 
-        visited_records: list[VisitedNotification] = []
+        known = KnownCaptures(thread_ids=frozenset(), titles=frozenset())
+        if self.receiver is not None and self.config.skip_known:
+            try:
+                known = self.receiver.get_known_captures(project=self.config.project)
+            except Exception:
+                pass
+        known_activity_urns = set(known.activity_urns)
+        known_thread_ids = set(known.thread_ids)
+
+        checkpoint_fps = self._load_checkpoint_fps() if self.config.skip_known else []
+        checkpoint_fp_set = set(checkpoint_fps)
         seen_fps: set[str] = set()
+        captured_list_sigs: set[tuple[str, ...]] = set()
+        visited_records: list[VisitedNotification] = []
         total_expanded = 0
+        captured_count = 0
+        list_captured_count = 0
+        skipped_known_count = 0
+        known_streak = 0
+        last_capture_id: Optional[str] = None
         scroll_count = 0
         stagnant_scrolls = 0
         last_tail_sig: tuple[str, ...] = ()
@@ -328,14 +422,48 @@ class LinkedInNotificationWalker:
                 break
 
             item_fps = [normalize_notification_fingerprint(item.title) for item in snap.items]
+            list_sig = tuple(fp for fp in item_fps if fp)
+            if (
+                list_sig
+                and list_sig not in captured_list_sigs
+                and self.receiver is not None
+                and self.config.capture_enabled
+            ):
+                list_receipt = self._trigger_capture_and_wait(
+                    label=f"notifications list ({len(snap.items)} item(s))",
+                    log=log,
+                )
+                captured_list_sigs.add(list_sig)
+                if list_receipt is not None:
+                    list_captured_count += 1
+                    captured_count += 1
+                    last_capture_id = list_receipt.capture_id
+
             next_pair: Optional[tuple[NotificationItem, str]] = None
+            stopped_on_streak = False
             for item, fp in zip(snap.items, item_fps):
                 if not fp or fp in seen_fps:
                     continue
                 if self.config.mentions_only and not item.is_mention_hint:
                     seen_fps.add(fp)
                     continue
+                if self.config.skip_known and fp in checkpoint_fp_set:
+                    seen_fps.add(fp)
+                    skipped_known_count += 1
+                    known_streak += 1
+                    log(f"  [skip] Previously captured notification '{item.title[:58]}'")
+                    if self.config.seen_streak_limit > 0 and known_streak >= self.config.seen_streak_limit:
+                        stopped_on_streak = True
+                        stopped_reason = "seen_streak_limit"
+                        log(
+                            f"Stopping notifications walk after {known_streak} consecutive known notifications."
+                        )
+                        break
+                    continue
                 next_pair = (item, fp)
+                break
+
+            if stopped_on_streak:
                 break
 
             if next_pair is None:
@@ -396,26 +524,71 @@ class LinkedInNotificationWalker:
             dest_kind = dest_snap.page_kind or classify_linkedin_page(dest_url)
             log(f"  Opened destination ({dest_kind}): {dest_url or '<unknown URL>'}")
 
-            expansions_clicked = 0
-            if dest_kind in {"post", "other"}:
-                expansions_clicked, expand_stop, expand_detail = self._expand_post_contents(log=log)
-                total_expanded += expansions_clicked
-                if expand_stop:
-                    log(f"Safety stop ({expand_stop}): {expand_detail or 'aborted'}")
-                    stopped_reason = expand_stop
-                    break
-                if expansions_clicked == 0 and dest_kind == "post":
-                    log("    Post already fully expanded (no 'see more'/'…more' controls visible).")
-
-            visited_records.append(
-                VisitedNotification(
-                    index=step_num,
-                    title=item.title,
-                    destination_url=dest_url,
-                    destination_kind=dest_kind,
-                    expansions_clicked=expansions_clicked,
+            dest_activity_urn = extract_linkedin_activity_urn(dest_url)
+            dest_thread_id = extract_thread_id_from_url(dest_url)
+            already_known_dest = bool(
+                self.config.skip_known
+                and (
+                    (dest_activity_urn and dest_activity_urn in known_activity_urns)
+                    or (dest_thread_id and dest_thread_id in known_thread_ids)
                 )
             )
+
+            expansions_clicked = 0
+            dest_receipt: Optional[CaptureReceipt] = None
+            if already_known_dest:
+                known_streak += 1
+                skipped_known_count += 1
+                log(
+                    f"    [skip] Destination already captured "
+                    f"({dest_activity_urn or dest_thread_id}); skipping capture."
+                )
+            else:
+                known_streak = 0
+                if dest_kind in {"post", "other"}:
+                    expansions_clicked, expand_stop, expand_detail = self._expand_post_contents(log=log)
+                    total_expanded += expansions_clicked
+                    if expand_stop:
+                        log(f"Safety stop ({expand_stop}): {expand_detail or 'aborted'}")
+                        stopped_reason = expand_stop
+                        break
+                    if expansions_clicked == 0 and dest_kind == "post":
+                        log("    Post already fully expanded (no 'see more'/'…more' controls visible).")
+
+                if self.receiver is not None and self.config.capture_enabled:
+                    dest_receipt = self._trigger_capture_and_wait(
+                        label=f"destination {dest_kind} ({item.title[:36]})",
+                        log=log,
+                    )
+                    if dest_receipt is not None:
+                        captured_count += 1
+                        last_capture_id = dest_receipt.capture_id
+                        if dest_receipt.activity_urn:
+                            known_activity_urns.add(dest_receipt.activity_urn)
+                        if dest_receipt.thread_id:
+                            known_thread_ids.add(dest_receipt.thread_id)
+                if dest_activity_urn:
+                    known_activity_urns.add(dest_activity_urn)
+                if dest_thread_id:
+                    known_thread_ids.add(dest_thread_id)
+
+            if fp not in checkpoint_fp_set:
+                checkpoint_fp_set.add(fp)
+                checkpoint_fps.append(fp)
+                self._save_checkpoint_fps(checkpoint_fps, last_capture_id=last_capture_id)
+
+            if not already_known_dest:
+                visited_records.append(
+                    VisitedNotification(
+                        index=len(visited_records) + 1,
+                        title=item.title,
+                        destination_url=dest_url,
+                        destination_kind=dest_kind,
+                        expansions_clicked=expansions_clicked,
+                        capture_filename=dest_receipt.filename if dest_receipt else None,
+                        capture_scope=dest_receipt.capture_scope if dest_receipt else None,
+                    )
+                )
 
             post_dwell = self.rng.uniform(self.config.post_dwell_min_s, self.config.post_dwell_max_s)
             if post_dwell > 0:
@@ -428,6 +601,13 @@ class LinkedInNotificationWalker:
                 break
             snap = self._apply_filter_if_requested(snap, log=log)
 
+            if already_known_dest and self.config.seen_streak_limit > 0 and known_streak >= self.config.seen_streak_limit:
+                stopped_reason = "seen_streak_limit"
+                log(
+                    f"Stopping notifications walk after {known_streak} consecutive known notifications."
+                )
+                break
+
             if len(visited_records) >= self.config.max_notifications:
                 stopped_reason = "max_notifications_reached"
                 break
@@ -439,6 +619,9 @@ class LinkedInNotificationWalker:
         return NotificationWalkSummary(
             visited_count=len(visited_records),
             expanded_count=total_expanded,
+            captured_count=captured_count,
+            list_captured_count=list_captured_count,
+            skipped_known_count=skipped_known_count,
             visited=tuple(visited_records),
             stopped_reason=stopped_reason,
         )

@@ -10,6 +10,7 @@ from kass_enricher.models import (
     VALID_ACTION_STATUSES,
     ActionAssessmentResult,
     ConversationContext,
+    NotificationContext,
     SpamAssessmentResult,
 )
 
@@ -52,34 +53,12 @@ class ActionClassifier:
         last_dir = determine_last_message_direction(ctx)
 
         if ai_action is not None:
-            owner = ai_action.action_owner
-            status = ai_action.action_status
-            if owner not in VALID_ACTION_OWNERS:
-                owner = "none"
-            if status not in VALID_ACTION_STATUSES:
-                status = "no_action"
-
-            # Consistency guard: unsolicited spam with no owner reply requires no action.
-            if spam.is_spam and last_dir != "outbound":
-                owner = "none"
-                status = "no_action"
-
-            evidence_msg_id = ai_action.action_evidence_message_id
-            if not evidence_msg_id and ctx.messages:
-                evidence_msg_id = ctx.messages[-1].id
-
-            return ActionClassificationOutput(
-                action=ActionAssessmentResult(
-                    action_owner=owner,
-                    action_status=status,
-                    action_summary=ai_action.action_summary,
-                    action_evidence_message_id=evidence_msg_id,
-                    action_due_at=ai_action.action_due_at,
-                    last_message_direction=last_dir,
-                    confidence=ai_action.confidence,
-                ),
-                assignment_source=AssignmentSource.AI,
-                model_or_rule_version=f"openai:{ai_model}" if ai_model else "openai",
+            return self._finalize_ai_action(
+                ai_action=ai_action,
+                ai_model=ai_model,
+                spam=spam,
+                last_dir=last_dir,
+                default_evidence_id=ctx.messages[-1].id if ctx.messages else None,
             )
 
         if spam.is_spam and last_dir != "outbound":
@@ -122,6 +101,89 @@ class ActionClassifier:
                 action_summary=summary,
                 action_evidence_message_id=last_msg.id if last_msg else None,
                 last_message_direction=last_dir,
+                confidence=0.65,
+            ),
+            assignment_source=AssignmentSource.RULE,
+            model_or_rule_version=ACTION_CLASSIFIER_VERSION,
+        )
+
+    @staticmethod
+    def _finalize_ai_action(
+        *,
+        ai_action: ActionAssessmentResult,
+        ai_model: Optional[str],
+        spam: SpamAssessmentResult,
+        last_dir: str,
+        default_evidence_id: Optional[str],
+    ) -> ActionClassificationOutput:
+        owner = ai_action.action_owner if ai_action.action_owner in VALID_ACTION_OWNERS else "none"
+        status = ai_action.action_status if ai_action.action_status in VALID_ACTION_STATUSES else "no_action"
+        if spam.is_spam and last_dir != "outbound":
+            owner = "none"
+            status = "no_action"
+        evidence_msg_id = ai_action.action_evidence_message_id or default_evidence_id
+        return ActionClassificationOutput(
+            action=ActionAssessmentResult(
+                action_owner=owner,
+                action_status=status,
+                action_summary=ai_action.action_summary,
+                action_evidence_message_id=evidence_msg_id,
+                action_due_at=ai_action.action_due_at,
+                last_message_direction=last_dir,
+                confidence=ai_action.confidence,
+            ),
+            assignment_source=AssignmentSource.AI,
+            model_or_rule_version=f"openai:{ai_model}" if ai_model else "openai",
+        )
+
+    def classify_notification(
+        self,
+        ctx: NotificationContext,
+        *,
+        spam: SpamAssessmentResult,
+        ai_action: Optional[ActionAssessmentResult] = None,
+        ai_model: Optional[str] = None,
+    ) -> ActionClassificationOutput:
+        if ai_action is not None:
+            return self._finalize_ai_action(
+                ai_action=ai_action,
+                ai_model=ai_model,
+                spam=spam,
+                last_dir="inbound",
+                default_evidence_id=None,
+            )
+        if spam.is_spam:
+            return ActionClassificationOutput(
+                action=ActionAssessmentResult(
+                    action_owner="none",
+                    action_status="no_action",
+                    action_summary="Spam / promotional mention; no action required.",
+                    last_message_direction="inbound",
+                    confidence=0.8,
+                ),
+                assignment_source=AssignmentSource.RULE,
+                model_or_rule_version=ACTION_CLASSIFIER_VERSION,
+            )
+        combined_text = f"{ctx.summary or ''}\n{ctx.related_post_content or ''}"
+        has_question = "?" in combined_text
+        if ctx.notification_type == "mention" or has_question:
+            owner = "owner"
+            status = "awaiting_our_reply"
+            summary = (
+                "Question raised in notification/post; consider engaging."
+                if has_question
+                else "Owner @mentioned in LinkedIn post; review for engagement."
+            )
+        else:
+            owner = "none"
+            status = "no_action"
+            summary = None
+        return ActionClassificationOutput(
+            action=ActionAssessmentResult(
+                action_owner=owner,
+                action_status=status,
+                action_summary=summary,
+                last_message_direction="inbound",
                 confidence=0.65,
             ),
             assignment_source=AssignmentSource.RULE,

@@ -36,8 +36,8 @@ LinkedIn Messaging loads an embedded `interop-iframe` that runs Google reCAPTCHA
 ### How Each Component Cooperates
 
 1. **Silent Extension Shortcut (`chrome.commands`)**
-   - [`manifest.json`](../browser-extension/manifest.json) defines the `capture-linkedin-conversation` command (default `Ctrl+Shift+Y` on Windows/Linux, `Command+Shift+Y` on macOS).
-   - [`service-worker.js`](../browser-extension/background/service-worker.js) handles `chrome.commands.onCommand` by calling `executeLinkedInConversationCapture(activeTab.id)` directly and flashing the toolbar badge (`OK` / `ERR`), **without injecting any confirmation toast into the LinkedIn webpage DOM**.
+   - [`manifest.json`](../browser-extension/manifest.json) defines the single smart-capture command `capture-linkedin-conversation` (default `Ctrl+Shift+Y` on Windows/Linux, `Command+Shift+Y` on macOS).
+   - [`service-worker.js`](../browser-extension/background/service-worker.js) handles `chrome.commands.onCommand` by calling `executeSmartCapture(activeTab.id)`, which dynamically selects scoped conversation capture (`/messaging/...`), notification extraction (`/notifications/...`), highlighted post & `@mentions` capture (`/feed/foryou/?highlightedUpdateUrn=...`, `/feed/update/`, `/posts/`, `/pulse/`), or full-page DOM fallback based on URL and DOM probe results, flashing the toolbar badge (`OK` / `ERR`) **without injecting any confirmation toast into the page DOM**.
 2. **UI Discovery via Windows UI Automation (`WindowsChromeMessagingUIA`)**
    - Attaches to the live `Chrome_WidgetWin_1` window (skipping DevTools windows) and walks its `DocumentControl` accessibility tree.
    - Identifies visible conversation rows by LinkedIn's accessibility text marker (`. Press return to go to conversation details`), identifies the currently active thread via `. Active conversation`, and records DPI-aware physical `ScreenRect` coordinates plus the combined sidebar `list_rect`.
@@ -181,14 +181,15 @@ All CLI flags (`kass-walk-linkedin --help`):
 | `--skip-known-threads` | `false` | Also skip threads whose URL ID is already known in `GET /captures/known` or checkpoint |
 | `--dry-run` | `false` | Inspect Chrome UIA tree and print visible rows, discovered filters, and target coordinates without input |
 
-## Walking LinkedIn Notifications (Iteration 1)
+## Walking & Capturing LinkedIn Notifications
 
 Use `.\scripts\walk-linkedin-notifications.ps1` (`kass-walk-notifications`) to drive Chrome via OS-level keyboard & mouse input only through `https://www.linkedin.com/notifications/`:
 
-1. Focuses Chrome, navigates to `/notifications/` via `Ctrl+L` + Win32 Unicode typing + `Enter` (if not already there), and optionally clicks a filter pill (`--filter Mentions`).
-2. Inspects notification cards via read-only UIA, selects the next unvisited item inside the safe notification body target box, and clicks it with humanized Bezier mouse movement.
-3. On LinkedIn posts (`/feed/update/`, `/posts/`, `/pulse/`), detects truncated `"…more"` / `"see more"` buttons and clicks them to expand the full post content (also gently scrolling to reveal below-the-fold expansion controls).
-4. Presses `Alt+Left` (falling back to Omnibox navigation if needed) to return to `/notifications/`, skips already-visited items even after unread-to-read state changes, scrolls down when needed, and repeats.
+1. Focuses Chrome, navigates to `/notifications/` via `Ctrl+L` + Win32 Unicode typing + `Enter` (if not already there), optionally clicks a filter pill (`--filter Mentions`), and loads known captures (`GET /captures/known`) + local notification checkpoints (`~/.kass-collector/notifications-checkpoint.json`).
+2. Triggers `Ctrl+Shift+Y` once per distinct `/notifications/` viewport to capture visible notification summaries and target URLs without re-capturing on `Alt+Left` return.
+3. Inspects notification cards via read-only UIA, skips previously captured cards/destinations (unless `--no-skip-known`), selects the next unvisited item inside the safe notification body target box, and clicks it with humanized Bezier mouse movement.
+4. On LinkedIn posts (`/feed/foryou/?highlightedUpdateUrn=...`, `/feed/update/`, `/posts/`, `/pulse/`), detects truncated `"…more"` / `"see more"` buttons, expands the full post content, triggers `Ctrl+Shift+Y` to capture the scoped post/comments/`@mentions` (keeping `@mentions` separate from `conversation_participants`), and waits for receiver confirmation.
+5. Presses `Alt+Left` (falling back to Omnibox navigation if needed) to return to `/notifications/`, updates the local checkpoint, scrolls down when needed, and repeats (stopping early when `--seen-streak-limit N` is reached).
 
 Dry-run on Windows first to verify notification card coordinates and visible filter pills:
 
@@ -196,7 +197,7 @@ Dry-run on Windows first to verify notification card coordinates and visible fil
 .\scripts\walk-linkedin-notifications.ps1 --dry-run
 ```
 
-Then run Iteration 1 across Mentions (or all notifications):
+Then capture Mentions (or all notifications; add `--no-capture` for dry navigation without extension capture):
 
 ```powershell
 .\scripts\walk-linkedin-notifications.ps1 --filter Mentions --max-notifications 10

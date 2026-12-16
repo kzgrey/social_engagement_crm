@@ -441,7 +441,7 @@ def fetch_conversations_for_one_liners(
     limit: Optional[int] = 0,
 ) -> list[ConversationOneLinerInput]:
     """Load canonical conversations + schema enrichment context from PostgreSQL."""
-    filters = ["1=1"]
+    filters = ["COALESCE(c.conversation_type, 'direct_message') = 'direct_message'"]
     params: list[Any] = []
     if project_id:
         filters.append("c.project_id = %s")

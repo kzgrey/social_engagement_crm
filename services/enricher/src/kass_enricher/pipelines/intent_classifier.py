@@ -9,6 +9,7 @@ from kass_enricher.models import (
     ConversationContext,
     IntentClassificationResult,
     IntentMatch,
+    NotificationContext,
     SpamAssessmentResult,
 )
 from kass_enricher.openai_client import OpenAIConversationAnalysis
@@ -90,7 +91,7 @@ _INTENT_PATTERNS: tuple[tuple[str, tuple[str, ...], float], ...] = (
     (
         "fan_mail",
         (
-            r"\bhuge\s+fan\b",
+            r"\b(?:big|huge)\s+fan\b",
             r"\blove\s+your\s+(?:work|book|talks?|content)\b",
             r"\binspired\s+by\b",
             r"\bthank\s+you\s+(?:so\s+much|for\s+sharing)\b",
@@ -111,6 +112,24 @@ _INTENT_PATTERNS: tuple[tuple[str, tuple[str, ...], float], ...] = (
     ),
 )
 
+_NOTIFICATION_INTENT_PATTERNS: tuple[tuple[str, tuple[str, ...], float], ...] = (
+    (
+        "social_engagement.comment_mention",
+        (r"\bmentioned you in a comment\b", r"\btagged you in a comment\b"),
+        0.86,
+    ),
+    (
+        "social_engagement.content_share",
+        (r"\breposted\b", r"\bshared your (?:post|article|book|video)\b", r"\brecommended reading\b"),
+        0.82,
+    ),
+    (
+        "social_engagement.post_mention",
+        (r"\bmentioned you in a post\b", r"\btagged you in a post\b"),
+        0.78,
+    ),
+)
+
 _SPAM_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"\bguarantee(?:d)?\s+(?:roi|leads|appointments|meetings)\b", "Promised lead/ROI outreach template"),
     (r"\bbook\s+a\s+(?:quick\s+)?\d{1,2}[\s-]?min(?:ute)?\s+call\b", "Cold calendar pitch"),
@@ -124,30 +143,23 @@ _SPAM_PATTERNS: tuple[tuple[str, str], ...] = (
 
 
 class IntentClassifier:
-    """Classifies conversation intents and evaluates spam as an orthogonal meta-assessment."""
+    """Classifies conversation and notification intents and evaluates spam as an orthogonal meta-assessment."""
 
-    def classify(
+    def _classify_rules(
         self,
-        ctx: ConversationContext,
+        text: str,
         enabled_intents: list[Intent],
         *,
-        ai_analysis: Optional[OpenAIConversationAnalysis] = None,
+        extra_patterns: tuple[tuple[str, tuple[str, ...], float], ...] = (),
+        fallback_label: str = "conversation",
     ) -> IntentClassificationResult:
-        if ai_analysis is not None:
-            return IntentClassificationResult(
-                intents=ai_analysis.intents,
-                spam=ai_analysis.spam,
-                assignment_source=AssignmentSource.AI,
-                model_or_rule_version=f"openai:{ai_analysis.model}",
-            )
-
         enabled_ids = {intent.id for intent in enabled_intents}
-        transcript = ctx.format_transcript()
-        lowered = transcript.lower()
+        lowered = text.lower()
 
         matched: list[IntentMatch] = []
-        for intent_id, patterns, base_conf in _INTENT_PATTERNS:
-            if intent_id not in enabled_ids:
+        seen_ids: set[str] = set()
+        for intent_id, patterns, base_conf in (*_INTENT_PATTERNS, *extra_patterns):
+            if intent_id not in enabled_ids or intent_id in seen_ids:
                 continue
             hits: list[str] = []
             for pattern in patterns:
@@ -155,6 +167,7 @@ class IntentClassifier:
                 if m:
                     hits.append(m.group(0))
             if hits:
+                seen_ids.add(intent_id)
                 conf = min(0.95, base_conf + 0.03 * (len(hits) - 1))
                 matched.append(
                     IntentMatch(
@@ -171,16 +184,16 @@ class IntentClassifier:
                 else ("other_review" if "other_review" in enabled_ids else None)
             )
             if fallback_id is not None:
-                preview = " ".join(transcript.split())[:180].strip()
+                preview = " ".join(text.split())[:180].strip()
                 matched.append(
                     IntentMatch(
                         intent_id=fallback_id,
                         confidence=0.5,
                         evidence="No specific topical rule matched; queued for review.",
                         llm_description=(
-                            f"Rule fallback could not classify conversation ({preview})"
+                            f"Rule fallback could not classify {fallback_label} ({preview})"
                             if preview
-                            else "Rule fallback could not classify empty conversation; queued for review."
+                            else f"Rule fallback could not classify empty {fallback_label}; queued for review."
                         ),
                     )
                 )
@@ -209,4 +222,45 @@ class IntentClassifier:
             spam=spam_result,
             assignment_source=AssignmentSource.RULE,
             model_or_rule_version=RULE_MODEL_VERSION,
+        )
+
+    def classify(
+        self,
+        ctx: ConversationContext,
+        enabled_intents: list[Intent],
+        *,
+        ai_analysis: Optional[OpenAIConversationAnalysis] = None,
+    ) -> IntentClassificationResult:
+        if ai_analysis is not None:
+            return IntentClassificationResult(
+                intents=ai_analysis.intents,
+                spam=ai_analysis.spam,
+                assignment_source=AssignmentSource.AI,
+                model_or_rule_version=f"openai:{ai_analysis.model}",
+            )
+        return self._classify_rules(
+            ctx.format_transcript(),
+            enabled_intents,
+            fallback_label="conversation",
+        )
+
+    def classify_notification(
+        self,
+        ctx: NotificationContext,
+        enabled_intents: list[Intent],
+        *,
+        ai_analysis: Optional[OpenAIConversationAnalysis] = None,
+    ) -> IntentClassificationResult:
+        if ai_analysis is not None:
+            return IntentClassificationResult(
+                intents=ai_analysis.intents,
+                spam=ai_analysis.spam,
+                assignment_source=AssignmentSource.AI,
+                model_or_rule_version=f"openai:{ai_analysis.model}",
+            )
+        return self._classify_rules(
+            ctx.format_context(),
+            enabled_intents,
+            extra_patterns=_NOTIFICATION_INTENT_PATTERNS,
+            fallback_label="notification",
         )

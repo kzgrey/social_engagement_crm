@@ -15,7 +15,12 @@ from kass_collector_automation.mouse import (
     pick_random_screen_point,
     pick_safe_target_point,
 )
-from kass_collector_automation.receiver_client import CaptureReceipt, KnownCaptures, ReceiverClient
+from kass_collector_automation.receiver_client import (
+    CaptureReceipt,
+    KnownCaptures,
+    ReceiverClient,
+    wait_for_new_capture,
+)
 from kass_collector_automation.windows_chrome_uia import (
     ConversationRow,
     FilterControl,
@@ -132,14 +137,12 @@ class LinkedInConversationWalker:
         self.rng = rng or random.Random()
 
     def _wait_for_new_capture(self, previous_id: Optional[str]) -> CaptureReceipt:
-        deadline = self.monotonic() + self.config.capture_timeout_s
-        while self.monotonic() < deadline:
-            latest = self.receiver.get_latest_capture()
-            if latest is not None and latest.capture_id and latest.capture_id != previous_id:
-                return latest
-            self.sleep(0.25)
-        raise TimeoutError(
-            f"Timed out after {self.config.capture_timeout_s:.1f}s waiting for receiver capture confirmation."
+        return wait_for_new_capture(
+            self.receiver,
+            previous_id,
+            timeout_s=self.config.capture_timeout_s,
+            sleep_fn=self.sleep,
+            monotonic_fn=self.monotonic,
         )
 
     def _find_next_row(self, previous_active_title: str) -> Optional[ConversationRow]:

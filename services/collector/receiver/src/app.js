@@ -241,6 +241,11 @@ function parseCapturePayload(rawBody, contentTypeHeader) {
       parsed.conversation && typeof parsed.conversation === 'object' && !Array.isArray(parsed.conversation)
         ? parsed.conversation
         : null;
+    const viewer =
+      parsed.viewer && typeof parsed.viewer === 'object' && !Array.isArray(parsed.viewer)
+        ? parsed.viewer
+        : null;
+    const notifications = Array.isArray(parsed.notifications) ? parsed.notifications : [];
 
     return {
       html,
@@ -254,6 +259,8 @@ function parseCapturePayload(rawBody, contentTypeHeader) {
       captureScope,
       resourceType,
       conversation,
+      viewer,
+      notifications,
       stats: parsed.stats && typeof parsed.stats === 'object' ? parsed.stats : null,
       frames,
     };
@@ -277,6 +284,8 @@ function parseCapturePayload(rawBody, contentTypeHeader) {
     captureScope: 'full-page',
     resourceType: '',
     conversation: null,
+    viewer: null,
+    notifications: [],
     stats: null,
     frames: [],
   };
@@ -492,11 +501,32 @@ async function writeFrameSidecars(batchDir, mainFilename, capture, captureId) {
   return sidecarFiles;
 }
 
+function extractLinkedInActivityUrn(value) {
+  if (typeof value !== 'string' || !value) return null;
+  let decoded = value;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    // ignore
+  }
+  const m = /(urn:li:(?:activity|ugcPost|share|fsd_update|groupPost):(?:\([^)]+\)|\d+))/i.exec(decoded);
+  if (m) {
+    return /^urn:li:activity:/i.test(m[1]) ? `urn:li:activity:${m[1].split(':')[3]}` : m[1];
+  }
+  const slugM = /-(activity|ugcPost|share)-(\d+)(?:-[a-z0-9]+)?\/?(?:$|[?#])/i.exec(decoded);
+  if (slugM) {
+    const kind = slugM[1].toLowerCase() === 'ugcpost' ? 'ugcPost' : slugM[1].toLowerCase();
+    return `urn:li:${kind}:${slugM[2]}`;
+  }
+  return null;
+}
+
 /**
- * Persist a .capture.json metadata sidecar when captureScope or conversation metadata is provided.
+ * Persist a .capture.json metadata sidecar when captureScope or structured metadata is provided.
  */
 async function writeCaptureMetadataSidecar(batchDir, mainFilename, capture, captureId) {
-  if (capture.captureScope === 'full-page' && !capture.conversation) {
+  const hasNotifications = Array.isArray(capture.notifications) && capture.notifications.length > 0;
+  if (capture.captureScope === 'full-page' && !capture.conversation && !hasNotifications) {
     return null;
   }
   const baseName = mainFilename.replace(/\.html$/i, '');
@@ -515,7 +545,9 @@ async function writeCaptureMetadataSidecar(batchDir, mainFilename, capture, capt
         capturedAt: capture.capturedAt,
         project: sanitizePathSegment(capture.project, 'Default'),
         source: deriveSourceName(capture.source, capture.url),
+        viewer: capture.viewer || null,
         conversation: capture.conversation,
+        notifications: hasNotifications ? capture.notifications : undefined,
         stats: capture.stats,
       },
       null,
@@ -527,11 +559,14 @@ async function writeCaptureMetadataSidecar(batchDir, mainFilename, capture, capt
 }
 
 /**
- * Scan persisted *.capture.json sidecars under repositoryPath for already-captured thread IDs/titles.
+ * Scan persisted *.capture.json sidecars under repositoryPath for already-captured thread IDs,
+ * activity URNs, and notification keys.
  */
 async function collectKnownCaptures(repositoryPath, projectFilter = '') {
   const entries = [];
   const threadIds = new Set();
+  const activityUrns = new Set();
+  const notificationKeys = new Set();
 
   async function walk(dir, depth) {
     if (depth > 6) return;
@@ -550,15 +585,33 @@ async function collectKnownCaptures(repositoryPath, projectFilter = '') {
           const parsed = JSON.parse(await fs.readFile(fullPath, 'utf8'));
           const proj = typeof parsed?.project === 'string' ? parsed.project : '';
           if (projectFilter && proj !== projectFilter) continue;
-          const threadId = parsed?.conversation?.externalId || null;
-          if (threadId) threadIds.add(String(threadId));
+          const scope = parsed?.captureScope || '';
+          const convExtId = parsed?.conversation?.externalId ? String(parsed.conversation.externalId) : null;
+          const isPostCapture =
+            scope === 'linkedin-post' || parsed?.conversation?.conversationType === 'feed_post';
+          const threadId = !isPostCapture ? convExtId : null;
+          if (threadId) threadIds.add(threadId);
+          const activityUrn =
+            (isPostCapture && convExtId ? extractLinkedInActivityUrn(convExtId) || convExtId : null) ||
+            extractLinkedInActivityUrn(parsed?.conversation?.activityUrn) ||
+            (isPostCapture ? extractLinkedInActivityUrn(parsed?.url) : null);
+          if (activityUrn) activityUrns.add(activityUrn);
+
+          const notifList = Array.isArray(parsed?.notifications) ? parsed.notifications : [];
+          for (const item of notifList) {
+            if (item?.externalId) notificationKeys.add(String(item.externalId));
+          }
+
           entries.push({
-            threadId: threadId ? String(threadId) : null,
+            threadId,
+            activityUrn,
+            captureScope: scope || null,
             project: proj || null,
             title: parsed?.title || null,
             messageCount: Array.isArray(parsed?.conversation?.messages)
               ? parsed.conversation.messages.length
               : 0,
+            notificationCount: notifList.length,
             capturedAt: parsed?.capturedAt || null,
           });
         } catch {
@@ -572,6 +625,8 @@ async function collectKnownCaptures(repositoryPath, projectFilter = '') {
   return {
     count: threadIds.size,
     threadIds: Array.from(threadIds),
+    activityUrns: Array.from(activityUrns),
+    notificationKeys: Array.from(notificationKeys),
     entries,
   };
 }
@@ -700,6 +755,13 @@ export function createCaptureServer(options = {}) {
           `[capture] Saved ${bytesWritten} bytes [project: ${projectSegment}] [source: ${sourceSegment}]${capture.captureScope !== 'full-page' ? ` [scope: ${capture.captureScope}]` : ''}${capture.frames.length > 0 ? ` (${capture.frames.length} frames)` : ''} -> ${filePath}`
         );
 
+        const isPostScope =
+          capture.captureScope === 'linkedin-post' ||
+          capture.conversation?.conversationType === 'feed_post';
+        const activityUrn =
+          (isPostScope ? capture.conversation?.activityUrn || capture.conversation?.externalId : null) ||
+          extractLinkedInActivityUrn(capture.url) ||
+          null;
         const responsePayload = {
           ok: true,
           id,
@@ -709,6 +771,7 @@ export function createCaptureServer(options = {}) {
           batchDir: batchSegment,
           bytesWritten,
           captureScope: capture.captureScope,
+          resourceType: capture.resourceType || null,
           frameCount: capture.frames.length,
           sidecarFiles,
           capturedAt: capture.capturedAt,
@@ -716,9 +779,13 @@ export function createCaptureServer(options = {}) {
           title: capture.title,
           project: projectSegment,
           source: sourceSegment,
-          threadId: capture.conversation?.externalId || null,
+          threadId: !isPostScope ? capture.conversation?.externalId || null : null,
+          activityUrn,
           messageCount: Array.isArray(capture.conversation?.messages)
             ? capture.conversation.messages.length
+            : 0,
+          notificationCount: Array.isArray(capture.notifications)
+            ? capture.notifications.length
             : 0,
         };
         latestCapture = responsePayload;

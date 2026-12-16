@@ -15,11 +15,14 @@ from kass_contracts import (
     PublishingStatus,
     RawCapture,
     best_person_display_name,
+    canonicalize_linkedin_notification_key,
     canonicalize_linkedin_thread_id,
+    extract_linkedin_activity_urn,
     load_repo_env,
     normalize_linkedin_profile_url,
     parse_relative_timestamp,
     sanitize_display_name,
+    strip_volatile_notification_text,
 )
 
 
@@ -196,6 +199,47 @@ class ContractsTestCase(unittest.TestCase):
             "urn:li:msg_conversation:7788",
         )
         self.assertIsNone(canonicalize_linkedin_thread_id("  "))
+
+    def test_extract_linkedin_activity_urn_and_notification_key_stability(self) -> None:
+        self.assertEqual(
+            extract_linkedin_activity_urn(
+                "https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560&highlightedUpdateType=MENTIONED_YOU_IN_THIS"
+            ),
+            "urn:li:activity:7538981316499906560",
+        )
+        self.assertEqual(
+            extract_linkedin_activity_urn(
+                "https://www.linkedin.com/posts/ryan-kelly_ai-future-activity-7538981316499906560-abcd/"
+            ),
+            "urn:li:activity:7538981316499906560",
+        )
+        self.assertEqual(
+            strip_volatile_notification_text("Unread notification. More options mentioned you in a post. 14 reactions • 29 comments • 2h Ryan Kelly"),
+            "mentioned you in a post. Ryan Kelly",
+        )
+
+        # Reloading later with changed reaction count, age, and read state yields the exact same key
+        key_initial = canonicalize_linkedin_notification_key(
+            notification_type="mention",
+            target_url="https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560&origin=inapp",
+            actor_external_id="ryan-kelly",
+            summary="Unread notification. Ryan Kelly mentioned you in a post. 14 reactions 58m",
+        )
+        key_later = canonicalize_linkedin_notification_key(
+            notification_type="mention",
+            target_url="https://www.linkedin.com/feed/update/urn:li:activity:7538981316499906560/",
+            actor_external_id="https://www.linkedin.com/in/ryan-kelly/",
+            summary="Ryan Kelly mentioned you in a post. 60 reactions 1h",
+        )
+        self.assertEqual(key_initial, key_later)
+
+        # Different actor mentioning the user on the same activity URN remains distinct
+        key_other_actor = canonicalize_linkedin_notification_key(
+            notification_type="mention",
+            target_url="https://www.linkedin.com/feed/update/urn:li:activity:7538981316499906560/",
+            actor_external_id="other-person",
+        )
+        self.assertNotEqual(key_initial, key_other_actor)
 
 
 if __name__ == "__main__":

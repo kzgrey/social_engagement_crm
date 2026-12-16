@@ -279,7 +279,9 @@ def main(argv: list[str] | None = None) -> int:
     conv_filter = args.conversation_id.strip() or None
     if not project_filter and not conv_filter and not args.all_projects:
         with repo._cursor() as cur:  # noqa: SLF001
-            cur.execute("SELECT DISTINCT project_id FROM canonical.conversations ORDER BY project_id ASC")
+            cur.execute(
+                "SELECT DISTINCT project_id FROM canonical.conversations WHERE COALESCE(conversation_type, 'direct_message') = 'direct_message' ORDER BY project_id ASC"
+            )
             found_projects = [r["project_id"] for r in cur.fetchall()]
         if len(found_projects) > 1:
             print(
