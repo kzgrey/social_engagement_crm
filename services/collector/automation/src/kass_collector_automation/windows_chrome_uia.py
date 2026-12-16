@@ -1449,6 +1449,117 @@ class WindowsChromeMessagingUIA:
             filters=tuple(filters),
         )
 
+    def _discover_clamped_post_toggles(
+        self,
+        search_root: Any,
+        *,
+        viewport: Optional[ScreenRect],
+        min_top: int,
+    ) -> list[ExpandButton]:
+        """Detect clamped LinkedIn SDUI post body boxes where '… more' is aria-hidden from UIA."""
+        primary_root, _ = self._find_primary_content_root(search_root)
+        post_scan_root = primary_root
+        for ctrl in _iter_controls(primary_root, max_nodes=2500):
+            ctype = _safe_control_type(ctrl)
+            cname = _safe_name(ctrl)
+            if ctype in {"ListItemControl", "GroupControl", "ArticleControl"} and cname.lower().startswith("feed post"):
+                post_scan_root = ctrl
+                break
+
+        results: list[ExpandButton] = []
+        seen_rects: list[ScreenRect] = []
+        for grp in _iter_controls(post_scan_root, max_nodes=250):
+            if grp is post_scan_root:
+                continue
+            if _safe_control_type(grp) != "GroupControl" or _safe_is_offscreen(grp):
+                continue
+            raw_rect = _safe_rect(grp)
+            if raw_rect is None or raw_rect.width < 200 or raw_rect.height < 28 or raw_rect.height > 220:
+                continue
+            clipped = self._clip_filter_rect(grp, raw_rect, viewport)
+            if clipped is None or clipped.top < min_top:
+                continue
+
+            has_visible_text = False
+            has_hidden_overflow = False
+            last_visible_text_idx = -1
+            narrow_anchors: list[tuple[int, ScreenRect]] = []
+            visible_links: list[ScreenRect] = []
+
+            for idx, desc in enumerate(_iter_controls(grp, max_nodes=180)):
+                dtype = _safe_control_type(desc)
+                d_off = _safe_is_offscreen(desc)
+                d_rect = _safe_rect(desc)
+                if d_rect is None or d_rect.width <= 0 or d_rect.height <= 0:
+                    continue
+                d_name = _safe_name(desc)
+
+                if dtype == "HyperlinkControl" and not d_off:
+                    visible_links.append(d_rect)
+
+                if d_off and dtype in {"TextControl", "HyperlinkControl"}:
+                    if d_rect.bottom > clipped.bottom + 30:
+                        has_hidden_overflow = True
+                    continue
+
+                if not d_off and dtype == "TextControl":
+                    stripped = d_name.strip()
+                    if stripped and not re.match(r"^[\u2026.\s]+$", stripped):
+                        if d_rect.top < clipped.bottom + 8 and d_rect.bottom > clipped.top - 4:
+                            has_visible_text = True
+                            last_visible_text_idx = idx
+                    elif (
+                        6 <= d_rect.width <= 60
+                        and d_rect.height >= 12
+                        and d_rect.top >= clipped.bottom - 44
+                        and d_rect.bottom <= clipped.bottom + 8
+                        and d_rect.left >= clipped.left + 20
+                    ):
+                        narrow_anchors.append((idx, d_rect))
+
+            if not (has_visible_text and has_hidden_overflow):
+                continue
+
+            after_text_anchors = [
+                a_rect for a_idx, a_rect in narrow_anchors if a_idx > last_visible_text_idx
+            ]
+            chosen_anchor = (
+                after_text_anchors[-1]
+                if after_text_anchors
+                else (narrow_anchors[-1][1] if narrow_anchors else None)
+            )
+            if chosen_anchor is not None:
+                t_left = max(clipped.left + 4, chosen_anchor.left)
+                t_right = min(clipped.right - 6, max(chosen_anchor.right + 56, t_left + 70))
+                t_top = max(clipped.top + 2, chosen_anchor.top + 1)
+                t_bottom = min(clipped.bottom - 1, chosen_anchor.bottom - 1)
+                if t_right - t_left >= 20 and t_bottom - t_top >= 12:
+                    target = ScreenRect(left=t_left, top=t_top, right=t_right, bottom=t_bottom)
+                else:
+                    target = None
+            else:
+                # Fallback to bottom-right of clamped text block when no ellipsis node is exposed
+                fb_left = max(clipped.left + 20, clipped.right - 105)
+                fb_top = max(clipped.top + 4, clipped.bottom - 30)
+                fb = ScreenRect(left=fb_left, top=fb_top, right=clipped.right - 8, bottom=clipped.bottom - 2)
+                overlaps_link = any(
+                    not (
+                        fb.right <= lr.left
+                        or fb.left >= lr.right
+                        or fb.bottom <= lr.top
+                        or fb.top >= lr.bottom
+                    )
+                    for lr in visible_links
+                )
+                target = None if overlaps_link else fb
+
+            if target is not None and not any(
+                abs(target.top - p.top) <= 10 and abs(target.left - p.left) <= 16 for p in seen_rects
+            ):
+                seen_rects.append(target)
+                results.append(ExpandButton(name="… more", rect=target))
+        return results
+
     def inspect_post_expansions(self) -> PostExpansionSnapshot:
         """Inspect a LinkedIn post/page for truncated text expansion controls ('see more' / '…more')."""
         (
@@ -1511,6 +1622,13 @@ class WindowsChromeMessagingUIA:
                     continue
                 seen_rects.append(btn.rect)
                 expand_buttons.append(btn)
+
+            if not expand_buttons:
+                expand_buttons.extend(
+                    self._discover_clamped_post_toggles(
+                        search_root, viewport=viewport, min_top=min_top
+                    )
+                )
 
         expand_buttons.sort(key=lambda b: (b.rect.top, b.rect.left))
         content_rect: Optional[ScreenRect] = None

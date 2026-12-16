@@ -2315,6 +2315,139 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertIn("Lucas de Medeiros Henrique", snap.items[0].title)
         self.assertNotIn("Premium", snap.items[0].title)
 
+    def test_uia_discovers_aria_hidden_more_in_clamped_highlighted_post(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _Node:
+            def __init__(
+                self,
+                *,
+                name="",
+                control_type="PaneControl",
+                rect=None,
+                value="",
+                automation_id="",
+                offscreen=False,
+                children=None,
+            ):
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self._value = value
+                self.AutomationId = automation_id
+                self.AriaProperties = ""
+                self.IsOffscreen = offscreen
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+            def GetValuePattern(self):
+                if not self._value:
+                    return None
+
+                class _VP:
+                    Value = self._value
+
+                return _VP()
+
+        omnibox = _Node(
+            name="Address bar",
+            control_type="EditControl",
+            rect=_Rect(100, 40, 1200, 75),
+            automation_id="OmniboxViewViews",
+            value="https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560",
+        )
+        # Exact Ryan Kelly [7] clamped post text container with [23], [24] 17px anchor, [26] hidden overflow
+        p_visible = _Node(
+            name="Apparently, if you post every day on LinkedIn and then suddenly go qui",
+            control_type="TextControl",
+            rect=_Rect(2402, 671, 3197, 730),
+            offscreen=False,
+        )
+        ellipsis_anchor = _Node(
+            name="",
+            control_type="TextControl",
+            rect=_Rect(2703, 701, 2720, 730),
+            offscreen=False,
+        )
+        p_hidden_overflow = _Node(
+            name="Unfortunately, my role as Director of Communications at Vantaca was",
+            control_type="TextControl",
+            rect=_Rect(2402, 761, 3129, 820),
+            offscreen=True,
+        )
+        clamped_body = _Node(
+            name="",
+            control_type="GroupControl",
+            rect=_Rect(2402, 670, 3192, 731),
+            children=[p_visible, ellipsis_anchor, p_hidden_overflow],
+        )
+        first_feed_post = _Node(
+            name="Feed postRyan Kelly  • 2ndCommunications",
+            control_type="ListItemControl",
+            rect=_Rect(2383, 563, 3211, 1842),
+            children=[clamped_body],
+        )
+        second_post_body = _Node(
+            name="",
+            control_type="GroupControl",
+            rect=_Rect(2402, 1950, 3192, 2010),
+            children=[
+                _Node(name="Second feed post text", control_type="TextControl", rect=_Rect(2402, 1951, 3192, 2009), offscreen=False),
+                _Node(name="Overflow line", control_type="TextControl", rect=_Rect(2402, 2040, 3150, 2100), offscreen=True),
+            ],
+        )
+        second_feed_post = _Node(
+            name="Feed postBill Gates",
+            control_type="ListItemControl",
+            rect=_Rect(2383, 1854, 3211, 2080),
+            children=[second_post_body],
+        )
+        primary = _Node(
+            name="Primary content",
+            control_type="GroupControl",
+            rect=_Rect(2383, 245, 3211, 2087),
+            children=[first_feed_post, second_feed_post],
+        )
+        doc = _Node(
+            name="Feed | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(1922, 131, 3839, 2087),
+            children=[primary],
+        )
+        win = _Node(
+            name="Feed | LinkedIn - Google Chrome",
+            control_type="WindowControl",
+            rect=_Rect(1911, 0, 3849, 2097),
+            children=[omnibox, doc],
+        )
+        root = _Node(children=[win])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return root
+
+        snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_post_expansions()
+        self.assertEqual(snap.page_kind, "post")
+        self.assertEqual(len(snap.expand_buttons), 1)
+        btn = snap.expand_buttons[0]
+        self.assertEqual(btn.name, "… more")
+        # Covers the 17px '...' anchor (2703..2720) + adjacent ' more' text (~2720..2776) on line 2 (y=702..729)
+        self.assertGreaterEqual(btn.rect.left, 2703)
+        self.assertLessEqual(btn.rect.right, 2785)
+        self.assertGreaterEqual(btn.rect.top, 701)
+        self.assertLessEqual(btn.rect.bottom, 730)
+
+        # Once post expands (container taller / overflow offscreen=False), toggle disappears cleanly
+        clamped_body.BoundingRectangle = _Rect(2402, 670, 3192, 1200)
+        p_hidden_overflow.IsOffscreen = False
+        snap_expanded = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_post_expansions()
+        self.assertEqual(len(snap_expanded.expand_buttons), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
