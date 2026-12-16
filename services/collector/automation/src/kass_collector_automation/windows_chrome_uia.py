@@ -679,6 +679,34 @@ class WindowsChromeMessagingUIA:
                 )
         return lines
 
+    def inspect_filter_diagnostics(self) -> list[str]:
+        """List accessible controls near/above Conversation List when filter discovery is empty."""
+        win = self._find_chrome_window()
+        doc_root = self._find_document_root(win)
+        search_root = doc_root or win
+        viewport = _safe_rect(doc_root) if doc_root is not None else _safe_rect(win)
+        conv_list = self._find_conversation_list(search_root)
+        list_rect = _safe_rect(conv_list) if conv_list is not None else None
+        out: list[str] = []
+        for ctrl in _iter_controls(search_root, max_nodes=min(self.max_walk_nodes, 3000)):
+            ctype = _safe_control_type(ctrl)
+            name = _safe_name(ctrl)
+            if not name:
+                continue
+            rect = _safe_rect(ctrl)
+            if rect is None:
+                continue
+            if list_rect is not None and (rect.top >= list_rect.top or rect.top < list_rect.top - 320):
+                continue
+            if viewport is not None and (rect.bottom <= viewport.top or rect.top >= viewport.bottom):
+                continue
+            out.append(
+                f"{ctype}: {name!r} rect=({rect.left},{rect.top}..{rect.right},{rect.bottom})"
+            )
+            if len(out) >= 25:
+                break
+        return out
+
     def _extract_chrome_url(self, win: Any) -> Optional[str]:
         """Read Chrome's Omnibox URL from toolbar UIA without descending into DocumentControls."""
         queue: deque[tuple[Any, int]] = deque()

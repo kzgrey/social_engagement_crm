@@ -163,6 +163,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             menu_desc = snap.filter_menu_button.name if snap.filter_menu_button else "none"
             print(f"Visible filters: {filter_desc or 'none'} (menu={menu_desc})")
+        else:
+            print("Visible filters: none (menu=none)")
+            if hasattr(ui, "inspect_filter_diagnostics"):
+                print("Filter-area UIA controls:")
+                for line in ui.inspect_filter_diagnostics():
+                    print(f"  {line}")
         for row in snap.rows:
             marker = "*" if row.is_active else " "
             pt = pick_safe_target_point(row.rect)
