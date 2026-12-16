@@ -427,6 +427,28 @@ def _collect_control_text(ctrl: Any, *, max_nodes: int = 120) -> str:
     return " ".join(parts).strip()
 
 
+def _is_filter_bar_text(text: str) -> bool:
+    """Return True when text consists solely of notification filter labels (e.g. 'My posts All Jobs Mentions')."""
+    remainder = " ".join((text or "").lower().split()).strip()
+    if not remainder:
+        return False
+    for phrase, _key in sorted(_NOTIF_FILTER_ALIASES, key=lambda pair: -len(pair[0])):
+        remainder = re.sub(rf"\b{re.escape(phrase)}\b", " ", remainder)
+    remainder = re.sub(r"[\s,•·|()0-9]+", "", remainder)
+    return remainder == ""
+
+
+def _has_filter_children(ctrl: Any) -> bool:
+    check_hits = 0
+    for desc in _iter_controls(ctrl, max_depth=3, max_nodes=25):
+        if _safe_control_type(desc) in {"CheckBoxControl", "TabItemControl", "RadioButtonControl"}:
+            if match_notification_filter_label(_safe_name(desc)) is not None:
+                check_hits += 1
+                if check_hits >= 2:
+                    return True
+    return False
+
+
 def clean_conversation_row_title(raw_name: str) -> str:
     text = " ".join((raw_name or "").split()).strip()
     text = re.sub(r"\.\s*Active conversation\b", "", text, flags=re.IGNORECASE)
@@ -1272,32 +1294,39 @@ class WindowsChromeMessagingUIA:
             text = _collect_control_text(ctrl, max_nodes=80)
             if not text or len(text) < 12 or _NOTIF_BOILERPLATE_RE.match(text):
                 continue
-            # Ignore filter pill rows masquerading as GroupControl
-            if all(
-                match_notification_filter_label(tok) is not None
-                for tok in text.lower().split()
-                if tok
-            ):
+            # Ignore filter pill bars (including multi-word labels like 'My posts All Jobs Mentions')
+            if _is_filter_bar_text(text) or _has_filter_children(ctrl):
                 continue
             raw_candidates.append((ctrl, clipped, text))
 
-        # Drop outer wrapper nodes only when NO primary_rect full-card filter narrowed to cards
+        # Drop container wrappers (>=2 cards) and keep only outermost atomic card per notification
         filtered: list[tuple[Any, ScreenRect, str]] = []
         if primary_rect is not None and raw_candidates:
-            # Prefer full-width card wrappers, dropping an enclosing list container only if one slipped through
-            for idx, (ctrl, rect, text) in enumerate(raw_candidates):
-                wraps_multiple_cards = (
-                    sum(
-                        1
-                        for jdx, (_c2, r2, _t2) in enumerate(raw_candidates)
-                        if idx != jdx
-                        and r2.top >= rect.top - 4
-                        and r2.bottom <= rect.bottom + 4
-                        and (r2.width * r2.height) < (rect.width * rect.height) * 0.85
-                    )
-                    >= 2
+            non_containers = [
+                (idx, ctrl, rect, text)
+                for idx, (ctrl, rect, text) in enumerate(raw_candidates)
+                if sum(
+                    1
+                    for jdx, (_c2, r2, _t2) in enumerate(raw_candidates)
+                    if idx != jdx
+                    and r2.top >= rect.top - 4
+                    and r2.bottom <= rect.bottom + 4
+                    and (r2.width * r2.height) < (rect.width * rect.height) * 0.85
                 )
-                if not wraps_multiple_cards:
+                < 2
+            ]
+            # Among remaining candidates, drop nested inner snippet cards enclosed inside an outer card
+            for idx, ctrl, rect, text in non_containers:
+                enclosed = any(
+                    idx != jdx
+                    and rect.left >= orect.left - 8
+                    and rect.right <= orect.right + 8
+                    and rect.top >= orect.top - 8
+                    and rect.bottom <= orect.bottom + 8
+                    and (rect.width * rect.height) < (orect.width * orect.height) * 0.90
+                    for jdx, _oc, orect, _ot in non_containers
+                )
+                if not enclosed:
                     filtered.append((ctrl, rect, text))
         else:
             for idx, (ctrl, rect, text) in enumerate(raw_candidates):
@@ -1593,6 +1622,30 @@ class WindowsChromeMessagingUIA:
         lines.append(f"Total UIA nodes traversed: {nodes_seen}")
         lines.append(f"Controls matching more/see/ellipsis/expand ({len(more_hits)}):")
         lines.extend(f"  {s}" for s in more_hits[:45])
-        lines.append(f"First controls inside Primary content ({len(primary_interactives)}):")
-        lines.extend(f"  {s}" for s in primary_interactives[:50])
+
+        # Also dump every node inside the FIRST 'Feed post...' card so invisible/unlabeled expand triggers show up
+        first_post = None
+        for ctrl in _iter_controls(primary_root, max_nodes=2500):
+            ctype = _safe_control_type(ctrl)
+            cname = _safe_name(ctrl)
+            if ctype in {"ListItemControl", "GroupControl", "ArticleControl"} and cname.lower().startswith("feed post"):
+                first_post = ctrl
+                break
+        if first_post is not None:
+            lines.append(f"First Feed post tree ({_safe_name(first_post)[:60]!r}, rect={_safe_rect(first_post)}):")
+            post_nodes = 0
+            for ctrl in _iter_controls(first_post, max_nodes=160):
+                post_nodes += 1
+                ctype = _safe_control_type(ctrl)
+                cname = _safe_name(ctrl)
+                rect = _safe_rect(ctrl)
+                aid = _safe_attr(ctrl, "AutomationId")
+                aria = _safe_attr(ctrl, "AriaProperties")
+                lines.append(
+                    f"  [{post_nodes}] {ctype}: name={cname[:65]!r} aid={aid[:30]!r} "
+                    f"off={_safe_is_offscreen(ctrl)} rect={rect} aria={aria[:45]!r}"
+                )
+        else:
+            lines.append(f"First controls inside Primary content ({len(primary_interactives)}):")
+            lines.extend(f"  {s}" for s in primary_interactives[:50])
         return lines

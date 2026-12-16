@@ -2257,10 +2257,21 @@ class CollectorAutomationTestCase(unittest.TestCase):
             control_type="GroupControl",
             rect=_Rect(2023, 245, 2347, 608),
         )
+        filter_bar = _Node(
+            name="My posts All Jobs My posts Mentions All Jobs My posts Mentions",
+            control_type="GroupControl",
+            rect=_Rect(2383, 245, 3211, 329),
+            children=[
+                _Node(name="All", control_type="CheckBoxControl", rect=_Rect(2407, 287, 2469, 311)),
+                _Node(name="Jobs", control_type="CheckBoxControl", rect=_Rect(2480, 287, 2559, 311)),
+                _Node(name="My posts", control_type="CheckBoxControl", rect=_Rect(2570, 287, 2694, 311)),
+                _Node(name="Mentions", control_type="CheckBoxControl", rect=_Rect(2705, 287, 2832, 311)),
+            ],
+        )
         inner_snippet = _Node(
             name="72% dos brasileiros topam ter um agente de IA nas suas compras",
             control_type="GroupControl",
-            rect=_Rect(2647, 434, 2970, 490),
+            rect=_Rect(2460, 425, 3120, 495),
         )
         card0 = _Node(
             name="More options mentioned you in a post. 14 reactions 58m Lucas de Medeiros Henrique",
@@ -2277,7 +2288,7 @@ class CollectorAutomationTestCase(unittest.TestCase):
             name="Primary content",
             control_type="GroupControl",
             rect=_Rect(2383, 245, 3211, 2593),
-            children=[card0, card1],
+            children=[filter_bar, card0, card1],
         )
         doc = _Node(
             name="Notifications | LinkedIn",
@@ -2298,6 +2309,7 @@ class CollectorAutomationTestCase(unittest.TestCase):
                 return root
 
         snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_notifications()
+        self.assertEqual([f.canonical_key for f in snap.filters], ["all", "jobs", "my posts", "mentions"])
         self.assertEqual(len(snap.items), 2)
         self.assertTrue(snap.items[0].is_mention_hint)
         self.assertIn("Lucas de Medeiros Henrique", snap.items[0].title)
