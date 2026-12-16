@@ -53,6 +53,8 @@ class InputBackend(Protocol):
 
     def press_hotkey(self, hotkey: str) -> None: ...
 
+    def type_text(self, text: str) -> None: ...
+
 
 def pick_random_screen_point(
     bounds: ScreenRect,
@@ -197,8 +199,12 @@ _VK_MAP: dict[str, int] = {
     "esc": 0x1B,
     "escape": 0x1B,
     "space": 0x20,
+    "left": 0x25,
     "up": 0x26,
+    "right": 0x27,
     "down": 0x28,
+    "home": 0x24,
+    "end": 0x23,
 }
 
 
@@ -235,6 +241,7 @@ class Win32InputBackend:
     _MOUSEEVENTF_VIRTUALDESK = 0x4000
     _MOUSEEVENTF_ABSOLUTE = 0x8000
     _KEYEVENTF_KEYUP = 0x0002
+    _KEYEVENTF_UNICODE = 0x0004
     _WHEEL_DELTA = 120
 
     def __init__(self, *, failsafe: bool = True, rng: random.Random | None = None) -> None:
@@ -428,6 +435,24 @@ class Win32InputBackend:
             self._send_mouse(self._MOUSEEVENTF_WHEEL, data=direction * self._WHEEL_DELTA)
             time.sleep(self.rng.uniform(0.04, 0.11))
 
+    def _send_unicode_unit(self, code_unit: int, key_up: bool = False) -> None:
+        flags = self._KEYEVENTF_UNICODE | (self._KEYEVENTF_KEYUP if key_up else 0)
+        inp = self._INPUT(
+            type=self._INPUT_KEYBOARD,
+            u=self._INPUT_UNION(
+                ki=self._KEYBDINPUT(
+                    wVk=0,
+                    wScan=code_unit & 0xFFFF,
+                    dwFlags=flags,
+                    time=0,
+                    dwExtraInfo=0,
+                )
+            ),
+        )
+        sent = self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(self._INPUT))
+        if sent != 1:
+            raise OSError("Win32 SendInput (unicode keyboard) failed")
+
     def press_hotkey(self, hotkey: str) -> None:
         self._check_failsafe()
         modifiers, main_vk = parse_hotkey(hotkey)
@@ -440,3 +465,15 @@ class Win32InputBackend:
         for mod in reversed(modifiers):
             time.sleep(self.rng.uniform(0.015, 0.035))
             self._send_key(mod, key_up=True)
+
+    def type_text(self, text: str) -> None:
+        """Type text character-by-character using native Win32 KEYEVENTF_UNICODE events."""
+        self._check_failsafe()
+        raw = text.encode("utf-16-le")
+        for idx in range(0, len(raw), 2):
+            self._check_failsafe()
+            unit = int.from_bytes(raw[idx : idx + 2], "little")
+            self._send_unicode_unit(unit, key_up=False)
+            time.sleep(self.rng.uniform(0.010, 0.028))
+            self._send_unicode_unit(unit, key_up=True)
+            time.sleep(self.rng.uniform(0.014, 0.045))

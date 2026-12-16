@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""CLI for driving real Google Chrome on Windows through LinkedIn Notifications & post expansion."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from kass_contracts import load_repo_env
+from kass_collector_automation.mouse import FailsafeAbortError, Win32InputBackend, pick_safe_target_point
+from kass_collector_automation.notifications_walker import (
+    DEFAULT_NOTIFICATIONS_URL,
+    LinkedInNotificationWalker,
+    NotificationWalkConfig,
+)
+from kass_collector_automation.windows_chrome_uia import (
+    WindowsChromeMessagingUIA,
+    is_linkedin_notifications_url,
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_repo_env()
+    parser = argparse.ArgumentParser(
+        description=(
+            "Navigate Chrome to LinkedIn Notifications using native Win32 mouse/keyboard input, "
+            "click each notification in order, expand truncated LinkedIn post contents, and "
+            "navigate back to Notifications before advancing."
+        )
+    )
+    parser.add_argument(
+        "--notifications-url",
+        default=DEFAULT_NOTIFICATIONS_URL,
+        help=f"Target LinkedIn Notifications URL (default: {DEFAULT_NOTIFICATIONS_URL})",
+    )
+    parser.add_argument(
+        "--filter",
+        default="",
+        help="Optional notification filter pill to select (e.g. Mentions, 'My posts', All)",
+    )
+    parser.add_argument(
+        "--mentions-only",
+        action="store_true",
+        help="Skip notification cards whose visible text does not indicate an @mention/tag",
+    )
+    parser.add_argument(
+        "--max-notifications",
+        type=int,
+        default=10,
+        help="Maximum notifications to open in one run (default: 10)",
+    )
+    parser.add_argument(
+        "--min-delay",
+        type=float,
+        default=2.5,
+        help="Minimum randomized dwell seconds between notifications (default: 2.5)",
+    )
+    parser.add_argument(
+        "--max-delay",
+        type=float,
+        default=5.5,
+        help="Maximum randomized dwell seconds between notifications (default: 5.5)",
+    )
+    parser.add_argument(
+        "--post-dwell-min",
+        type=float,
+        default=1.5,
+        help="Minimum seconds to dwell after opening/expanding a post before navigating back (default: 1.5)",
+    )
+    parser.add_argument(
+        "--post-dwell-max",
+        type=float,
+        default=3.5,
+        help="Maximum seconds to dwell after opening/expanding a post before navigating back (default: 3.5)",
+    )
+    parser.add_argument(
+        "--force-navigate",
+        action="store_true",
+        help="Always re-navigate to --notifications-url via Ctrl+L even if already on /notifications",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect Chrome UIA tree and print visible notification cards, filter pills, and expand buttons without input",
+    )
+    args = parser.parse_args(argv)
+
+    if args.min_delay < 0 or args.max_delay < args.min_delay:
+        print("Error: --min-delay must be >= 0 and <= --max-delay.", file=sys.stderr)
+        return 1
+    if args.post_dwell_min < 0 or args.post_dwell_max < args.post_dwell_min:
+        print("Error: --post-dwell-min must be >= 0 and <= --post-dwell-max.", file=sys.stderr)
+        return 1
+
+    try:
+        ui = WindowsChromeMessagingUIA()
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        title = ui.focus_chrome_window()
+        snap = ui.inspect_notifications(require_linkedin_host=False)
+        print(f"Window: {title}")
+        print(f"Page URL: {snap.page_url or '<unavailable>'} (kind={snap.page_kind})")
+        if snap.safety_stop_reason:
+            print(f"SAFETY STOP ({snap.safety_stop_reason}): {snap.safety_stop_detail}")
+            return 3
+        if is_linkedin_notifications_url(snap.page_url or "") or snap.items:
+            if snap.filters:
+                filter_desc = ", ".join(
+                    f"{f.name}{'*' if f.is_selected else ''}" for f in snap.filters
+                )
+                print(f"Visible notification filters: {filter_desc}")
+            else:
+                print("Visible notification filters: none")
+            print(f"Visible notification items: {len(snap.items)}")
+            for item in snap.items:
+                pt = pick_safe_target_point(item.target_rect)
+                flags = []
+                if item.is_unread:
+                    flags.append("UNREAD")
+                if item.is_mention_hint:
+                    flags.append("MENTION")
+                flag_str = f" [{','.join(flags)}]" if flags else ""
+                print(
+                    f"  #{item.index}{flag_str}: {item.title[:75]} "
+                    f"(target_rect={item.target_rect.left},{item.target_rect.top}..{item.target_rect.right},{item.target_rect.bottom} -> target={pt})"
+                )
+            if not snap.items:
+                print("\nDiagnostics:")
+                for line in ui.inspect_notification_diagnostics():
+                    print(f"  {line}")
+        else:
+            post_snap = ui.inspect_post_expansions()
+            print(f"Visible expand controls: {len(post_snap.expand_buttons)}")
+            for btn in post_snap.expand_buttons:
+                pt = pick_safe_target_point(btn.rect)
+                print(
+                    f"  '{btn.name}' (rect={btn.rect.left},{btn.rect.top}..{btn.rect.right},{btn.rect.bottom} -> target={pt})"
+                )
+            if not post_snap.expand_buttons:
+                print("\nDiagnostics:")
+                for line in ui.inspect_notification_diagnostics():
+                    print(f"  {line}")
+        return 0
+
+    input_backend = Win32InputBackend(failsafe=True)
+    config = NotificationWalkConfig(
+        notifications_url=args.notifications_url,
+        notification_filter=args.filter,
+        mentions_only=args.mentions_only,
+        max_notifications=max(0, args.max_notifications),
+        min_delay_s=args.min_delay,
+        max_delay_s=args.max_delay,
+        post_dwell_min_s=args.post_dwell_min,
+        post_dwell_max_s=args.post_dwell_max,
+        force_navigate=args.force_navigate,
+    )
+    walker = LinkedInNotificationWalker(
+        ui=ui,
+        input_backend=input_backend,
+        config=config,
+    )
+
+    print("Starting LinkedIn notification walk. Move cursor to top-left corner or press Ctrl+C to abort.")
+    try:
+        summary = walker.run()
+        print(
+            f"Finished notifications walk: opened {summary.visited_count} notification(s), "
+            f"expanded {summary.expanded_count} truncated control(s) (reason={summary.stopped_reason})."
+        )
+        if summary.stopped_reason in {"navigated_away_from_linkedin", "captcha_detected"}:
+            return 3
+        return 0
+    except FailsafeAbortError as exc:
+        print(f"\nAborted safely: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

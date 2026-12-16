@@ -16,6 +16,7 @@ dependencies = [
 
 [project.scripts]
 kass-walk-linkedin = "kass_collector_automation.cli:main"
+kass-walk-notifications = "kass_collector_automation.notifications_cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/kass_collector_automation"]

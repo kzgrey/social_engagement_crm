@@ -24,15 +24,26 @@ from kass_collector_automation.mouse import (
     pick_random_screen_point,
     pick_safe_target_point,
 )
+from kass_collector_automation.notifications_walker import (
+    LinkedInNotificationWalker,
+    NotificationWalkConfig,
+    normalize_notification_fingerprint,
+)
 from kass_collector_automation.receiver_client import CaptureReceipt, KnownCaptures
 from kass_collector_automation.windows_chrome_uia import (
     ConversationRow,
+    ExpandButton,
     FilterControl,
     MessagingSnapshot,
+    NotificationItem,
+    NotificationSnapshot,
+    PostExpansionSnapshot,
     WindowsChromeMessagingUIA,
+    classify_linkedin_page,
     clean_conversation_row_title,
     extract_thread_id_from_url,
     is_linkedin_messaging_url,
+    is_linkedin_notifications_url,
     match_filter_label,
 )
 from kass_contracts import RawCapture
@@ -59,6 +70,7 @@ class _FakeInput:
         self.clicks: list[tuple[int, int]] = []
         self.scrolls: list[int] = []
         self.hotkeys: list[str] = []
+        self.typed: list[str] = []
         self._on_scroll = on_scroll
         self._fail_on_move = fail_on_move
 
@@ -84,6 +96,9 @@ class _FakeInput:
 
     def press_hotkey(self, hotkey: str) -> None:
         self.hotkeys.append(hotkey)
+
+    def type_text(self, text: str) -> None:
+        self.typed.append(text)
 
 
 class _FakeReceiver:
@@ -1702,6 +1717,356 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertEqual(summary.captured_thread_ids, ("t-focused", "t-other", "t-archived", "t-spam"))
         # None of the toggle pills to the right (x >= 2330) were ever clicked
         self.assertFalse(any(cx >= 2330 for cx, _cy in inp.clicks))
+
+    def test_parse_hotkey_left_and_alt_plus_left(self) -> None:
+        self.assertEqual(parse_hotkey("alt+left"), ([0x12], 0x25))
+        self.assertEqual(parse_hotkey("ctrl+l"), ([0x11], ord("L")))
+
+    def test_is_linkedin_notifications_url_and_classify_page(self) -> None:
+        self.assertTrue(is_linkedin_notifications_url("https://www.linkedin.com/notifications/"))
+        self.assertTrue(is_linkedin_notifications_url("linkedin.com/notifications/?filter=mentions"))
+        self.assertFalse(is_linkedin_notifications_url("https://www.linkedin.com/messaging/"))
+        self.assertEqual(classify_linkedin_page("https://www.linkedin.com/notifications/"), "notifications")
+        self.assertEqual(classify_linkedin_page("https://www.linkedin.com/feed/update/urn:li:activity:123/"), "post")
+        self.assertEqual(classify_linkedin_page("https://www.linkedin.com/posts/jane-doe_ai-activity-123/"), "post")
+        self.assertEqual(classify_linkedin_page("https://www.linkedin.com/messaging/thread/abc/"), "messaging")
+        self.assertEqual(classify_linkedin_page("https://www.linkedin.com/in/jane-doe/"), "other")
+
+    def test_normalize_notification_fingerprint_stable_across_unread_and_time(self) -> None:
+        fp1 = normalize_notification_fingerprint(
+            "Unread notification. Jane Doe mentioned you in a post: Excited to share 2m Mark as read"
+        )
+        fp2 = normalize_notification_fingerprint(
+            "Jane Doe mentioned you in a post: Excited to share 3m Open the options list"
+        )
+        self.assertEqual(fp1, fp2)
+        self.assertIn("jane doe mentioned you in a post", fp1)
+
+    def test_uia_discovers_notifications_and_safe_target_rect_avoiding_avatar_and_menu(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _Node:
+            def __init__(
+                self,
+                *,
+                name: str = "",
+                control_type: str = "PaneControl",
+                rect: _Rect | None = None,
+                aria: str = "",
+                value: str = "",
+                automation_id: str = "",
+                children=None,
+            ) -> None:
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self.AriaProperties = aria
+                self._value = value
+                self.AutomationId = automation_id
+                self.IsOffscreen = False
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+            def GetValuePattern(self):
+                if not self._value:
+                    return None
+
+                class _VP:
+                    Value = self._value
+
+                return _VP()
+
+        omnibox = _Node(
+            name="Address and search bar",
+            control_type="EditControl",
+            rect=_Rect(200, 40, 1200, 75),
+            automation_id="OmniboxViewViews",
+            value="https://www.linkedin.com/notifications/",
+        )
+        # Global nav button at top should be ignored by notification filter discovery
+        nav_jobs = _Node(name="Jobs", control_type="ButtonControl", rect=_Rect(600, 131, 690, 200))
+        pill_all = _Node(name="All", control_type="ButtonControl", rect=_Rect(520, 235, 590, 275), aria="pressed=true")
+        pill_mentions = _Node(name="Mentions", control_type="ButtonControl", rect=_Rect(600, 235, 720, 275), aria="pressed=false")
+
+        promo_card = _Node(
+            name="Manage your notifications",
+            control_type="GroupControl",
+            rect=_Rect(100, 235, 420, 380),
+        )
+        card1_avatar = _Node(name="Jane Doe", control_type="HyperlinkControl", rect=_Rect(530, 315, 595, 380))
+        card1_body = _Node(
+            name="Jane Doe mentioned you in a post: Big AI Summit",
+            control_type="HyperlinkControl",
+            rect=_Rect(605, 315, 1110, 400),
+        )
+        card1_opts = _Node(name="More options", control_type="ButtonControl", rect=_Rect(1120, 315, 1170, 360))
+        card1 = _Node(
+            name="Unread notification. Jane Doe mentioned you in a post 2h Mark as read",
+            control_type="ArticleControl",
+            rect=_Rect(520, 300, 1180, 430),
+            children=[card1_avatar, card1_body, card1_opts],
+        )
+        card2 = _Node(
+            name="Bob Smith commented on a post where you were mentioned 1d",
+            control_type="ArticleControl",
+            rect=_Rect(520, 432, 1180, 560),
+        )
+
+        doc = _Node(
+            name="Notifications | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(0, 120, 1920, 1080),
+            children=[nav_jobs, pill_all, pill_mentions, promo_card, card1, card2],
+        )
+        win = _Node(
+            name="Notifications | LinkedIn - Google Chrome",
+            control_type="WindowControl",
+            rect=_Rect(0, 0, 1920, 1080),
+            children=[omnibox, doc],
+        )
+        root = _Node(children=[win])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return root
+
+        snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_notifications()
+        self.assertEqual([f.canonical_key for f in snap.filters], ["all", "mentions"])
+        self.assertTrue(snap.filters[0].is_selected)
+        self.assertEqual(len(snap.items), 2)
+        self.assertTrue(snap.items[0].is_unread)
+        self.assertTrue(snap.items[0].is_mention_hint)
+        # Card 1 chose wide body link avoiding left avatar (<=595) & right options (>=1120)
+        self.assertEqual(snap.items[0].target_rect, ScreenRect(605, 315, 1110, 400))
+        # Card 2 fell back to middle band avoiding outer left/right 22%/24%
+        self.assertGreater(snap.items[1].target_rect.left, card2.BoundingRectangle.left + 100)
+        self.assertLess(snap.items[1].target_rect.right, card2.BoundingRectangle.right - 100)
+
+    def test_uia_discovers_post_expand_buttons_excluding_global_nav_more(self) -> None:
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _Node:
+            def __init__(self, *, name: str = "", control_type: str = "PaneControl", rect=None, value: str = "", automation_id: str = "", children=None):
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self._value = value
+                self.AutomationId = automation_id
+                self.AriaProperties = ""
+                self.IsOffscreen = False
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+            def GetValuePattern(self):
+                if not self._value:
+                    return None
+
+                class _VP:
+                    Value = self._value
+
+                return _VP()
+
+        omnibox = _Node(
+            name="Address bar",
+            control_type="EditControl",
+            rect=_Rect(100, 40, 1200, 75),
+            automation_id="OmniboxViewViews",
+            value="https://www.linkedin.com/feed/update/urn:li:activity:999/",
+        )
+        nav_more = _Node(name="More", control_type="ButtonControl", rect=_Rect(1200, 130, 1280, 190))
+        see_more_options = _Node(name="See more messaging options", control_type="ButtonControl", rect=_Rect(900, 240, 960, 280))
+        post_ellipsis = _Node(name="…more", control_type="ButtonControl", rect=_Rect(620, 460, 710, 492))
+        comment_see_more = _Node(name="see more", control_type="ButtonControl", rect=_Rect(650, 740, 740, 770))
+
+        doc = _Node(
+            name="Post | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(0, 120, 1920, 1080),
+            children=[nav_more, see_more_options, post_ellipsis, comment_see_more],
+        )
+        win = _Node(
+            name="Post | LinkedIn - Google Chrome",
+            control_type="WindowControl",
+            rect=_Rect(0, 0, 1920, 1080),
+            children=[omnibox, doc],
+        )
+        root = _Node(children=[win])
+
+        class _FakeAuto:
+            def GetRootControl(self):
+                return root
+
+        post_snap = WindowsChromeMessagingUIA(_auto=_FakeAuto()).inspect_post_expansions()
+        self.assertEqual(post_snap.page_kind, "post")
+        self.assertEqual([b.name for b in post_snap.expand_buttons], ["…more", "see more"])
+
+    def test_notification_walker_navigates_clicks_expands_returns_and_advances(self) -> None:
+        list_rect = ScreenRect(520, 300, 1180, 900)
+        f_all = FilterControl("All", "all", ScreenRect(520, 235, 590, 275), is_selected=True)
+        f_mentions = FilterControl("Mentions", "mentions", ScreenRect(600, 235, 720, 275), is_selected=False)
+        f_mentions_on = FilterControl("Mentions", "mentions", ScreenRect(600, 235, 720, 275), is_selected=True)
+
+        n1_unread = NotificationItem(
+            0,
+            "Unread notification. Jane Doe mentioned you in a post 2m Mark as read",
+            ScreenRect(520, 300, 1180, 420),
+            ScreenRect(600, 315, 1100, 405),
+            True,
+            "n1",
+            is_mention_hint=True,
+        )
+        n1_read = NotificationItem(
+            0,
+            "Jane Doe mentioned you in a post 3m Open the options list",
+            ScreenRect(520, 300, 1180, 420),
+            ScreenRect(600, 315, 1100, 405),
+            False,
+            "n1",
+            is_mention_hint=True,
+        )
+        n2 = NotificationItem(
+            1,
+            "Bob Smith mentioned you in a conversation 1h",
+            ScreenRect(520, 425, 1180, 545),
+            ScreenRect(600, 440, 1100, 530),
+            False,
+            "n2",
+            is_mention_hint=True,
+        )
+
+        expand_btn = ExpandButton("…more", ScreenRect(620, 460, 710, 492))
+
+        class _StatefulNotifUI:
+            def __init__(self) -> None:
+                self.url = "about:blank"
+                self.filter_key = "all"
+                self.post_expanded = False
+                self.n1_read = False
+
+            def focus_chrome_window(self) -> str:
+                return "LinkedIn - Google Chrome"
+
+            def inspect_notifications(self, *, require_linkedin_host: bool = True) -> NotificationSnapshot:
+                if require_linkedin_host and "linkedin.com" not in self.url:
+                    return NotificationSnapshot("Tab", (), None, self.url, "other", "navigated_away_from_linkedin", "off")
+                filters = (f_all, f_mentions_on) if self.filter_key == "mentions" else (f_all, f_mentions)
+                items = (n1_read if self.n1_read else n1_unread, n2) if is_linkedin_notifications_url(self.url) else ()
+                return NotificationSnapshot(
+                    "Notifications | LinkedIn",
+                    items,
+                    list_rect if items else None,
+                    self.url,
+                    classify_linkedin_page(self.url),
+                    filters=filters,
+                )
+
+            def inspect_post_expansions(self) -> PostExpansionSnapshot:
+                kind = classify_linkedin_page(self.url)
+                btns = () if (kind != "post" or self.post_expanded) else (expand_btn,)
+                return PostExpansionSnapshot(
+                    "Post | LinkedIn",
+                    btns,
+                    self.url,
+                    kind,
+                    ScreenRect(400, 200, 1300, 950),
+                )
+
+        ui = _StatefulNotifUI()
+
+        class _NotifInput(_FakeInput):
+            def type_text(self, text: str) -> None:
+                super().type_text(text)
+                self._pending_url = text
+
+            def press_hotkey(self, hotkey: str) -> None:
+                super().press_hotkey(hotkey)
+                if hotkey == "enter" and getattr(self, "_pending_url", ""):
+                    ui.url = self._pending_url
+                    self._pending_url = ""
+                elif hotkey == "alt+left":
+                    ui.url = "https://www.linkedin.com/notifications/"
+
+            def click_left(self, hold_min_s: float = 0.055, hold_max_s: float = 0.125) -> None:
+                super().click_left(hold_min_s, hold_max_s)
+                cx, cy = self.cursor
+                if f_mentions.rect.left <= cx <= f_mentions.rect.right and f_mentions.rect.top <= cy <= f_mentions.rect.bottom:
+                    ui.filter_key = "mentions"
+                elif n1_unread.target_rect.left <= cx <= n1_unread.target_rect.right and n1_unread.target_rect.top <= cy <= n1_unread.target_rect.bottom:
+                    ui.n1_read = True
+                    ui.post_expanded = False
+                    ui.url = "https://www.linkedin.com/feed/update/urn:li:activity:111/"
+                elif expand_btn.rect.left <= cx <= expand_btn.rect.right and expand_btn.rect.top <= cy <= expand_btn.rect.bottom:
+                    ui.post_expanded = True
+                elif n2.target_rect.left <= cx <= n2.target_rect.right and n2.target_rect.top <= cy <= n2.target_rect.bottom:
+                    ui.url = "https://www.linkedin.com/messaging/thread/abc/"
+
+        clock = [0.0]
+        inp = _NotifInput()
+        walker = LinkedInNotificationWalker(
+            ui=ui,
+            input_backend=inp,
+            config=NotificationWalkConfig(
+                notification_filter="Mentions",
+                max_notifications=2,
+                min_delay_s=0.0,
+                max_delay_s=0.0,
+                post_dwell_min_s=0.0,
+                post_dwell_max_s=0.0,
+                expand_scroll_attempts=0,
+                wander_probability=0.0,
+            ),
+            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + max(dt, 0.01)),
+            monotonic_fn=lambda: clock[0],
+            rng=random.Random(1),
+        )
+        summary = walker.run(log=lambda _: None)
+        self.assertEqual(summary.stopped_reason, "max_notifications_reached")
+        self.assertEqual(summary.visited_count, 2)
+        self.assertEqual(summary.expanded_count, 1)
+        self.assertEqual(summary.visited[0].destination_kind, "post")
+        self.assertEqual(summary.visited[0].expansions_clicked, 1)
+        self.assertEqual(summary.visited[1].destination_kind, "messaging")
+        self.assertEqual(inp.typed, ["https://www.linkedin.com/notifications/"])
+        self.assertIn("ctrl+l", inp.hotkeys)
+        self.assertIn("enter", inp.hotkeys)
+        self.assertEqual(inp.hotkeys.count("alt+left"), 2)
+
+    def test_notification_walker_aborts_on_captcha(self) -> None:
+        class _CaptchaUI:
+            def focus_chrome_window(self) -> str:
+                return "LinkedIn - Google Chrome"
+
+            def inspect_notifications(self, *, require_linkedin_host: bool = True) -> NotificationSnapshot:
+                return NotificationSnapshot(
+                    "LinkedIn",
+                    (),
+                    None,
+                    "https://www.linkedin.com/notifications/",
+                    "notifications",
+                    safety_stop_reason="captcha_detected",
+                    safety_stop_detail="Visible CAPTCHA challenge",
+                )
+
+            def inspect_post_expansions(self) -> PostExpansionSnapshot:
+                raise AssertionError("Should not inspect post after safety stop")
+
+        summary = LinkedInNotificationWalker(
+            ui=_CaptchaUI(),
+            input_backend=_FakeInput(),
+            sleep_fn=lambda _dt: None,
+        ).run(log=lambda _: None)
+        self.assertEqual(summary.stopped_reason, "captcha_detected")
+        self.assertEqual(summary.visited_count, 0)
 
 
 if __name__ == "__main__":

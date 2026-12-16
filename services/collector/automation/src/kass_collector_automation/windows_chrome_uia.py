@@ -74,6 +74,37 @@ _MENU_ITEM_CONTROL_TYPES = frozenset(
     }
 )
 _THREAD_URL_RE = re.compile(r"/messaging/thread/([^/?#]+)", re.IGNORECASE)
+_NOTIF_FILTER_ALIASES: tuple[tuple[str, str], ...] = (
+    ("all", "all"),
+    ("jobs", "jobs"),
+    ("my posts", "my posts"),
+    ("mentions", "mentions"),
+    ("comments", "comments"),
+    ("reactions", "reactions"),
+)
+_POST_EXPAND_RE = re.compile(
+    r"^(?:[\u2026.]+\s*(?:see\s+)?more|"
+    r"(?:see|read|show)\s+more(?:\s+(?:text|of\s+this\s+post|description))?|"
+    r"see\s+more,?\s+already\s+reads.*)$",
+    re.IGNORECASE,
+)
+_NOTIF_BOILERPLATE_RE = re.compile(
+    r"^(?:manage your notifications|view settings|notifications settings|"
+    r"improve your notifications|primary navigation|global navigation|"
+    r"try premium|unlock |\s*all\s*|\s*my posts\s*|\s*mentions\s*)$",
+    re.IGNORECASE,
+)
+_NOTIF_TIME_RE = re.compile(
+    r"\b(?:\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|"
+    r"h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)"
+    r"|now|just now|today|yesterday)\b",
+    re.IGNORECASE,
+)
+_NOTIF_ACTION_BUTTON_RE = re.compile(
+    r"^(?:more|options|settings|dismiss|delete|mute|turn off|mark as|"
+    r"like|react|comment|repost|send|open the options|notification settings)\b",
+    re.IGNORECASE,
+)
 
 
 def extract_thread_id_from_url(url: Optional[str]) -> Optional[str]:
@@ -103,22 +134,81 @@ def match_filter_label(raw_name: str) -> tuple[Optional[str], bool]:
     return None, False
 
 
-def is_linkedin_messaging_url(url: str) -> bool:
-    """Return True when the URL is on linkedin.com under the /messaging path."""
+def _split_linkedin_url(url: str) -> Optional[tuple[str, str]]:
     raw = (url or "").strip()
     if not raw:
-        return False
+        return None
     if "://" not in raw:
         raw = f"https://{raw}"
     try:
         parsed = urlsplit(raw)
     except ValueError:
-        return False
+        return None
     host = (parsed.hostname or "").lower()
     if host != "linkedin.com" and not host.endswith(".linkedin.com"):
-        return False
+        return None
     path = parsed.path or "/"
+    return host, path
+
+
+def is_linkedin_url(url: str) -> bool:
+    """Return True when the URL belongs to linkedin.com."""
+    return _split_linkedin_url(url) is not None
+
+
+def is_linkedin_messaging_url(url: str) -> bool:
+    """Return True when the URL is on linkedin.com under the /messaging path."""
+    parts = _split_linkedin_url(url)
+    if parts is None:
+        return False
+    _, path = parts
     return path == "/messaging" or path.startswith("/messaging/")
+
+
+def is_linkedin_notifications_url(url: str) -> bool:
+    """Return True when the URL is on linkedin.com under /notifications."""
+    parts = _split_linkedin_url(url)
+    if parts is None:
+        return False
+    _, path = parts
+    return path == "/notifications" or path.startswith("/notifications/")
+
+
+def classify_linkedin_page(url: Optional[str]) -> str:
+    """Classify the active LinkedIn URL into notifications, post, messaging, or other."""
+    parts = _split_linkedin_url(url or "")
+    if parts is None:
+        return "other"
+    path = parts[1].lower()
+    if path == "/notifications" or path.startswith("/notifications/"):
+        return "notifications"
+    if path == "/messaging" or path.startswith("/messaging/"):
+        return "messaging"
+    if (
+        path.startswith("/feed/update/")
+        or path.startswith("/posts/")
+        or path.startswith("/pulse/")
+        or "/recent-activity/" in path
+        or "urn:li:activity:" in path
+        or "urn:li:ugcpost:" in path
+        or "urn:li:share:" in path
+    ):
+        return "post"
+    return "other"
+
+
+def match_notification_filter_label(raw_name: str) -> Optional[str]:
+    """Map an accessible control Name on /notifications/ to a canonical filter key."""
+    cleaned = " ".join((raw_name or "").split()).strip().lower()
+    if not cleaned:
+        return None
+    cleaned = re.sub(r"[,\.]\s*(?:selected|pressed|checked|active|tab)\b.*$", "", cleaned).strip()
+    cleaned = re.sub(r"\s*\(\d+\)\s*$", "", cleaned).strip()
+    cleaned = re.sub(r"\s+filter$", "", cleaned).strip()
+    for phrase, key in _NOTIF_FILTER_ALIASES:
+        if cleaned == phrase:
+            return key
+    return None
 
 
 @dataclass(frozen=True)
@@ -151,6 +241,46 @@ class MessagingSnapshot:
     safety_stop_detail: Optional[str] = None
     filters: tuple[FilterControl, ...] = ()
     filter_menu_button: Optional[FilterControl] = None
+
+
+@dataclass(frozen=True)
+class NotificationItem:
+    index: int
+    title: str
+    rect: ScreenRect
+    target_rect: ScreenRect
+    is_unread: bool
+    raw_name: str
+    is_mention_hint: bool = False
+
+
+@dataclass(frozen=True)
+class NotificationSnapshot:
+    window_title: str
+    items: tuple[NotificationItem, ...]
+    list_rect: Optional[ScreenRect]
+    page_url: Optional[str] = None
+    page_kind: str = "other"
+    safety_stop_reason: Optional[str] = None
+    safety_stop_detail: Optional[str] = None
+    filters: tuple[FilterControl, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExpandButton:
+    name: str
+    rect: ScreenRect
+
+
+@dataclass(frozen=True)
+class PostExpansionSnapshot:
+    window_title: str
+    expand_buttons: tuple[ExpandButton, ...]
+    page_url: Optional[str] = None
+    page_kind: str = "other"
+    content_rect: Optional[ScreenRect] = None
+    safety_stop_reason: Optional[str] = None
+    safety_stop_detail: Optional[str] = None
 
 
 class MessagingUIBackend(Protocol):
@@ -866,10 +996,23 @@ class WindowsChromeMessagingUIA:
                 )
         return None
 
-    def inspect_messaging(self) -> MessagingSnapshot:
+    def _inspect_page_safety(
+        self,
+        *,
+        require_messaging_path: bool = False,
+        require_linkedin_host: bool = True,
+    ) -> tuple[
+        Any,
+        str,
+        Any,
+        Any,
+        Optional[ScreenRect],
+        Optional[str],
+        Optional[str],
+        Optional[str],
+    ]:
         win = self._find_chrome_window()
         win_title = _safe_name(win) or "Google Chrome"
-
         doc_root = self._find_document_root(win)
         search_root = doc_root or win
         viewport = _safe_rect(doc_root) if doc_root is not None else _safe_rect(win)
@@ -878,23 +1021,59 @@ class WindowsChromeMessagingUIA:
         safety_stop_reason: Optional[str] = None
         safety_stop_detail: Optional[str] = None
 
-        if page_url is not None:
-            if not is_linkedin_messaging_url(page_url):
-                safety_stop_reason = "navigated_away_from_messaging"
-                safety_stop_detail = f"Browser navigated to '{page_url}' (outside /messaging/...)."
-        else:
-            doc_title = _safe_name(doc_root) if doc_root is not None else ""
-            if "messaging" not in win_title.lower() and "messaging" not in doc_title.lower():
-                safety_stop_reason = "navigated_away_from_messaging"
-                safety_stop_detail = (
-                    f"Active window/page title '{win_title}' is no longer LinkedIn Messaging."
-                )
+        if require_messaging_path:
+            if page_url is not None:
+                if not is_linkedin_messaging_url(page_url):
+                    safety_stop_reason = "navigated_away_from_messaging"
+                    safety_stop_detail = f"Browser navigated to '{page_url}' (outside /messaging/...)."
+            else:
+                doc_title = _safe_name(doc_root) if doc_root is not None else ""
+                if "messaging" not in win_title.lower() and "messaging" not in doc_title.lower():
+                    safety_stop_reason = "navigated_away_from_messaging"
+                    safety_stop_detail = (
+                        f"Active window/page title '{win_title}' is no longer LinkedIn Messaging."
+                    )
+        elif require_linkedin_host:
+            if page_url is not None:
+                if not is_linkedin_url(page_url):
+                    safety_stop_reason = "navigated_away_from_linkedin"
+                    safety_stop_detail = f"Browser navigated to '{page_url}' (outside linkedin.com)."
+            else:
+                doc_title = _safe_name(doc_root) if doc_root is not None else ""
+                if "linkedin" not in win_title.lower() and "linkedin" not in doc_title.lower():
+                    safety_stop_reason = "navigated_away_from_linkedin"
+                    safety_stop_detail = (
+                        f"Active window/page title '{win_title}' is no longer LinkedIn."
+                    )
 
         if safety_stop_reason is None:
             captcha_detail = self._detect_visible_captcha(win, doc_root, viewport)
             if captcha_detail:
                 safety_stop_reason = "captcha_detected"
                 safety_stop_detail = captcha_detail
+
+        return (
+            win,
+            win_title,
+            doc_root,
+            search_root,
+            viewport,
+            page_url,
+            safety_stop_reason,
+            safety_stop_detail,
+        )
+
+    def inspect_messaging(self) -> MessagingSnapshot:
+        (
+            _win,
+            win_title,
+            _doc_root,
+            search_root,
+            viewport,
+            page_url,
+            safety_stop_reason,
+            safety_stop_detail,
+        ) = self._inspect_page_safety(require_messaging_path=True)
 
         conv_list_rect: Optional[ScreenRect] = None
         row_viewport = viewport
@@ -956,3 +1135,329 @@ class WindowsChromeMessagingUIA:
             filters=tuple(filters),
             filter_menu_button=filter_menu_button,
         )
+
+    def _discover_notification_filters(
+        self,
+        search_root: Any,
+        *,
+        viewport: Optional[ScreenRect],
+        list_top: Optional[int] = None,
+    ) -> list[FilterControl]:
+        filters: list[FilterControl] = []
+        seen_keys: set[str] = set()
+        vp_top = viewport.top if viewport is not None else 0
+        # Exclude LinkedIn Global Navigation bar (~top 80px of viewport)
+        min_top = vp_top + 70 if viewport is not None and viewport.height > 200 else vp_top
+        max_top = (list_top - 2) if list_top is not None and list_top > min_top + 20 else (vp_top + 380)
+
+        for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
+            ctype = _safe_control_type(ctrl)
+            if ctype not in _FILTER_CONTROL_TYPES and ctype != "HyperlinkControl":
+                continue
+            raw_name = _safe_name(ctrl)
+            key = match_notification_filter_label(raw_name)
+            if key is None or key in seen_keys:
+                continue
+            raw_rect = _safe_rect(ctrl)
+            if raw_rect is None or raw_rect.width < 20 or raw_rect.width > 260 or raw_rect.height < 16 or raw_rect.height > 72:
+                continue
+            clipped = self._clip_filter_rect(ctrl, raw_rect, viewport)
+            if clipped is None:
+                continue
+            if clipped.top < min_top or clipped.top > max_top:
+                continue
+            seen_keys.add(key)
+            filters.append(
+                FilterControl(
+                    name=raw_name,
+                    canonical_key=key,
+                    rect=clipped,
+                    is_selected=_safe_is_selected(ctrl, raw_name),
+                    is_menu_trigger=False,
+                )
+            )
+        filters.sort(key=lambda f: (f.rect.top, f.rect.left))
+        return filters
+
+    def _pick_notification_target_rect(
+        self,
+        card_ctrl: Any,
+        card_rect: ScreenRect,
+        viewport: Optional[ScreenRect],
+    ) -> ScreenRect:
+        """Pick the safe clickable text/link box inside a notification card (avoid avatar & options)."""
+        best_rect: Optional[ScreenRect] = None
+        best_score = -1
+        for desc in _iter_controls(card_ctrl, max_nodes=60):
+            ctype = _safe_control_type(desc)
+            if ctype not in {"HyperlinkControl", "ButtonControl"}:
+                continue
+            dname = _safe_name(desc)
+            if _NOTIF_ACTION_BUTTON_RE.match(dname):
+                continue
+            drect = _safe_rect(desc)
+            if drect is None:
+                continue
+            clipped = self._clip_to_viewport(desc, drect, viewport) if drect.width >= 80 and drect.height >= 44 else self._clip_filter_rect(desc, drect, viewport)
+            if clipped is None:
+                continue
+            # Skip narrow left-edge avatar links or right-edge options triggers
+            if clipped.width < max(140, int(card_rect.width * 0.30)):
+                continue
+            if clipped.left >= card_rect.left + int(card_rect.width * 0.72):
+                continue
+            score = clipped.width * clipped.height
+            if any(tok in dname.lower() for tok in ("mention", "comment", "replied", "post", "tagged")):
+                score += 50000
+            if score > best_score:
+                best_score = score
+                best_rect = clipped
+
+        if best_rect is not None:
+            return best_rect
+
+        # Fallback: safe middle band avoiding left avatar (0..22%) and right "..." menu (76..100%)
+        left = card_rect.left + int(card_rect.width * 0.22)
+        right = card_rect.left + int(card_rect.width * 0.76)
+        top = card_rect.top + int(card_rect.height * 0.16)
+        bottom = card_rect.bottom - int(card_rect.height * 0.16)
+        if right - left >= 40 and bottom - top >= 20:
+            return ScreenRect(left=left, top=top, right=right, bottom=bottom)
+        return card_rect
+
+    def _discover_notification_items(
+        self,
+        search_root: Any,
+        *,
+        viewport: Optional[ScreenRect],
+    ) -> list[NotificationItem]:
+        vp_top = viewport.top if viewport is not None else 0
+        min_top = vp_top + 80 if viewport is not None and viewport.height > 200 else vp_top
+        raw_candidates: list[tuple[Any, ScreenRect, str]] = []
+
+        # Collect leaf-like notification card candidates (ArticleControl, ListItemControl, GroupControl)
+        for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
+            ctype = _safe_control_type(ctrl)
+            if ctype not in {"ArticleControl", "ListItemControl", "GroupControl"}:
+                continue
+            raw_rect = _safe_rect(ctrl)
+            if raw_rect is None or raw_rect.width < 260 or raw_rect.height < 48 or raw_rect.height > 380:
+                continue
+            clipped = self._clip_to_viewport(ctrl, raw_rect, viewport)
+            if clipped is None or clipped.top < min_top:
+                continue
+            text = _collect_control_text(ctrl, max_nodes=80)
+            if not text or len(text) < 12 or _NOTIF_BOILERPLATE_RE.match(text):
+                continue
+            # Ignore filter pill rows masquerading as GroupControl
+            if all(
+                match_notification_filter_label(tok) is not None
+                for tok in text.lower().split()
+                if tok
+            ):
+                continue
+            raw_candidates.append((ctrl, clipped, text))
+
+        # Drop outer wrapper nodes that enclose multiple smaller candidates
+        filtered: list[tuple[Any, ScreenRect, str]] = []
+        for idx, (ctrl, rect, text) in enumerate(raw_candidates):
+            contains_child = False
+            for jdx, (_c2, r2, _t2) in enumerate(raw_candidates):
+                if idx == jdx:
+                    continue
+                if (
+                    r2.left >= rect.left - 4
+                    and r2.right <= rect.right + 4
+                    and r2.top >= rect.top - 4
+                    and r2.bottom <= rect.bottom + 4
+                    and (r2.width * r2.height) < (rect.width * rect.height) * 0.85
+                ):
+                    contains_child = True
+                    break
+            if not contains_child:
+                filtered.append((ctrl, rect, text))
+
+        # When >=2 cards exist, isolate the dominant notification column by left-edge + width
+        if len(filtered) >= 2:
+            clusters: dict[tuple[int, int], list[tuple[Any, ScreenRect, str]]] = {}
+            for item in filtered:
+                bucket = (round(item[1].left / 24), round(item[1].width / 24))
+                clusters.setdefault(bucket, []).append(item)
+            best_cluster = max(
+                clusters.values(),
+                key=lambda group: (
+                    len(group),
+                    sum(1 for _c, _r, t in group if _NOTIF_TIME_RE.search(t)),
+                ),
+            )
+            if len(best_cluster) >= 2:
+                filtered = best_cluster
+
+        filtered.sort(key=lambda entry: (entry[1].top, entry[1].left))
+        deduped: list[NotificationItem] = []
+        seen_rects: list[ScreenRect] = []
+        for ctrl, rect, text in filtered:
+            if any(
+                abs(rect.top - prev.top) <= 10 and abs(rect.left - prev.left) <= 10
+                for prev in seen_rects
+            ):
+                continue
+            seen_rects.append(rect)
+            cleaned = " ".join(text.split()).strip()
+            lowered = cleaned.lower()
+            is_unread = lowered.startswith("unread notification") or "mark as read" in lowered
+            is_mention = (
+                "mention" in lowered
+                or "tagged you" in lowered
+                or "mentioned you" in lowered
+            )
+            target_rect = self._pick_notification_target_rect(ctrl, rect, viewport)
+            deduped.append(
+                NotificationItem(
+                    index=len(deduped),
+                    title=cleaned,
+                    rect=rect,
+                    target_rect=target_rect,
+                    is_unread=is_unread,
+                    raw_name=text,
+                    is_mention_hint=is_mention,
+                )
+            )
+        return deduped
+
+    def inspect_notifications(self, *, require_linkedin_host: bool = True) -> NotificationSnapshot:
+        """Read visible notification cards and filter pills from the active Chrome tab."""
+        (
+            _win,
+            win_title,
+            _doc_root,
+            search_root,
+            viewport,
+            page_url,
+            safety_stop_reason,
+            safety_stop_detail,
+        ) = self._inspect_page_safety(
+            require_messaging_path=False,
+            require_linkedin_host=require_linkedin_host,
+        )
+        page_kind = classify_linkedin_page(page_url)
+        items: list[NotificationItem] = []
+        filters: list[FilterControl] = []
+
+        if safety_stop_reason is None:
+            items = self._discover_notification_items(search_root, viewport=viewport)
+            list_top = min(item.rect.top for item in items) if items else None
+            filters = self._discover_notification_filters(
+                search_root, viewport=viewport, list_top=list_top
+            )
+
+        list_rect: Optional[ScreenRect] = None
+        if items:
+            list_rect = ScreenRect(
+                left=min(i.rect.left for i in items),
+                top=min(i.rect.top for i in items),
+                right=max(i.rect.right for i in items),
+                bottom=max(i.rect.bottom for i in items),
+            )
+
+        return NotificationSnapshot(
+            window_title=win_title,
+            items=tuple(items),
+            list_rect=list_rect,
+            page_url=page_url,
+            page_kind=page_kind,
+            safety_stop_reason=safety_stop_reason,
+            safety_stop_detail=safety_stop_detail,
+            filters=tuple(filters),
+        )
+
+    def inspect_post_expansions(self) -> PostExpansionSnapshot:
+        """Inspect a LinkedIn post/page for truncated text expansion controls ('see more' / '…more')."""
+        (
+            _win,
+            win_title,
+            _doc_root,
+            search_root,
+            viewport,
+            page_url,
+            safety_stop_reason,
+            safety_stop_detail,
+        ) = self._inspect_page_safety(
+            require_messaging_path=False,
+            require_linkedin_host=True,
+        )
+        page_kind = classify_linkedin_page(page_url)
+        expand_buttons: list[ExpandButton] = []
+        seen_rects: list[ScreenRect] = []
+        vp_top = viewport.top if viewport is not None else 0
+        min_top = vp_top + 80 if viewport is not None and viewport.height > 200 else vp_top
+
+        if safety_stop_reason is None:
+            for ctrl in _iter_controls(search_root, max_nodes=self.max_walk_nodes):
+                ctype = _safe_control_type(ctrl)
+                if ctype not in {"ButtonControl", "HyperlinkControl"}:
+                    continue
+                raw_name = _safe_name(ctrl)
+                if not raw_name or not _POST_EXPAND_RE.match(" ".join(raw_name.split())):
+                    continue
+                raw_rect = _safe_rect(ctrl)
+                if raw_rect is None or raw_rect.width < 16 or raw_rect.height < 12:
+                    continue
+                clipped = self._clip_filter_rect(ctrl, raw_rect, viewport)
+                if clipped is None or clipped.top < min_top:
+                    continue
+                if any(
+                    abs(clipped.top - prev.top) <= 6 and abs(clipped.left - prev.left) <= 6
+                    for prev in seen_rects
+                ):
+                    continue
+                seen_rects.append(clipped)
+                expand_buttons.append(ExpandButton(name=raw_name, rect=clipped))
+
+        expand_buttons.sort(key=lambda b: (b.rect.top, b.rect.left))
+        content_rect: Optional[ScreenRect] = None
+        if viewport is not None and viewport.width > 120 and viewport.height > 200:
+            content_rect = ScreenRect(
+                left=viewport.left + int(viewport.width * 0.25),
+                top=viewport.top + 90,
+                right=viewport.left + int(viewport.width * 0.75),
+                bottom=max(viewport.top + 180, viewport.bottom - 40),
+            )
+
+        return PostExpansionSnapshot(
+            window_title=win_title,
+            expand_buttons=tuple(expand_buttons),
+            page_url=page_url,
+            page_kind=page_kind,
+            content_rect=content_rect,
+            safety_stop_reason=safety_stop_reason,
+            safety_stop_detail=safety_stop_detail,
+        )
+
+    def inspect_notification_diagnostics(self) -> list[str]:
+        """Collect lightweight UIA tree diagnostics when notification discovery returns 0 items."""
+        win = self._find_chrome_window()
+        doc_root = self._find_document_root(win)
+        search_root = doc_root or win
+        viewport = _safe_rect(doc_root) if doc_root is not None else _safe_rect(win)
+        lines = [
+            f"Matched Chrome window: {_safe_name(win)} ({_safe_rect(win)})",
+            f"Document root: {_safe_name(doc_root) if doc_root else '<none>'} (viewport={viewport})",
+            f"Omnibox URL: {self._extract_chrome_url(win) or '<unavailable>'}",
+        ]
+        samples: list[str] = []
+        for ctrl in _iter_controls(search_root, max_nodes=min(self.max_walk_nodes, 3000)):
+            ctype = _safe_control_type(ctrl)
+            if ctype not in {"ArticleControl", "ListItemControl", "GroupControl", "ListControl", "ButtonControl"}:
+                continue
+            rect = _safe_rect(ctrl)
+            if rect is None or rect.width < 40 or rect.height < 16:
+                continue
+            txt = (_safe_name(ctrl) or _collect_control_text(ctrl, max_nodes=25)).strip()
+            if not txt:
+                continue
+            samples.append(f"{ctype}: {txt[:80]!r} rect=({rect.left},{rect.top}..{rect.right},{rect.bottom})")
+            if len(samples) >= 25:
+                break
+        lines.extend(f"  {s}" for s in samples)
+        return lines

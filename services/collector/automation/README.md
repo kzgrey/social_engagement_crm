@@ -181,6 +181,27 @@ All CLI flags (`kass-walk-linkedin --help`):
 | `--skip-known-threads` | `false` | Also skip threads whose URL ID is already known in `GET /captures/known` or checkpoint |
 | `--dry-run` | `false` | Inspect Chrome UIA tree and print visible rows, discovered filters, and target coordinates without input |
 
+## Walking LinkedIn Notifications (Iteration 1)
+
+Use `.\scripts\walk-linkedin-notifications.ps1` (`kass-walk-notifications`) to drive Chrome via OS-level keyboard & mouse input only through `https://www.linkedin.com/notifications/`:
+
+1. Focuses Chrome, navigates to `/notifications/` via `Ctrl+L` + Win32 Unicode typing + `Enter` (if not already there), and optionally clicks a filter pill (`--filter Mentions`).
+2. Inspects notification cards via read-only UIA, selects the next unvisited item inside the safe notification body target box, and clicks it with humanized Bezier mouse movement.
+3. On LinkedIn posts (`/feed/update/`, `/posts/`, `/pulse/`), detects truncated `"…more"` / `"see more"` buttons and clicks them to expand the full post content (also gently scrolling to reveal below-the-fold expansion controls).
+4. Presses `Alt+Left` (falling back to Omnibox navigation if needed) to return to `/notifications/`, skips already-visited items even after unread-to-read state changes, scrolls down when needed, and repeats.
+
+Dry-run on Windows first to verify notification card coordinates and visible filter pills:
+
+```powershell
+.\scripts\walk-linkedin-notifications.ps1 --dry-run
+```
+
+Then run Iteration 1 across Mentions (or all notifications):
+
+```powershell
+.\scripts\walk-linkedin-notifications.ps1 --filter Mentions --max-notifications 10
+```
+
 ## Inspecting Captured Conversations
 
 Captured files are written to `<PROJECT_REPOSITORY_PATH>\Default\RawData\LinkedIn\<batch>\` (`0001.html` + `0001.capture.json`). Dry-run the ingestor normalizer against a capture batch using:
