@@ -46,7 +46,7 @@ def create_app(
     def people(
         project_id: Optional[str] = Query(default=None),
         q: Optional[str] = Query(default=None),
-        limit: int = Query(default=100, ge=1, le=500),
+        limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         items = repo.list_people(
@@ -55,7 +55,12 @@ def create_app(
             limit=limit,
             offset=offset,
         )
-        return {"items": items, "count": len(items)}
+        total = (
+            repo.count_people(project_id=project_id or None, q=q or None)
+            if hasattr(repo, "count_people")
+            else len(items)
+        )
+        return {"items": items, "count": len(items), "total": total, "limit": limit, "offset": offset}
 
     @app.get("/api/people/{person_id}")
     def person_detail(person_id: str) -> dict[str, Any]:
@@ -69,7 +74,7 @@ def create_app(
         project_id: Optional[str] = Query(default=None),
         identity_type: Optional[str] = Query(default=None),
         q: Optional[str] = Query(default=None),
-        limit: int = Query(default=100, ge=1, le=500),
+        limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         items = repo.list_identities(
@@ -79,7 +84,16 @@ def create_app(
             limit=limit,
             offset=offset,
         )
-        return {"items": items, "count": len(items)}
+        total = (
+            repo.count_identities(
+                project_id=project_id or None,
+                identity_type=identity_type or None,
+                q=q or None,
+            )
+            if hasattr(repo, "count_identities")
+            else len(items)
+        )
+        return {"items": items, "count": len(items), "total": total, "limit": limit, "offset": offset}
 
     @app.get("/api/identities/{identity_id}")
     def identity_detail(identity_id: str) -> dict[str, Any]:
@@ -92,16 +106,18 @@ def create_app(
     def conversations(
         project_id: Optional[str] = Query(default=None),
         conversation_type: Optional[str] = Query(default=None),
+        has_messages: Optional[str] = Query(default=None),
         q: Optional[str] = Query(default=None),
         intent_id: Optional[str] = Query(default=None),
         action_status: Optional[str] = Query(default=None),
         spam: Optional[str] = Query(default=None),
-        limit: int = Query(default=100, ge=1, le=500),
+        limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         items = repo.list_conversations(
             project_id=project_id or None,
             conversation_type=conversation_type or None,
+            has_messages=has_messages or None,
             q=q or None,
             intent_id=intent_id or None,
             action_status=action_status or None,
@@ -109,7 +125,20 @@ def create_app(
             limit=limit,
             offset=offset,
         )
-        return {"items": items, "count": len(items)}
+        total = (
+            repo.count_conversations(
+                project_id=project_id or None,
+                conversation_type=conversation_type or None,
+                has_messages=has_messages or None,
+                q=q or None,
+                intent_id=intent_id or None,
+                action_status=action_status or None,
+                spam=spam or None,
+            )
+            if hasattr(repo, "count_conversations")
+            else len(items)
+        )
+        return {"items": items, "count": len(items), "total": total, "limit": limit, "offset": offset}
 
     @app.get("/api/conversations/{conversation_id}")
     def conversation_detail(conversation_id: str) -> dict[str, Any]:
@@ -125,7 +154,7 @@ def create_app(
         read_state: Optional[str] = Query(default=None),
         q: Optional[str] = Query(default=None),
         intent_id: Optional[str] = Query(default=None),
-        limit: int = Query(default=100, ge=1, le=500),
+        limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         items = repo.list_notifications(
@@ -137,7 +166,18 @@ def create_app(
             limit=limit,
             offset=offset,
         )
-        return {"items": items, "count": len(items)}
+        total = (
+            repo.count_notifications(
+                project_id=project_id or None,
+                notification_type=notification_type or None,
+                read_state=read_state or None,
+                q=q or None,
+                intent_id=intent_id or None,
+            )
+            if hasattr(repo, "count_notifications")
+            else len(items)
+        )
+        return {"items": items, "count": len(items), "total": total, "limit": limit, "offset": offset}
 
     @app.get("/api/notifications/{notification_id}")
     def notification_detail(notification_id: str) -> dict[str, Any]:
@@ -151,7 +191,7 @@ def create_app(
         project_id: Optional[str] = Query(default=None),
         identity_type: Optional[str] = Query(default=None),
         q: Optional[str] = Query(default=None),
-        limit: int = Query(default=100, ge=1, le=500),
+        limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         items = repo.list_mentions(
@@ -161,7 +201,16 @@ def create_app(
             limit=limit,
             offset=offset,
         )
-        return {"items": items, "count": len(items)}
+        total = (
+            repo.count_mentions(
+                project_id=project_id or None,
+                identity_type=identity_type or None,
+                q=q or None,
+            )
+            if hasattr(repo, "count_mentions")
+            else len(items)
+        )
+        return {"items": items, "count": len(items), "total": total, "limit": limit, "offset": offset}
 
     @app.get("/api/events")
     def events(project_id: Optional[str] = Query(default=None)) -> dict[str, Any]:

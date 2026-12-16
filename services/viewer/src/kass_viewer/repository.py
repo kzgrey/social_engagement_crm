@@ -157,16 +157,27 @@ class PostgresViewerRepository:
 
             cur.execute(
                 f"""
-                SELECT i.id AS intent_id, i.name, COUNT(DISTINCT ci.conversation_id) AS conversation_count,
-                       COUNT(DISTINCT ni.notification_id) AS notification_count
+                WITH conv_cnt AS (
+                    SELECT intent_id, COUNT(DISTINCT conversation_id) AS cnt
+                    FROM enrichment.conversation_intents
+                    {p_where}
+                    GROUP BY intent_id
+                ),
+                notif_cnt AS (
+                    SELECT intent_id, COUNT(DISTINCT notification_id) AS cnt
+                    FROM enrichment.notification_intents
+                    {p_where}
+                    GROUP BY intent_id
+                )
+                SELECT i.id AS intent_id,
+                       i.name,
+                       COALESCE(c.cnt, 0) AS conversation_count,
+                       COALESCE(n.cnt, 0) AS notification_count
                 FROM enrichment.intents i
-                LEFT JOIN enrichment.conversation_intents ci
-                  ON ci.intent_id = i.id {"AND ci.project_id = %s" if project_id else ""}
-                LEFT JOIN enrichment.notification_intents ni
-                  ON ni.intent_id = i.id {"AND ni.project_id = %s" if project_id else ""}
-                GROUP BY i.id, i.name
-                HAVING COUNT(ci.conversation_id) > 0 OR COUNT(ni.notification_id) > 0
-                ORDER BY (COUNT(DISTINCT ci.conversation_id) + COUNT(DISTINCT ni.notification_id)) DESC, i.id ASC
+                LEFT JOIN conv_cnt c ON c.intent_id = i.id
+                LEFT JOIN notif_cnt n ON n.intent_id = i.id
+                WHERE COALESCE(c.cnt, 0) > 0 OR COALESCE(n.cnt, 0) > 0
+                ORDER BY (COALESCE(c.cnt, 0) + COALESCE(n.cnt, 0)) DESC, i.id ASC
                 LIMIT 30
                 """,
                 (project_id, project_id) if project_id else (),
@@ -208,14 +219,11 @@ class PostgresViewerRepository:
                 "schemaGraph": {"nodes": schema_nodes, "edges": SCHEMA_EDGES},
             }
 
-    def list_people(
-        self,
-        *,
-        project_id: Optional[str] = None,
-        q: Optional[str] = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[dict[str, Any]]:
+    @staticmethod
+    def _people_filters(
+        project_id: Optional[str],
+        q: Optional[str],
+    ) -> tuple[str, list[Any]]:
         filters = ["1=1"]
         params: list[Any] = []
         if project_id:
@@ -228,6 +236,32 @@ class PostgresViewerRepository:
                 "WHERE pi2.person_id = p.id AND (pi2.display_name ILIKE %s OR pi2.vanity_name ILIKE %s OR pi2.profile_url ILIKE %s)))"
             )
             params.extend([like, like, like, like])
+        return " AND ".join(filters), params
+
+    def count_people(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        q: Optional[str] = None,
+    ) -> int:
+        where_sql, params = self._people_filters(project_id, q)
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT COUNT(*) AS cnt FROM canonical.people p WHERE {where_sql}",
+                params,
+            )
+            row = cur.fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def list_people(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        q: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        where_sql, params = self._people_filters(project_id, q)
         params.extend([limit, offset])
         with self._cursor() as cur:
             cur.execute(
@@ -236,7 +270,6 @@ class PostgresViewerRepository:
                     p.id,
                     p.project_id,
                     p.name,
-                    p.created_at,
                     COUNT(DISTINCT pi.id) AS identity_count,
                     MAX(pi.profile_url) AS primary_profile_url,
                     MAX(pi.vanity_name) AS primary_vanity_name,
@@ -250,8 +283,8 @@ class PostgresViewerRepository:
                 LEFT JOIN canonical.conversation_participants cp ON cp.platform_identity_id = pi.id
                 LEFT JOIN canonical.mentions mn ON mn.mentioned_identity_id = pi.id
                 LEFT JOIN canonical.notifications n ON n.actor_identity_id = pi.id
-                WHERE {" AND ".join(filters)}
-                GROUP BY p.id, p.project_id, p.name, p.created_at
+                WHERE {where_sql}
+                GROUP BY p.id, p.project_id, p.name
                 ORDER BY conversation_count DESC, mention_count DESC, p.name ASC
                 LIMIT %s OFFSET %s
                 """,
@@ -259,15 +292,12 @@ class PostgresViewerRepository:
             )
             return _json_safe(cur.fetchall())
 
-    def list_identities(
-        self,
-        *,
-        project_id: Optional[str] = None,
-        identity_type: Optional[str] = None,
-        q: Optional[str] = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[dict[str, Any]]:
+    @staticmethod
+    def _identities_filters(
+        project_id: Optional[str],
+        identity_type: Optional[str],
+        q: Optional[str],
+    ) -> tuple[str, list[Any]]:
         filters = ["1=1"]
         params: list[Any] = []
         if project_id:
@@ -282,6 +312,34 @@ class PostgresViewerRepository:
                 "(pi.display_name ILIKE %s OR pi.vanity_name ILIKE %s OR pi.profile_url ILIKE %s OR pi.username ILIKE %s)"
             )
             params.extend([like, like, like, like])
+        return " AND ".join(filters), params
+
+    def count_identities(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        identity_type: Optional[str] = None,
+        q: Optional[str] = None,
+    ) -> int:
+        where_sql, params = self._identities_filters(project_id, identity_type, q)
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT COUNT(*) AS cnt FROM canonical.platform_identities pi WHERE {where_sql}",
+                params,
+            )
+            row = cur.fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def list_identities(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        identity_type: Optional[str] = None,
+        q: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        where_sql, params = self._identities_filters(project_id, identity_type, q)
         params.extend([limit, offset])
         with self._cursor() as cur:
             cur.execute(
@@ -300,7 +358,7 @@ class PostgresViewerRepository:
                     EXISTS (SELECT 1 FROM canonical.platform_connections pc WHERE pc.account_identity_id = pi.id) AS is_account_owner
                 FROM canonical.platform_identities pi
                 LEFT JOIN canonical.people p ON p.id = pi.person_id
-                WHERE {" AND ".join(filters)}
+                WHERE {where_sql}
                 ORDER BY pi.identity_type ASC, COALESCE(pi.display_name, pi.vanity_name, pi.id) ASC
                 LIMIT %s OFFSET %s
                 """,
@@ -311,7 +369,7 @@ class PostgresViewerRepository:
     def get_person_detail(self, person_id: str) -> Optional[dict[str, Any]]:
         with self._cursor() as cur:
             cur.execute(
-                "SELECT id, project_id, name, created_at, updated_at FROM canonical.people WHERE id = %s",
+                "SELECT id, project_id, name FROM canonical.people WHERE id = %s",
                 (person_id,),
             )
             person = cur.fetchone()
@@ -472,18 +530,16 @@ class PostgresViewerRepository:
             mentions = cur.fetchall()
             return _json_safe({"identity": ident, "mentions": mentions})
 
-    def list_conversations(
-        self,
-        *,
-        project_id: Optional[str] = None,
-        conversation_type: Optional[str] = None,
-        q: Optional[str] = None,
-        intent_id: Optional[str] = None,
-        action_status: Optional[str] = None,
-        spam: Optional[str] = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[dict[str, Any]]:
+    @staticmethod
+    def _conversations_filters(
+        project_id: Optional[str],
+        conversation_type: Optional[str],
+        has_messages: Optional[str],
+        q: Optional[str],
+        intent_id: Optional[str],
+        action_status: Optional[str],
+        spam: Optional[str],
+    ) -> tuple[str, list[Any]]:
         filters = ["1=1"]
         params: list[Any] = []
         if project_id:
@@ -492,6 +548,10 @@ class PostgresViewerRepository:
         if conversation_type:
             filters.append("COALESCE(c.conversation_type, 'direct_message') = %s")
             params.append(conversation_type)
+        if has_messages == "with_messages":
+            filters.append("EXISTS (SELECT 1 FROM canonical.messages hm WHERE hm.conversation_id = c.id)")
+        elif has_messages == "empty":
+            filters.append("NOT EXISTS (SELECT 1 FROM canonical.messages hm WHERE hm.conversation_id = c.id)")
         if q:
             like = f"%{q.strip()}%"
             filters.append(
@@ -510,6 +570,51 @@ class PostgresViewerRepository:
             filters.append("COALESCE(ca.is_spam, FALSE) = TRUE")
         elif spam == "exclude":
             filters.append("COALESCE(ca.is_spam, FALSE) = FALSE")
+        return " AND ".join(filters), params
+
+    def count_conversations(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        conversation_type: Optional[str] = None,
+        has_messages: Optional[str] = None,
+        q: Optional[str] = None,
+        intent_id: Optional[str] = None,
+        action_status: Optional[str] = None,
+        spam: Optional[str] = None,
+    ) -> int:
+        where_sql, params = self._conversations_filters(
+            project_id, conversation_type, has_messages, q, intent_id, action_status, spam
+        )
+        with self._cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM canonical.conversations c
+                LEFT JOIN enrichment.conversation_assessments ca ON ca.conversation_id = c.id
+                WHERE {where_sql}
+                """,
+                params,
+            )
+            row = cur.fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def list_conversations(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        conversation_type: Optional[str] = None,
+        has_messages: Optional[str] = None,
+        q: Optional[str] = None,
+        intent_id: Optional[str] = None,
+        action_status: Optional[str] = None,
+        spam: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        where_sql, params = self._conversations_filters(
+            project_id, conversation_type, has_messages, q, intent_id, action_status, spam
+        )
         params.extend([limit, offset])
         with self._cursor() as cur:
             cur.execute(
@@ -538,11 +643,11 @@ class PostgresViewerRepository:
                 ) msg_agg ON msg_agg.conversation_id = c.id
                 LEFT JOIN enrichment.conversation_assessments ca ON ca.conversation_id = c.id
                 LEFT JOIN enrichment.conversation_intents ci ON ci.conversation_id = c.id
-                WHERE {" AND ".join(filters)}
+                WHERE {where_sql}
                 GROUP BY c.id, c.project_id, c.platform_id, c.subject, c.conversation_type, c.source_url,
                          c.revision, c.updated_at, msg_agg.message_count, msg_agg.latest_message_at,
                          ca.is_spam, ca.action_owner, ca.action_status, ca.action_summary
-                ORDER BY COALESCE(msg_agg.latest_message_at, c.updated_at) DESC, c.id ASC
+                ORDER BY msg_agg.latest_message_at DESC NULLS LAST, msg_agg.message_count DESC NULLS LAST, c.updated_at DESC, c.id ASC
                 LIMIT %s OFFSET %s
                 """,
                 params,
@@ -749,17 +854,14 @@ class PostgresViewerRepository:
                 "graph": {"nodes": nodes, "edges": edges},
             })
 
-    def list_notifications(
-        self,
-        *,
-        project_id: Optional[str] = None,
-        notification_type: Optional[str] = None,
-        read_state: Optional[str] = None,
-        q: Optional[str] = None,
-        intent_id: Optional[str] = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[dict[str, Any]]:
+    @staticmethod
+    def _notifications_filters(
+        project_id: Optional[str],
+        notification_type: Optional[str],
+        read_state: Optional[str],
+        q: Optional[str],
+        intent_id: Optional[str],
+    ) -> tuple[str, list[Any]]:
         filters = ["1=1"]
         params: list[Any] = []
         if project_id:
@@ -781,6 +883,49 @@ class PostgresViewerRepository:
                 "EXISTS (SELECT 1 FROM enrichment.notification_intents ni2 WHERE ni2.notification_id = n.id AND ni2.intent_id = %s)"
             )
             params.append(intent_id)
+        return " AND ".join(filters), params
+
+    def count_notifications(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        notification_type: Optional[str] = None,
+        read_state: Optional[str] = None,
+        q: Optional[str] = None,
+        intent_id: Optional[str] = None,
+    ) -> int:
+        where_sql, params = self._notifications_filters(
+            project_id, notification_type, read_state, q, intent_id
+        )
+        with self._cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM canonical.notifications n
+                LEFT JOIN canonical.platform_identities pi_act ON pi_act.id = n.actor_identity_id
+                LEFT JOIN canonical.conversations rc
+                  ON n.related_object_type = 'Conversation' AND rc.id = n.related_object_id
+                WHERE {where_sql}
+                """,
+                params,
+            )
+            row = cur.fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def list_notifications(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        notification_type: Optional[str] = None,
+        read_state: Optional[str] = None,
+        q: Optional[str] = None,
+        intent_id: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        where_sql, params = self._notifications_filters(
+            project_id, notification_type, read_state, q, intent_id
+        )
         params.extend([limit, offset])
         with self._cursor() as cur:
             cur.execute(
@@ -811,7 +956,7 @@ class PostgresViewerRepository:
                   ON n.related_object_type = 'Conversation' AND rc.id = n.related_object_id
                 LEFT JOIN enrichment.notification_assessments na ON na.notification_id = n.id
                 LEFT JOIN enrichment.notification_intents ni ON ni.notification_id = n.id
-                WHERE {" AND ".join(filters)}
+                WHERE {where_sql}
                 GROUP BY n.id, n.project_id, n.type, n.summary, n.target_url, n.related_object_type,
                          n.related_object_id, n.relative_timestamp, n.created_at, n.read_at,
                          n.actor_identity_id, pi_act.person_id, p_act.name, pi_act.display_name,
@@ -924,15 +1069,12 @@ class PostgresViewerRepository:
                 "graph": {"nodes": nodes, "edges": edges},
             })
 
-    def list_mentions(
-        self,
-        *,
-        project_id: Optional[str] = None,
-        identity_type: Optional[str] = None,
-        q: Optional[str] = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[dict[str, Any]]:
+    @staticmethod
+    def _mentions_filters(
+        project_id: Optional[str],
+        identity_type: Optional[str],
+        q: Optional[str],
+    ) -> tuple[str, list[Any]]:
         filters = ["1=1"]
         params: list[Any] = []
         if project_id:
@@ -947,6 +1089,41 @@ class PostgresViewerRepository:
                 "(mn.mention_text ILIKE %s OR pi.display_name ILIKE %s OR p.name ILIKE %s OR m.content ILIKE %s)"
             )
             params.extend([like, like, like, like])
+        return " AND ".join(filters), params
+
+    def count_mentions(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        identity_type: Optional[str] = None,
+        q: Optional[str] = None,
+    ) -> int:
+        where_sql, params = self._mentions_filters(project_id, identity_type, q)
+        with self._cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM canonical.mentions mn
+                JOIN canonical.messages m ON m.id = mn.message_id
+                LEFT JOIN canonical.platform_identities pi ON pi.id = mn.mentioned_identity_id
+                LEFT JOIN canonical.people p ON p.id = pi.person_id
+                WHERE {where_sql}
+                """,
+                params,
+            )
+            row = cur.fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def list_mentions(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        identity_type: Optional[str] = None,
+        q: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        where_sql, params = self._mentions_filters(project_id, identity_type, q)
         params.extend([limit, offset])
         with self._cursor() as cur:
             cur.execute(
@@ -973,7 +1150,7 @@ class PostgresViewerRepository:
                 LEFT JOIN canonical.conversations c ON c.id = m.conversation_id
                 LEFT JOIN canonical.platform_identities pi ON pi.id = mn.mentioned_identity_id
                 LEFT JOIN canonical.people p ON p.id = pi.person_id
-                WHERE {" AND ".join(filters)}
+                WHERE {where_sql}
                 ORDER BY mn.created_at DESC, mn.id ASC
                 LIMIT %s OFFSET %s
                 """,

@@ -24,6 +24,15 @@
         <span class="control-label">Search</span>
         <input id="global-search" type="search" placeholder="Filter active tab (name, text, URL)..." autocomplete="off">
       </label>
+      <label class="control-field">
+        <span class="control-label">Rows/Page</span>
+        <select id="page-size-select" aria-label="Rows per page">
+          <option value="100">100</option>
+          <option value="200" selected>200</option>
+          <option value="500">500</option>
+          <option value="1000">1000</option>
+        </select>
+      </label>
       <button type="button" id="refresh-btn" class="btn-secondary">Refresh</button>
       <button type="button" id="theme-toggle" class="btn-secondary" aria-label="Toggle color theme">Theme: Auto</button>
     </div>
@@ -45,6 +54,10 @@
 
   <main class="main-content">
     <div id="table-status" role="status" class="visually-hidden"></div>
+    <div id="error-banner" class="error-banner" role="alert" hidden>
+      <span id="error-banner-text"></span>
+      <button type="button" id="error-banner-close" class="btn-secondary">Dismiss</button>
+    </div>
 
     <section role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" tabindex="0">
       <div class="overview-grid">
@@ -104,6 +117,14 @@
             <option value="">All channels</option>
             <option value="direct_message">direct_message</option>
             <option value="feed_post">feed_post</option>
+          </select>
+        </label>
+        <label class="inline-filter">
+          <span>Messages</span>
+          <select id="conv-messages-filter">
+            <option value="">All conversations</option>
+            <option value="with_messages">With messages only</option>
+            <option value="empty">Zero-message stubs</option>
           </select>
         </label>
         <label class="inline-filter">

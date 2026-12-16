@@ -3,6 +3,9 @@ const state = {
   search: '',
   activeView: 'overview',
   overview: null,
+  limit: 200,
+  offsets: {},
+  intentFilter: '',
 };
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -34,10 +37,27 @@ const svgEl = (tag, attrs = {}, children = []) => {
     if (v !== undefined && v !== null) node.setAttribute(k, String(v));
   }
   for (const child of Array.isArray(children) ? children : [children]) {
-    if (child) node.appendChild(child);
+    if (child === null || child === undefined || child === false) continue;
+    node.appendChild(child instanceof Node ? child : document.createTextNode(String(child)));
   }
   return node;
 };
+
+function showError(message) {
+  const banner = document.getElementById('error-banner');
+  const text = document.getElementById('error-banner-text');
+  if (banner && text) {
+    text.textContent = message;
+    banner.hidden = false;
+  }
+}
+
+function clearError() {
+  const banner = document.getElementById('error-banner');
+  if (banner) banner.hidden = true;
+}
+
+document.getElementById('error-banner-close').addEventListener('click', clearError);
 
 async function apiGet(path, params = {}) {
   const url = new URL(path, window.location.origin);
@@ -197,6 +217,7 @@ function renderSchemaGraph(graph) {
   }
 
   const targetTabMap = {
+    'canonical.projects': 'overview',
     'canonical.people': 'people',
     'canonical.platform_identities': 'identities',
     'canonical.platform_connections': 'identities',
@@ -205,6 +226,10 @@ function renderSchemaGraph(graph) {
     'canonical.messages': 'conversations',
     'canonical.mentions': 'mentions',
     'canonical.notifications': 'notifications',
+    'enrichment.intents': 'conversations',
+    'enrichment.conversation_intents': 'conversations',
+    'enrichment.conversation_assessments': 'conversations',
+    'enrichment.notification_intents': 'notifications',
     'enrichment.events': 'events',
     'ingestor.capture_files': 'events',
   };
@@ -536,6 +561,7 @@ async function openNotificationInspector(notifId) {
 }
 
 async function loadOverview() {
+  clearError();
   const data = await apiGet('/api/overview', { project_id: state.projectId });
   state.overview = data;
 
@@ -576,122 +602,212 @@ async function loadOverview() {
       ? [el('p', { className: 'muted', textContent: 'No classified intents yet.' })]
       : top.map((t) => {
           const total = (t.conversation_count || 0) + (t.notification_count || 0);
-          return el('div', { className: 'intent-bar-row' }, [
-            el('div', { className: 'intent-bar-meta' }, [
-              el('span', { textContent: t.intent_id }),
-              el('span', { className: 'muted', textContent: `${t.conversation_count} conv / ${t.notification_count} notif` }),
-            ]),
-            el('div', { className: 'intent-bar-track' }, [
-              el('div', { className: 'intent-bar-fill', style: `width: ${Math.round((total / maxTotal) * 100)}%` }),
+          return el('button', {
+            type: 'button',
+            className: 'intent-bar-btn',
+            onClick: () => {
+              state.intentFilter = t.intent_id;
+              state.offsets.conversations = 0;
+              activateTab('conversations');
+            },
+          }, [
+            el('div', { className: 'intent-bar-row' }, [
+              el('div', { className: 'intent-bar-meta' }, [
+                el('span', { textContent: t.intent_id }),
+                el('span', { className: 'muted', textContent: `${t.conversation_count} conv / ${t.notification_count} notif` }),
+              ]),
+              el('div', { className: 'intent-bar-track' }, [
+                el('div', { className: 'intent-bar-fill', style: `width: ${Math.round((total / maxTotal) * 100)}%` }),
+              ]),
             ]),
           ]);
         }))
   );
 }
 
+function buildPaginationBar({ view, total, limit, offset, count }) {
+  const start = count === 0 ? 0 : offset + 1;
+  const end = offset + count;
+  const hasPrev = offset > 0;
+  const hasNext = offset + count < total;
+  return el('div', { className: 'pagination-bar' }, [
+    el('span', { textContent: `Showing ${start.toLocaleString()}–${end.toLocaleString()} of ${Number(total || 0).toLocaleString()}` }),
+    el('div', { className: 'pagination-actions' }, [
+      el('button', {
+        type: 'button',
+        className: 'btn-secondary',
+        textContent: 'Previous',
+        ...(hasPrev ? {} : { disabled: 'true' }),
+        onClick: () => {
+          state.offsets[view] = Math.max(0, offset - limit);
+          runLoadActiveTab();
+        },
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn-secondary',
+        textContent: 'Next',
+        ...(hasNext ? {} : { disabled: 'true' }),
+        onClick: () => {
+          state.offsets[view] = offset + limit;
+          runLoadActiveTab();
+        },
+      }),
+    ]),
+  ]);
+}
+
 async function loadActiveTab() {
+  clearError();
   const view = state.activeView;
   if (view === 'overview') return loadOverview();
+  const limit = state.limit;
+  const offset = state.offsets[view] || 0;
 
   if (view === 'people') {
-    const { items } = await apiGet('/api/people', { project_id: state.projectId, q: state.search });
-    document.getElementById('people-table-host').replaceChildren(buildSortableTable({
-      id: 'people-table',
-      caption: 'Resolved People',
-      rows: items,
-      onRowClick: (r) => openPersonInspector(r.id),
-      columns: [
-        { key: 'name', label: 'Name', render: (r) => [el('strong', { textContent: r.name }), r.is_account_owner ? makeBadge('owner', 'badge-canonical') : null] },
-        { key: 'project_id', label: 'Project' },
-        { key: 'identity_count', label: 'Identities', type: 'number' },
-        { key: 'conversation_count', label: 'Conversations', type: 'number' },
-        { key: 'mention_count', label: 'Mentions', type: 'number' },
-        { key: 'notification_actor_count', label: 'Notifications', type: 'number' },
-        { key: 'primary_profile_url', label: 'Profile URL', render: (r) => r.primary_profile_url ? el('a', { href: r.primary_profile_url, target: '_blank', rel: 'noopener noreferrer', textContent: r.primary_vanity_name || r.primary_profile_url }) : '—' },
-      ],
-    }));
+    const res = await apiGet('/api/people', { project_id: state.projectId, q: state.search, limit, offset });
+    document.getElementById('people-table-host').replaceChildren(
+      buildSortableTable({
+        id: 'people-table',
+        caption: `Resolved People (${res.total ?? res.items.length} total)`,
+        rows: res.items,
+        onRowClick: (r) => openPersonInspector(r.id).catch((e) => showError(`Failed to load person: ${e.message}`)),
+        columns: [
+          { key: 'name', label: 'Name', render: (r) => [el('strong', { textContent: r.name }), r.is_account_owner ? makeBadge('owner', 'badge-canonical') : null] },
+          { key: 'project_id', label: 'Project' },
+          { key: 'identity_count', label: 'Identities', type: 'number' },
+          { key: 'conversation_count', label: 'Conversations', type: 'number' },
+          { key: 'mention_count', label: 'Mentions', type: 'number' },
+          { key: 'notification_actor_count', label: 'Notifications', type: 'number' },
+          { key: 'primary_profile_url', label: 'Profile URL', render: (r) => r.primary_profile_url ? el('a', { href: r.primary_profile_url, target: '_blank', rel: 'noopener noreferrer', textContent: r.primary_vanity_name || r.primary_profile_url }) : '—' },
+        ],
+      }),
+      buildPaginationBar({ view, total: res.total ?? res.items.length, limit, offset, count: res.items.length })
+    );
   } else if (view === 'identities') {
-    const { items } = await apiGet('/api/identities', {
+    const res = await apiGet('/api/identities', {
       project_id: state.projectId,
       identity_type: document.getElementById('identity-type-filter').value,
       q: state.search,
+      limit,
+      offset,
     });
-    document.getElementById('identities-table-host').replaceChildren(buildSortableTable({
-      id: 'identities-table',
-      caption: 'Platform Identities',
-      rows: items,
-      onRowClick: (r) => openIdentityInspector(r.id),
-      columns: [
-        { key: 'display_name', label: 'Display Name', render: (r) => r.display_name || r.vanity_name || r.id },
-        { key: 'identity_type', label: 'Type', render: (r) => makeBadge(r.identity_type) },
-        { key: 'person_name', label: 'Linked Person', render: (r) => r.person_name || 'Unresolved / Non-person' },
-        { key: 'vanity_name', label: 'Vanity' },
-        { key: 'project_id', label: 'Project' },
-      ],
-    }));
+    document.getElementById('identities-table-host').replaceChildren(
+      buildSortableTable({
+        id: 'identities-table',
+        caption: `Platform Identities (${res.total ?? res.items.length} total)`,
+        rows: res.items,
+        onRowClick: (r) => openIdentityInspector(r.id).catch((e) => showError(`Failed to load identity: ${e.message}`)),
+        columns: [
+          { key: 'display_name', label: 'Display Name', render: (r) => r.display_name || r.vanity_name || r.id },
+          { key: 'identity_type', label: 'Type', render: (r) => makeBadge(r.identity_type) },
+          { key: 'person_name', label: 'Linked Person', render: (r) => r.person_name || 'Unresolved / Non-person' },
+          { key: 'vanity_name', label: 'Vanity' },
+          { key: 'project_id', label: 'Project' },
+        ],
+      }),
+      buildPaginationBar({ view, total: res.total ?? res.items.length, limit, offset, count: res.items.length })
+    );
   } else if (view === 'conversations') {
-    const { items } = await apiGet('/api/conversations', {
+    const res = await apiGet('/api/conversations', {
       project_id: state.projectId,
       conversation_type: document.getElementById('conv-type-filter').value,
+      has_messages: document.getElementById('conv-messages-filter').value,
       action_status: document.getElementById('conv-action-filter').value,
       spam: document.getElementById('conv-spam-filter').value,
+      intent_id: state.intentFilter,
       q: state.search,
+      limit,
+      offset,
     });
-    document.getElementById('conversations-table-host').replaceChildren(buildSortableTable({
-      id: 'conversations-table',
-      caption: 'Conversations & Feed Posts',
-      rows: items,
-      onRowClick: (r) => openConversationInspector(r.id),
-      columns: [
-        { key: 'subject', label: 'Subject', render: (r) => r.subject || r.id },
-        { key: 'conversation_type', label: 'Channel', render: (r) => makeBadge(r.conversation_type, 'badge-canonical') },
-        { key: 'message_count', label: 'Messages', type: 'number' },
-        { key: 'intent_ids', label: 'Intents', sortable: false, render: (r) => (r.intent_ids || []).map((id) => makeBadge(id, 'badge-enrichment')) },
-        { key: 'action_status', label: 'Action', render: (r) => r.action_status ? `${r.action_owner || 'none'} / ${r.action_status}` : '—' },
-        { key: 'is_spam', label: 'Spam', render: (r) => r.is_spam ? makeBadge('SPAM', 'badge-spam') : 'No' },
-        { key: 'latest_message_at', label: 'Latest Activity', sortValue: (r) => r.latest_message_at || r.updated_at || '', render: (r) => fmtDate(r.latest_message_at || r.updated_at) },
-      ],
-    }));
+    const host = document.getElementById('conversations-table-host');
+    const nodes = [];
+    if (state.intentFilter) {
+      nodes.push(el('div', { className: 'panel-toolbar' }, [
+        el('span', { className: 'filter-pill' }, [
+          `Intent: ${state.intentFilter}`,
+          el('button', {
+            type: 'button',
+            className: 'link-btn',
+            textContent: '× clear',
+            onClick: () => {
+              state.intentFilter = '';
+              state.offsets.conversations = 0;
+              runLoadActiveTab();
+            },
+          }),
+        ]),
+      ]));
+    }
+    nodes.push(
+      buildSortableTable({
+        id: 'conversations-table',
+        caption: `Conversations & Feed Posts (${res.total ?? res.items.length} total)`,
+        rows: res.items,
+        onRowClick: (r) => openConversationInspector(r.id).catch((e) => showError(`Failed to load conversation: ${e.message}`)),
+        columns: [
+          { key: 'subject', label: 'Subject', render: (r) => r.subject || r.id },
+          { key: 'conversation_type', label: 'Channel', render: (r) => makeBadge(r.conversation_type, 'badge-canonical') },
+          { key: 'message_count', label: 'Messages', type: 'number' },
+          { key: 'intent_ids', label: 'Intents', sortable: false, render: (r) => (r.intent_ids || []).map((id) => makeBadge(id, 'badge-enrichment')) },
+          { key: 'action_status', label: 'Action', render: (r) => r.action_status ? `${r.action_owner || 'none'} / ${r.action_status}` : '—' },
+          { key: 'is_spam', label: 'Spam', render: (r) => r.is_spam ? makeBadge('SPAM', 'badge-spam') : 'No' },
+          { key: 'latest_message_at', label: 'Latest Activity', sortValue: (r) => r.latest_message_at || r.updated_at || '', render: (r) => fmtDate(r.latest_message_at || r.updated_at) },
+        ],
+      }),
+      buildPaginationBar({ view, total: res.total ?? res.items.length, limit, offset, count: res.items.length })
+    );
+    host.replaceChildren(...nodes);
   } else if (view === 'notifications') {
-    const { items } = await apiGet('/api/notifications', {
+    const res = await apiGet('/api/notifications', {
       project_id: state.projectId,
       notification_type: document.getElementById('notif-type-filter').value,
       read_state: document.getElementById('notif-read-filter').value,
       q: state.search,
+      limit,
+      offset,
     });
-    document.getElementById('notifications-table-host').replaceChildren(buildSortableTable({
-      id: 'notifications-table',
-      caption: 'Notifications',
-      rows: items,
-      onRowClick: (r) => openNotificationInspector(r.id),
-      columns: [
-        { key: 'type', label: 'Type', render: (r) => makeBadge(r.type, 'badge-ingestor') },
-        { key: 'actor_name', label: 'Actor', render: (r) => r.actor_name || '—' },
-        { key: 'summary', label: 'Summary', render: (r) => (r.summary || '—').slice(0, 120) },
-        { key: 'intent_ids', label: 'Intents', sortable: false, render: (r) => (r.intent_ids || []).map((id) => makeBadge(id, 'badge-enrichment')) },
-        { key: 'read_at', label: 'State', render: (r) => r.read_at ? 'Read' : makeBadge('Unread', 'badge-canonical') },
-        { key: 'created_at', label: 'Timestamp', render: (r) => r.relative_timestamp || fmtDate(r.created_at) },
-      ],
-    }));
+    document.getElementById('notifications-table-host').replaceChildren(
+      buildSortableTable({
+        id: 'notifications-table',
+        caption: `Notifications (${res.total ?? res.items.length} total)`,
+        rows: res.items,
+        onRowClick: (r) => openNotificationInspector(r.id).catch((e) => showError(`Failed to load notification: ${e.message}`)),
+        columns: [
+          { key: 'type', label: 'Type', render: (r) => makeBadge(r.type, 'badge-ingestor') },
+          { key: 'actor_name', label: 'Actor', render: (r) => r.actor_name || '—' },
+          { key: 'summary', label: 'Summary', render: (r) => (r.summary || '—').slice(0, 120) },
+          { key: 'intent_ids', label: 'Intents', sortable: false, render: (r) => (r.intent_ids || []).map((id) => makeBadge(id, 'badge-enrichment')) },
+          { key: 'read_at', label: 'State', render: (r) => r.read_at ? 'Read' : makeBadge('Unread', 'badge-canonical') },
+          { key: 'created_at', label: 'Timestamp', render: (r) => r.relative_timestamp || fmtDate(r.created_at) },
+        ],
+      }),
+      buildPaginationBar({ view, total: res.total ?? res.items.length, limit, offset, count: res.items.length })
+    );
   } else if (view === 'mentions') {
-    const { items } = await apiGet('/api/mentions', {
+    const res = await apiGet('/api/mentions', {
       project_id: state.projectId,
       identity_type: document.getElementById('mention-type-filter').value,
       q: state.search,
+      limit,
+      offset,
     });
-    document.getElementById('mentions-table-host').replaceChildren(buildSortableTable({
-      id: 'mentions-table',
-      caption: 'Explicit @Mentions',
-      rows: items,
-      onRowClick: (r) => r.conversation_id && openConversationInspector(r.conversation_id),
-      columns: [
-        { key: 'mention_text', label: 'Mention Text' },
-        { key: 'mentioned_identity_type', label: 'Target Type', render: (r) => makeBadge(r.mentioned_identity_type || 'unknown') },
-        { key: 'mentioned_name', label: 'Resolved Entity' },
-        { key: 'conversation_subject', label: 'Source Post / Thread', render: (r) => r.conversation_subject || r.conversation_id || '—' },
-        { key: 'message_preview', label: 'Context Snippet' },
-      ],
-    }));
+    document.getElementById('mentions-table-host').replaceChildren(
+      buildSortableTable({
+        id: 'mentions-table',
+        caption: `Explicit @Mentions (${res.total ?? res.items.length} total)`,
+        rows: res.items,
+        onRowClick: (r) => r.conversation_id && openConversationInspector(r.conversation_id).catch((e) => showError(`Failed to load conversation: ${e.message}`)),
+        columns: [
+          { key: 'mention_text', label: 'Mention Text' },
+          { key: 'mentioned_identity_type', label: 'Target Type', render: (r) => makeBadge(r.mentioned_identity_type || 'unknown') },
+          { key: 'mentioned_name', label: 'Resolved Entity' },
+          { key: 'conversation_subject', label: 'Source Post / Thread', render: (r) => r.conversation_subject || r.conversation_id || '—' },
+          { key: 'message_preview', label: 'Context Snippet' },
+        ],
+      }),
+      buildPaginationBar({ view, total: res.total ?? res.items.length, limit, offset, count: res.items.length })
+    );
   } else if (view === 'events') {
     const [{ items: evItems }, { items: capItems }] = await Promise.all([
       apiGet('/api/events', { project_id: state.projectId }),
@@ -721,6 +837,20 @@ async function loadActiveTab() {
   }
 }
 
+function runLoadOverview() {
+  return loadOverview().catch((err) => {
+    console.error('Failed to load overview:', err);
+    showError(`Failed to load overview: ${err.message}`);
+  });
+}
+
+function runLoadActiveTab() {
+  return loadActiveTab().catch((err) => {
+    console.error(`Failed to load tab "${state.activeView}":`, err);
+    showError(`Failed to load ${state.activeView}: ${err.message}`);
+  });
+}
+
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 const panels = [...document.querySelectorAll('[role="tabpanel"]')];
 
@@ -737,7 +867,7 @@ function activateTab(viewName) {
     if (active) panel.setAttribute('tabindex', '0');
     else panel.removeAttribute('tabindex');
   }
-  loadActiveTab();
+  runLoadActiveTab();
 }
 
 for (const tab of tabs) {
@@ -760,32 +890,44 @@ for (const tab of tabs) {
 
 document.getElementById('project-select').addEventListener('change', (e) => {
   state.projectId = e.target.value;
-  loadOverview();
-  if (state.activeView !== 'overview') loadActiveTab();
+  state.offsets = {};
+  runLoadOverview();
+  if (state.activeView !== 'overview') runLoadActiveTab();
+});
+
+document.getElementById('page-size-select').addEventListener('change', (e) => {
+  state.limit = Number(e.target.value) || 200;
+  state.offsets = {};
+  if (state.activeView !== 'overview') runLoadActiveTab();
 });
 
 let searchTimer = null;
 document.getElementById('global-search').addEventListener('input', (e) => {
   state.search = e.target.value.trim();
+  state.offsets[state.activeView] = 0;
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => loadActiveTab(), 220);
+  searchTimer = setTimeout(() => runLoadActiveTab(), 220);
 });
 
 document.getElementById('refresh-btn').addEventListener('click', () => {
-  loadOverview();
-  if (state.activeView !== 'overview') loadActiveTab();
+  runLoadOverview();
+  if (state.activeView !== 'overview') runLoadActiveTab();
 });
 
 for (const id of [
   'identity-type-filter',
   'conv-type-filter',
+  'conv-messages-filter',
   'conv-action-filter',
   'conv-spam-filter',
   'notif-type-filter',
   'notif-read-filter',
   'mention-type-filter',
 ]) {
-  document.getElementById(id).addEventListener('change', () => loadActiveTab());
+  document.getElementById(id).addEventListener('change', () => {
+    state.offsets[state.activeView] = 0;
+    runLoadActiveTab();
+  });
 }
 
 const themeModes = ['', 'dark', 'light'];
@@ -798,6 +940,4 @@ document.getElementById('theme-toggle').addEventListener('click', (e) => {
   e.currentTarget.textContent = `Theme: ${mode ? mode[0].toUpperCase() + mode.slice(1) : 'Auto'}`;
 });
 
-loadOverview().catch((err) => {
-  console.error('Failed to load overview:', err);
-});
+runLoadOverview();

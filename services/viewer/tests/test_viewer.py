@@ -107,15 +107,36 @@ class ViewerRepositoryTests(unittest.TestCase):
             [{"id": "m1", "conversation_id": "c1", "conversation_subject": "Keynote", "conversation_type": "direct_message", "content": "Hi @Ada", "created_at": now}],
             [{"id": "n1", "type": "mention", "summary": "Mentioned you", "role": "actor", "created_at": now}],
         ]
-        repo, _ = _make_repo(responses)
+        repo, cursor = _make_repo(responses)
         detail = repo.get_person_detail("p1")
         assert detail is not None
         self.assertEqual(detail["person"]["name"], "Ada Lovelace")
+        self.assertNotIn("created_at", cursor.executed[0][0])
+        self.assertNotIn("updated_at", cursor.executed[0][0])
         node_ids = {n["id"] for n in detail["graph"]["nodes"]}
         self.assertIn("person:p1", node_ids)
         self.assertIn("identity:id1", node_ids)
         self.assertIn("conv:c1", node_ids)
         self.assertIn("notif:n1", node_ids)
+
+    def test_list_people_and_conversations_pagination_and_filters(self) -> None:
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        repo, cursor = _make_repo([
+            [{"cnt": 883}],
+            [{"id": "p1", "project_id": "ZackKass_LinkedIn", "name": "Ada Lovelace", "identity_count": 1, "conversation_count": 2, "mention_count": 0, "notification_actor_count": 0}],
+            [{"cnt": 882}],
+            [{"id": "c1", "project_id": "ZackKass_LinkedIn", "subject": "Keynote", "conversation_type": "direct_message", "message_count": 4, "latest_message_at": now}],
+        ])
+        self.assertEqual(repo.count_people(project_id="ZackKass_LinkedIn"), 883)
+        people = repo.list_people(project_id="ZackKass_LinkedIn", limit=200, offset=0)
+        self.assertEqual(len(people), 1)
+        self.assertNotIn("p.created_at", cursor.executed[1][0])
+
+        self.assertEqual(repo.count_conversations(has_messages="with_messages"), 882)
+        convs = repo.list_conversations(has_messages="with_messages", limit=200, offset=0)
+        self.assertEqual(len(convs), 1)
+        self.assertIn("EXISTS (SELECT 1 FROM canonical.messages", cursor.executed[2][0])
+        self.assertIn("EXISTS (SELECT 1 FROM canonical.messages", cursor.executed[3][0])
 
     def test_get_conversation_detail_separates_participants_and_mentions(self) -> None:
         now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
@@ -236,12 +257,17 @@ class ViewerAppTests(unittest.TestCase):
 
     def test_api_routes_and_404s(self) -> None:
         self.assertEqual(self.client.get("/api/overview").json()["counts"]["people"], 2)
-        self.assertEqual(self.client.get("/api/people").json()["count"], 1)
+        people_res = self.client.get("/api/people?limit=200&offset=0").json()
+        self.assertEqual(people_res["count"], 1)
+        self.assertEqual(people_res["total"], 1)
+        self.assertEqual(people_res["limit"], 200)
         self.assertEqual(self.client.get("/api/people/p1").json()["person"]["id"], "p1")
         self.assertEqual(self.client.get("/api/people/missing").status_code, 404)
         self.assertEqual(self.client.get("/api/identities").json()["count"], 1)
         self.assertEqual(self.client.get("/api/identities/missing").status_code, 404)
-        self.assertEqual(self.client.get("/api/conversations").json()["count"], 1)
+        conv_res = self.client.get("/api/conversations?has_messages=with_messages").json()
+        self.assertEqual(conv_res["count"], 1)
+        self.assertEqual(conv_res["total"], 1)
         self.assertEqual(self.client.get("/api/conversations/c1").json()["conversation"]["id"], "c1")
         self.assertEqual(self.client.get("/api/conversations/missing").status_code, 404)
         self.assertEqual(self.client.get("/api/notifications").json()["count"], 1)
