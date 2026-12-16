@@ -115,10 +115,11 @@ try {
     -e (Join-Path $RepoRoot 'services\collector\automation') `
     -e (Join-Path $RepoRoot 'services\ingestor') `
     -e (Join-Path $RepoRoot 'services\enricher') `
-    -e (Join-Path $RepoRoot 'services\publisher')
+    -e (Join-Path $RepoRoot 'services\publisher') `
+    -e (Join-Path $RepoRoot 'services\viewer')
   if ($LASTEXITCODE -ne 0) { throw 'pip install failed.' }
 
-  & $VenvPython -c "import kass_contracts, kass_canonical, kass_collector_automation, kass_ingestor, kass_enricher, kass_publisher, httpx, psycopg; print('All workspace packages verified cleanly.')"
+  & $VenvPython -c "import kass_contracts, kass_canonical, kass_collector_automation, kass_ingestor, kass_enricher, kass_publisher, kass_viewer, httpx, psycopg; print('All workspace packages verified cleanly.')"
   if ($LASTEXITCODE -ne 0) { throw 'Import verification failed.' }
 
   Write-Host ''

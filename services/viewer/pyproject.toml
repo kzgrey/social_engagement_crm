@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kass-viewer"
+version = "0.1.0"
+description = "Read-only web explorer for canonical entities, enrichment outputs, and cross-table relationships."
+requires-python = ">=3.10"
+dependencies = [
+  "kass-contracts",
+  "fastapi>=0.115",
+  "uvicorn>=0.32",
+  "psycopg[binary]>=3.2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kass_viewer"]

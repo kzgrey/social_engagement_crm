@@ -1,0 +1,33 @@
+[CmdletBinding()]
+param(
+  [Parameter(ValueFromRemainingArguments = $true)]
+  [string[]]$CliArgs
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot '_common.ps1')
+$cfg = Get-StackConfig
+Set-StackEnvironment -Config $cfg | Out-Null
+
+if ([string]::IsNullOrWhiteSpace($env:DATABASE_URL)) {
+  $env:DATABASE_URL = "postgresql+psycopg://$($cfg.PostgresUser):$($cfg.PostgresPassword)@127.0.0.1:$($cfg.PostgresPort)/$($cfg.PostgresDb)"
+}
+$env:PORT = $cfg.ViewerPort
+$env:HOST = $cfg.Host
+
+$PythonPaths = @(
+  (Join-Path $RepoRoot 'packages\contracts\src'),
+  (Join-Path $RepoRoot 'services\viewer\src')
+)
+$Joined = ($PythonPaths -join [System.IO.Path]::PathSeparator)
+if ($env:PYTHONPATH) {
+  $env:PYTHONPATH = "$Joined$([System.IO.Path]::PathSeparator)$($env:PYTHONPATH)"
+} else {
+  $env:PYTHONPATH = $Joined
+}
+
+$pySource = Resolve-RepoPython
+& $pySource -m kass_viewer @CliArgs
+exit $LASTEXITCODE

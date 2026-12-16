@@ -254,6 +254,7 @@ function Get-StackConfig {
     IngestorPort          = Resolve-Val 'INGESTOR_PORT' '8791'
     IngestPollInterval    = Resolve-Val 'INGEST_POLL_INTERVAL_SECONDS' '5.0'
     EnricherPort          = Resolve-Val 'ENRICHER_PORT' '8792'
+    ViewerPort            = Resolve-Val 'VIEWER_PORT' '8794'
     EnrichPollInterval    = Resolve-Val 'ENRICH_POLL_INTERVAL_SECONDS' '10.0'
     EnrichBatchSize       = Resolve-Val 'ENRICH_BATCH_SIZE' '25'
     OpenAiApiKey          = Resolve-Val 'OPENAI_API_KEY' ''
@@ -288,6 +289,7 @@ function Set-StackEnvironment {
   $env:INGESTOR_PORT = $Config.IngestorPort
   $env:INGEST_POLL_INTERVAL_SECONDS = $Config.IngestPollInterval
   $env:ENRICHER_PORT = $Config.EnricherPort
+  $env:VIEWER_PORT = $Config.ViewerPort
   $env:ENRICH_POLL_INTERVAL_SECONDS = $Config.EnrichPollInterval
   $env:ENRICH_BATCH_SIZE = $Config.EnrichBatchSize
   $env:OPENAI_API_KEY = $Config.OpenAiApiKey
@@ -353,6 +355,7 @@ function Write-StackSummary {
   Write-Output "  Ingestor Stats   : http://127.0.0.1:$($Config.IngestorPort)/stats"
   Write-Output "  Enricher Health  : http://127.0.0.1:$($Config.EnricherPort)/health"
   Write-Output "  Enricher Stats   : http://127.0.0.1:$($Config.EnricherPort)/stats"
+  Write-Output "  CRM Viewer       : http://127.0.0.1:$($Config.ViewerPort)/"
   Write-Output "  Postgres         : 127.0.0.1:$($Config.PostgresPort) (db=$($Config.PostgresDb), user=$($Config.PostgresUser))"
   Write-Output "  Captures Folder  : $($Config.ProjectRepositoryPath)"
   Write-Output ''

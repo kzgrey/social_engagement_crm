@@ -112,9 +112,10 @@ echo "Installing workspace packages and services into ${VENV_DIR}..."
   -e "${REPO_ROOT}/services/collector/automation" \
   -e "${REPO_ROOT}/services/ingestor" \
   -e "${REPO_ROOT}/services/enricher" \
-  -e "${REPO_ROOT}/services/publisher"
+  -e "${REPO_ROOT}/services/publisher" \
+  -e "${REPO_ROOT}/services/viewer"
 
-"$VENV_PY" -c "import kass_contracts, kass_canonical, kass_ingestor, kass_enricher, kass_publisher, httpx, psycopg; print('All workspace packages verified cleanly.')"
+"$VENV_PY" -c "import kass_contracts, kass_canonical, kass_ingestor, kass_enricher, kass_publisher, kass_viewer, httpx, psycopg; print('All workspace packages verified cleanly.')"
 
 echo ""
 echo "Setup complete. All scripts in ./scripts/ automatically use ${VENV_DIR}."

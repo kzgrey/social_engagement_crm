@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Kass Social Engagement CRM — Database & Relationship Explorer</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <h1>Social Engagement CRM</h1>
+      <p class="subtitle">Database &amp; Relationship Explorer</p>
+    </div>
+    <div class="topbar-controls">
+      <label class="control-field">
+        <span class="control-label">Project</span>
+        <select id="project-select" aria-label="Filter by project">
+          <option value="">All Projects</option>
+        </select>
+      </label>
+      <label class="control-field control-search">
+        <span class="control-label">Search</span>
+        <input id="global-search" type="search" placeholder="Filter active tab (name, text, URL)..." autocomplete="off">
+      </label>
+      <button type="button" id="refresh-btn" class="btn-secondary">Refresh</button>
+      <button type="button" id="theme-toggle" class="btn-secondary" aria-label="Toggle color theme">Theme: Auto</button>
+    </div>
+  </header>
+
+  <section class="kpi-strip" id="kpi-strip" aria-label="Database summary metrics"></section>
+
+  <nav class="tabs-bar" aria-label="Explorer sections">
+    <div role="tablist" aria-label="Database views" class="tablist">
+      <button type="button" role="tab" id="tab-overview" aria-selected="true" data-view="overview">Schema &amp; Overview</button>
+      <button type="button" role="tab" id="tab-people" aria-selected="false" data-view="people">People</button>
+      <button type="button" role="tab" id="tab-identities" aria-selected="false" data-view="identities">Platform Identities</button>
+      <button type="button" role="tab" id="tab-conversations" aria-selected="false" data-view="conversations">Conversations &amp; Posts</button>
+      <button type="button" role="tab" id="tab-notifications" aria-selected="false" data-view="notifications">Notifications</button>
+      <button type="button" role="tab" id="tab-mentions" aria-selected="false" data-view="mentions">Mentions</button>
+      <button type="button" role="tab" id="tab-events" aria-selected="false" data-view="events">Events &amp; Captures</button>
+    </div>
+  </nav>
+
+  <main class="main-content">
+    <div id="table-status" role="status" class="visually-hidden"></div>
+
+    <section role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" tabindex="0">
+      <div class="overview-grid">
+        <div class="card card-wide">
+          <div class="card-header">
+            <div>
+              <h2>Database Schema &amp; Foreign-Key Relationships</h2>
+              <p class="muted">Click a table node to browse its records. Live row counts reflect the active project filter.</p>
+            </div>
+            <div class="legend">
+              <span class="badge badge-canonical">canonical</span>
+              <span class="badge badge-enrichment">enrichment</span>
+              <span class="badge badge-ingestor">ingestor</span>
+            </div>
+          </div>
+          <div class="graph-scroll">
+            <svg id="schema-graph" class="schema-svg" viewBox="0 0 1040 585" role="img" aria-label="Database entity relationship diagram"></svg>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h2>Top Classified Intents</h2>
+            <p class="muted">Conversations + Notifications</p>
+          </div>
+          <div id="top-intents-list" class="intent-bars"></div>
+        </div>
+      </div>
+    </section>
+
+    <section role="tabpanel" id="panel-people" aria-labelledby="tab-people" hidden>
+      <div class="panel-toolbar">
+        <span class="muted">Click any person row to inspect linked identities, conversations, mentions, and notifications.</span>
+      </div>
+      <div id="people-table-host"></div>
+    </section>
+
+    <section role="tabpanel" id="panel-identities" aria-labelledby="tab-identities" hidden>
+      <div class="panel-toolbar">
+        <label class="inline-filter">
+          <span>Type</span>
+          <select id="identity-type-filter">
+            <option value="">All types</option>
+            <option value="person">person</option>
+            <option value="organization">organization</option>
+            <option value="unknown">unknown</option>
+          </select>
+        </label>
+      </div>
+      <div id="identities-table-host"></div>
+    </section>
+
+    <section role="tabpanel" id="panel-conversations" aria-labelledby="tab-conversations" hidden>
+      <div class="panel-toolbar">
+        <label class="inline-filter">
+          <span>Channel</span>
+          <select id="conv-type-filter">
+            <option value="">All channels</option>
+            <option value="direct_message">direct_message</option>
+            <option value="feed_post">feed_post</option>
+          </select>
+        </label>
+        <label class="inline-filter">
+          <span>Action Status</span>
+          <select id="conv-action-filter">
+            <option value="">All statuses</option>
+            <option value="awaiting_our_reply">awaiting_our_reply</option>
+            <option value="awaiting_their_reply">awaiting_their_reply</option>
+            <option value="scheduled">scheduled</option>
+            <option value="completed">completed</option>
+            <option value="no_action">no_action</option>
+          </select>
+        </label>
+        <label class="inline-filter">
+          <span>Spam</span>
+          <select id="conv-spam-filter">
+            <option value="">All</option>
+            <option value="exclude">Exclude Spam</option>
+            <option value="only">Spam Only</option>
+          </select>
+        </label>
+      </div>
+      <div id="conversations-table-host"></div>
+    </section>
+
+    <section role="tabpanel" id="panel-notifications" aria-labelledby="tab-notifications" hidden>
+      <div class="panel-toolbar">
+        <label class="inline-filter">
+          <span>Type</span>
+          <select id="notif-type-filter">
+            <option value="">All types</option>
+            <option value="mention">mention</option>
+            <option value="comment">comment</option>
+            <option value="message">message</option>
+            <option value="repost">repost</option>
+            <option value="reaction">reaction</option>
+            <option value="connection">connection</option>
+          </select>
+        </label>
+        <label class="inline-filter">
+          <span>State</span>
+          <select id="notif-read-filter">
+            <option value="">All</option>
+            <option value="unread">Unread</option>
+            <option value="read">Read</option>
+          </select>
+        </label>
+      </div>
+      <div id="notifications-table-host"></div>
+    </section>
+
+    <section role="tabpanel" id="panel-mentions" aria-labelledby="tab-mentions" hidden>
+      <div class="panel-toolbar">
+        <label class="inline-filter">
+          <span>Target Type</span>
+          <select id="mention-type-filter">
+            <option value="">All targets</option>
+            <option value="person">person</option>
+            <option value="organization">organization</option>
+          </select>
+        </label>
+      </div>
+      <div id="mentions-table-host"></div>
+    </section>
+
+    <section role="tabpanel" id="panel-events" aria-labelledby="tab-events" hidden>
+      <div class="events-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2>Canonical Events &amp; Aliases</h2>
+          </div>
+          <div id="events-table-host"></div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h2>Recent Ingestion Ledger</h2>
+          </div>
+          <div id="captures-table-host"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="inspector-dialog" closedby="any" aria-labelledby="inspector-title">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <div>
+          <span id="inspector-kind" class="badge"></span>
+          <h2 id="inspector-title">Inspector</h2>
+        </div>
+        <button type="button" id="inspector-close" class="btn-secondary" aria-label="Close inspector">Close</button>
+      </div>
+      <div id="inspector-body" class="dialog-body"></div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

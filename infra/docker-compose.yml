@@ -110,5 +110,28 @@ services:
     ports:
       - "127.0.0.1:8793:8793"
 
+  viewer:
+    build:
+      context: ..
+      dockerfile: services/viewer/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HOST: 0.0.0.0
+      PORT: ${VIEWER_PORT:-8794}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-kass}:${POSTGRES_PASSWORD:-kass}@postgres:5432/${POSTGRES_DB:-kass_crm}
+    ports:
+      - "127.0.0.1:${VIEWER_PORT:-8794}:${VIEWER_PORT:-8794}"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8794') + '/health')\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
 volumes:
   postgres_data:

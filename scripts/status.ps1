@@ -60,7 +60,8 @@ $endpoints = @(
   @{ Label = 'Ingestor Health '; Url = "http://127.0.0.1:$($cfg.IngestorPort)/health" },
   @{ Label = 'Ingestor Stats  '; Url = "http://127.0.0.1:$($cfg.IngestorPort)/stats" },
   @{ Label = 'Enricher Health '; Url = "http://127.0.0.1:$($cfg.EnricherPort)/health" },
-  @{ Label = 'Enricher Stats  '; Url = "http://127.0.0.1:$($cfg.EnricherPort)/stats" }
+  @{ Label = 'Enricher Stats  '; Url = "http://127.0.0.1:$($cfg.EnricherPort)/stats" },
+  @{ Label = 'Viewer Health   '; Url = "http://127.0.0.1:$($cfg.ViewerPort)/health" }
 )
 foreach ($ep in $endpoints) {
   try {

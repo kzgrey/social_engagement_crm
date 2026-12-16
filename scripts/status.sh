@@ -90,4 +90,7 @@ if command -v curl >/dev/null 2>&1; then
   printf '  Enricher Stats   (%s): ' "http://127.0.0.1:${ENRICHER_PORT}/stats"
   curl -fsS "http://127.0.0.1:${ENRICHER_PORT}/stats" 2>/dev/null || printf '(unreachable)'
   echo ""
+  printf '  Viewer Health    (%s): ' "http://127.0.0.1:${VIEWER_PORT}/health"
+  curl -fsS "http://127.0.0.1:${VIEWER_PORT}/health" 2>/dev/null || printf '(unreachable)'
+  echo ""
 fi
