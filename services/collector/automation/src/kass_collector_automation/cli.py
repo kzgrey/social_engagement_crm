@@ -165,6 +165,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Visible filters: {filter_desc or 'none'} (menu={menu_desc})")
         else:
             print("Visible filters: none (menu=none)")
+        if len(snap.filters) <= 1 and snap.filter_menu_button is None:
             if hasattr(ui, "inspect_filter_diagnostics"):
                 print("Filter-area UIA controls:")
                 for line in ui.inspect_filter_diagnostics():
