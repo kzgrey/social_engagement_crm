@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.scripts]
+kass-publish = "kass_publisher.cli:main"
 kass-monday-inspect = "kass_publisher.destinations.monday.cli:main"
 
 [tool.hatch.build.targets.wheel]

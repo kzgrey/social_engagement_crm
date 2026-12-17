@@ -260,8 +260,15 @@ function Get-StackConfig {
     OpenAiApiKey          = Resolve-Val 'OPENAI_API_KEY' ''
     OpenAiModel           = Resolve-Val 'OPENAI_MODEL' 'gpt-4o-mini'
     OpenAiBaseUrl         = Resolve-Val 'OPENAI_BASE_URL' 'https://api.openai.com/v1'
-    EnrichReplyToneGuide  = Resolve-Val 'ENRICH_REPLY_TONE_GUIDE' ''
-    BackupDir             = Resolve-Val 'DB_BACKUP_DIR' (Join-Path $RepoRoot 'backups')
+    EnrichReplyToneGuide       = Resolve-Val 'ENRICH_REPLY_TONE_GUIDE' ''
+    BackupDir                  = Resolve-Val 'DB_BACKUP_DIR' (Join-Path $RepoRoot 'backups')
+    PublisherPort              = Resolve-Val 'PUBLISHER_PORT' '8793'
+    MondayApiToken             = Resolve-Val 'MONDAY_API_TOKEN' ''
+    MondayApiVersion           = Resolve-Val 'MONDAY_API_VERSION' '2024-10'
+    MondayPublishProjectId     = Resolve-Val 'MONDAY_PUBLISH_PROJECT_ID' ''
+    MondayDestinationConnId    = Resolve-Val 'MONDAY_DESTINATION_CONNECTION_ID' 'monday-content-workspace'
+    MondayWorkspaceId          = Resolve-Val 'MONDAY_WORKSPACE_ID' ''
+    MondayConversationsBoardId = Resolve-Val 'MONDAY_CONVERSATIONS_BOARD_ID' ''
   }
 }
 
@@ -296,6 +303,13 @@ function Set-StackEnvironment {
   $env:OPENAI_MODEL = $Config.OpenAiModel
   $env:OPENAI_BASE_URL = $Config.OpenAiBaseUrl
   $env:ENRICH_REPLY_TONE_GUIDE = $Config.EnrichReplyToneGuide
+  $env:PUBLISHER_PORT = $Config.PublisherPort
+  $env:MONDAY_API_TOKEN = $Config.MondayApiToken
+  $env:MONDAY_API_VERSION = $Config.MondayApiVersion
+  $env:MONDAY_PUBLISH_PROJECT_ID = $Config.MondayPublishProjectId
+  $env:MONDAY_DESTINATION_CONNECTION_ID = $Config.MondayDestinationConnId
+  $env:MONDAY_WORKSPACE_ID = $Config.MondayWorkspaceId
+  $env:MONDAY_CONVERSATIONS_BOARD_ID = $Config.MondayConversationsBoardId
   return $repoPath
 }
 

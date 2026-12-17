@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Optional, Protocol
 
 from kass_canonical import PublishingReference
 from kass_contracts import ChangeOperation, PublishingResult, PublishingStatus
@@ -14,6 +14,16 @@ class DestinationAdapter(Protocol):
     def update_record(
         self, external_id: str, entity_type: str, entity_id: str, revision: int
     ) -> None: ...
+
+
+class PublishingStore(Protocol):
+    def get_reference(
+        self, destination_connection_id: str, entity_type: str, entity_id: str
+    ) -> PublishingReference | None: ...
+
+    def save_reference(self, ref: PublishingReference) -> None: ...
+
+    def record_result(self, result: PublishingResult) -> None: ...
 
 
 class InMemoryPublishingStore:
@@ -43,7 +53,7 @@ class PublisherService:
         destination_connection_id: str,
         destination_scope: str,
         adapter: DestinationAdapter,
-        store: InMemoryPublishingStore,
+        store: PublishingStore,
     ) -> None:
         self.destination_connection_id = destination_connection_id
         self.destination_scope = destination_scope
@@ -56,12 +66,14 @@ class PublisherService:
         entity_type: str,
         entity_id: str,
         revision: int,
+        destination_object_type: str = "item",
+        payload_sha256: Optional[str] = None,
     ) -> PublishingResult:
         existing_ref = self.store.get_reference(
             self.destination_connection_id, entity_type, entity_id
         )
 
-        # Reconcile uncertain prior creates before attempting another create (Section 6.3)
+        # Reconcile uncertain prior creates before attempting another create
         if existing_ref is None:
             reconciled_id = self.adapter.find_existing_id(entity_type, entity_id)
             if reconciled_id is not None:
@@ -69,10 +81,11 @@ class PublisherService:
                     destination_connection_id=self.destination_connection_id,
                     entity_type=entity_type,
                     entity_id=entity_id,
-                    destination_object_type="item",
+                    destination_object_type=destination_object_type,
                     destination_scope=self.destination_scope,
                     destination_external_id=reconciled_id,
                     last_published_revision=0,
+                    payload_sha256=None,
                 )
                 self.store.save_reference(existing_ref)
 
@@ -83,7 +96,14 @@ class PublisherService:
             if existing_ref is None:
                 external_id = self.adapter.create_record(entity_type, entity_id, revision)
             else:
-                if existing_ref.last_published_revision >= revision:
+                unchanged_hash = (
+                    payload_sha256 is not None
+                    and existing_ref.payload_sha256 is not None
+                    and existing_ref.payload_sha256 == payload_sha256
+                )
+                if existing_ref.last_published_revision >= revision and (
+                    payload_sha256 is None or unchanged_hash or existing_ref.payload_sha256 is None
+                ):
                     result = PublishingResult(
                         destination_connection_id=self.destination_connection_id,
                         entity_type=entity_type,
@@ -100,27 +120,35 @@ class PublisherService:
                 )
 
             assert external_id is not None
+            next_revision = (
+                max(revision, existing_ref.last_published_revision + 1)
+                if (existing_ref is not None and payload_sha256 is not None and existing_ref.payload_sha256 != payload_sha256)
+                else revision
+            )
             self.store.save_reference(
                 PublishingReference(
                     destination_connection_id=self.destination_connection_id,
                     entity_type=entity_type,
                     entity_id=entity_id,
-                    destination_object_type="item",
+                    destination_object_type=destination_object_type,
                     destination_scope=self.destination_scope,
                     destination_external_id=external_id,
-                    last_published_revision=revision,
+                    last_published_revision=next_revision,
+                    payload_sha256=payload_sha256,
                 )
             )
             result = PublishingResult(
                 destination_connection_id=self.destination_connection_id,
                 entity_type=entity_type,
                 entity_id=entity_id,
-                published_revision=revision,
+                published_revision=next_revision,
                 operation=operation,
                 status=PublishingStatus.SUCCEEDED,
                 destination_external_id=external_id,
             )
-        except Exception as exc:  # noqa: BLE001
+            self.store.record_result(result)
+            return result
+        except Exception as exc:
             result = PublishingResult(
                 destination_connection_id=self.destination_connection_id,
                 entity_type=entity_type,
@@ -131,6 +159,5 @@ class PublisherService:
                 destination_external_id=external_id,
                 failure_reason=str(exc),
             )
-
-        self.store.record_result(result)
-        return result
+            self.store.record_result(result)
+            return result

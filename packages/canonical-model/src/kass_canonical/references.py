@@ -72,3 +72,4 @@ class PublishingReference:
     destination_external_id: str
     last_published_revision: int
     last_published_at: datetime = field(default_factory=_utc_now)
+    payload_sha256: Optional[str] = None

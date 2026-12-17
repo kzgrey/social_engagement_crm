@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+from typing import Any, Mapping, Optional
+
+from kass_contracts import find_repo_root, parse_env_file
+
+
+DEFAULT_MONDAY_CONNECTION_ID = "monday-content-workspace"
+DEFAULT_CONTENT_WORKSPACE_ID = "13568966"
+DEFAULT_SANDBOX_WORKSPACE_ID = "14549224"
+
+STAFF_OWNED_COLUMN_KEYS = frozenset(
+    {
+        "assigned_staff",
+        "staff_status",
+        "staff_notes",
+        "relationship_notes",
+        "promoted_crm_lead",
+        "content_pipeline_link",
+    }
+)
+
+
+def resolve_publish_project_id(
+    explicit_project_id: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    env_paths: Optional[list[Path]] = None,
+) -> str:
+    """Resolve and strictly validate the single CRM project_id bound to Monday.com publishing.
+
+    Monday.com boards remain completely unaware of the `project` concept; this binding exists
+    solely in backend configuration so captures from other accounts never leak into Monday.
+    """
+    raw = (explicit_project_id or "").strip()
+    if not raw:
+        source_env = env if env is not None else os.environ
+        raw = (source_env.get("MONDAY_PUBLISH_PROJECT_ID") or "").strip()
+    if not raw:
+        paths = env_paths if env_paths is not None else [find_repo_root() / ".env", Path.cwd() / ".env"]
+        for path in paths:
+            parsed = parse_env_file(path)
+            cand = (parsed.get("MONDAY_PUBLISH_PROJECT_ID") or "").strip()
+            if cand:
+                raw = cand
+                break
+
+    if not raw:
+        raise ValueError(
+            "MONDAY_PUBLISH_PROJECT_ID must be set to a single PostgreSQL project_id "
+            "(e.g. 'ZackKass_LinkedIn') before publishing."
+        )
+    if raw.upper() == "ALL" or "*" in raw or "," in raw or ";" in raw:
+        raise ValueError(
+            f"Invalid MONDAY_PUBLISH_PROJECT_ID '{raw}': only a single project_id may sync to Monday.com."
+        )
+    return raw
+
+
+@dataclass(frozen=True)
+class MondayBoardMapping:
+    board_id: str = ""
+    canonical_id_column_id: str = ""
+    groups: dict[str, str] = field(default_factory=dict)
+    columns: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MondayPublisherConfig:
+    project_id: str
+    destination_connection_id: str = DEFAULT_MONDAY_CONNECTION_ID
+    workspace_id: str = DEFAULT_CONTENT_WORKSPACE_ID
+    people: MondayBoardMapping = field(default_factory=MondayBoardMapping)
+    conversations: MondayBoardMapping = field(default_factory=MondayBoardMapping)
+    posts: MondayBoardMapping = field(default_factory=MondayBoardMapping)
+    notifications: MondayBoardMapping = field(default_factory=MondayBoardMapping)
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        project_id: Optional[str] = None,
+        config_path: Optional[Path] = None,
+    ) -> MondayPublisherConfig:
+        resolved_project = resolve_publish_project_id(project_id)
+        cfg_file_raw = str(config_path) if config_path else os.environ.get("MONDAY_CONFIG_FILE", "").strip()
+        raw_json: dict[str, Any] = {}
+        if cfg_file_raw:
+            cfg_file = Path(cfg_file_raw)
+            if not cfg_file.is_file():
+                raise ValueError(f"MONDAY_CONFIG_FILE not found: {cfg_file}")
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError(f"MONDAY_CONFIG_FILE must contain a JSON object: {cfg_file}")
+            raw_json = loaded
+
+        def _board(section_key: str, env_prefix: str) -> MondayBoardMapping:
+            sec = raw_json.get(section_key)
+            sec_dict = sec if isinstance(sec, dict) else {}
+            board_id = (
+                os.environ.get(f"{env_prefix}_BOARD_ID", "").strip()
+                or str(sec_dict.get("board_id") or "").strip()
+            )
+            canonical_col = (
+                os.environ.get(f"{env_prefix}_CANONICAL_ID_COL", "").strip()
+                or str(sec_dict.get("canonical_id_column_id") or "").strip()
+            )
+            groups = {
+                str(k): str(v)
+                for k, v in (sec_dict.get("groups") or {}).items()
+                if v is not None
+            }
+            columns = {
+                str(k): str(v)
+                for k, v in (sec_dict.get("columns") or {}).items()
+                if v is not None and str(k) not in STAFF_OWNED_COLUMN_KEYS
+            }
+            return MondayBoardMapping(
+                board_id=board_id,
+                canonical_id_column_id=canonical_col,
+                groups=groups,
+                columns=columns,
+            )
+
+        return cls(
+            project_id=resolved_project,
+            destination_connection_id=(
+                os.environ.get("MONDAY_DESTINATION_CONNECTION_ID", "").strip()
+                or str(raw_json.get("destination_connection_id") or "").strip()
+                or DEFAULT_MONDAY_CONNECTION_ID
+            ),
+            workspace_id=(
+                os.environ.get("MONDAY_WORKSPACE_ID", "").strip()
+                or str(raw_json.get("workspace_id") or "").strip()
+                or DEFAULT_CONTENT_WORKSPACE_ID
+            ),
+            people=_board("people", "MONDAY_PEOPLE"),
+            conversations=_board("conversations", "MONDAY_CONVERSATIONS"),
+            posts=_board("posts", "MONDAY_POSTS"),
+            notifications=_board("notifications", "MONDAY_NOTIFICATIONS"),
+        )

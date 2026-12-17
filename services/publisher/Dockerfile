@@ -4,6 +4,7 @@ WORKDIR /app
 
 COPY packages /app/packages
 COPY services/publisher /app/services/publisher
+COPY infra/db /app/infra/db
 
 RUN pip install --no-cache-dir /app/packages/contracts /app/packages/canonical-model /app/services/publisher
 
