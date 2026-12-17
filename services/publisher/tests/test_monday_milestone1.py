@@ -174,22 +174,48 @@ class _FakeDatabase:
             )
             return []
 
+        if sql.startswith("SELECT DISTINCT entity_id FROM publishing.publishing_references"):
+            conn_id = params[0]
+            allowed_types = set(params[1]) if len(params) > 1 else None
+            return [
+                {"entity_id": row["entity_id"]}
+                for row in self.references.values()
+                if row["destination_connection_id"] == conn_id
+                and (allowed_types is None or row["entity_type"] in allowed_types)
+            ]
+
         if "FROM canonical.people p" in sql:
             project_id = params[0]
-            entity_id = params[1] if len(params) > 1 else None
+            allowed_ids = None
+            entity_id = None
+            if len(params) > 1:
+                if isinstance(params[1], list):
+                    allowed_ids = set(params[1])
+                else:
+                    entity_id = params[1]
             return [
                 r
                 for r in self.people_rows
-                if r["project_id"] == project_id and (not entity_id or r["id"] == entity_id)
+                if r["project_id"] == project_id
+                and (not entity_id or r["id"] == entity_id)
+                and (allowed_ids is None or r["id"] in allowed_ids)
             ]
 
         if "pi.identity_type = 'organization'" in sql:
             project_id = params[0]
-            entity_id = params[1] if len(params) > 1 else None
+            allowed_ids = None
+            entity_id = None
+            if len(params) > 1:
+                if isinstance(params[1], list):
+                    allowed_ids = set(params[1])
+                else:
+                    entity_id = params[1]
             return [
                 r
                 for r in self.org_rows
-                if r["project_id"] == project_id and (not entity_id or r["id"] == entity_id)
+                if r["project_id"] == project_id
+                and (not entity_id or r["id"] == entity_id)
+                and (allowed_ids is None or r["id"] in allowed_ids)
             ]
 
         if "FROM canonical.conversations c" in sql:
@@ -307,10 +333,23 @@ class _FakeMondayServer:
         if "change_multiple_column_values(" in query:
             item_id = str(variables["itemId"])
             col_vals = json.loads(variables["columnValues"])
-            if "name" in col_vals and col_vals["name"]:
-                self.items[item_id]["name"] = str(col_vals["name"])
-            self.items[item_id]["column_values"].update(col_vals)
+            # Real Monday.com ignores "name" inside change_multiple_column_values; change_simple_column_value renames.
+            filtered = {k: v for k, v in col_vals.items() if k != "name"}
+            self.items[item_id]["column_values"].update(filtered)
             return {"data": {"change_multiple_column_values": {"id": item_id}}}
+
+        if "change_simple_column_value(" in query:
+            item_id = str(variables["itemId"])
+            if 'column_id: "name"' in query and variables.get("value"):
+                self.items[item_id]["name"] = str(variables["value"])
+            return {
+                "data": {
+                    "change_simple_column_value": {
+                        "id": item_id,
+                        "name": self.items[item_id]["name"],
+                    }
+                }
+            }
 
         if "move_item_to_group(" in query:
             item_id = str(variables["itemId"])
@@ -1196,6 +1235,33 @@ class PublisherReconciliationAndSmokeTests(unittest.TestCase):
         )
         self.assertEqual(res3["updated"], 1)
         self.assertEqual(server.items[item_id]["name"], "Eva Bandelj")
+
+        # --published-only refreshes only previously published items (does not add un-published rows)
+        db.people_rows.append(
+            {
+                "id": "person-unpublished",
+                "project_id": "ZackKass_LinkedIn",
+                "name": "Aaron Unsynced",
+                "identity_count": 1,
+                "profile_url": "https://www.linkedin.com/in/aaron",
+                "primary_handle": "aaron",
+                "is_primary_owner": False,
+            }
+        )
+        db.people_rows[0]["name"] = "Eva Bandelj Cleaned"
+        res4 = run_smoke_publish(
+            repo=repo,
+            client=client,
+            board_id=mapping.board_id,
+            destination_connection_id="monday-sandbox",
+            stage="people",
+            limit=0,
+            mapping=mapping,
+            published_only=True,
+        )
+        self.assertEqual((res4["scanned"], res4["created"], res4["updated"]), (1, 0, 1))
+        self.assertEqual(len(server.items), 1)
+        self.assertEqual(server.items[item_id]["name"], "Eva Bandelj Cleaned")
 
 
 if __name__ == "__main__":

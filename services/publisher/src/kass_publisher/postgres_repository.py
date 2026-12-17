@@ -332,14 +332,46 @@ class PostgresPublishingRepository:
     # Single-project entity snapshot queries (no project fields emitted)
     # ------------------------------------------------------------------
 
+    def list_published_entity_ids(
+        self,
+        *,
+        destination_connection_id: str,
+        entity_types: Optional[tuple[str, ...]] = None,
+    ) -> list[str]:
+        filters = ["destination_connection_id = %s"]
+        params: list[Any] = [destination_connection_id]
+        if entity_types:
+            filters.append("entity_type = ANY(%s)")
+            params.append(list(entity_types))
+        with self._cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT DISTINCT entity_id
+                FROM publishing.publishing_references
+                WHERE {" AND ".join(filters)}
+                ORDER BY entity_id ASC
+                """,
+                params,
+            )
+            return [row["entity_id"] for row in cur.fetchall()]
+
     def fetch_people_snapshots(
-        self, *, limit: int = 25, entity_id: Optional[str] = None
+        self,
+        *,
+        limit: int = 25,
+        entity_id: Optional[str] = None,
+        entity_ids: Optional[list[str]] = None,
     ) -> list[PublishEntityPayload]:
         filters = ["p.project_id = %s"]
         params: list[Any] = [self.project_id]
         if entity_id:
             filters.append("p.id = %s")
             params.append(entity_id)
+        if entity_ids is not None:
+            if not entity_ids:
+                return []
+            filters.append("p.id = ANY(%s)")
+            params.append(list(entity_ids))
         limit_sql = f"LIMIT {max(1, int(limit))}" if limit > 0 else ""
 
         payloads: list[PublishEntityPayload] = []
@@ -389,6 +421,9 @@ class PostgresPublishingRepository:
                 if entity_id:
                     org_filters.append("pi.id = %s")
                     org_params.append(entity_id)
+                if entity_ids is not None:
+                    org_filters.append("pi.id = ANY(%s)")
+                    org_params.append(list(entity_ids))
                 remaining = max(0, limit - len(payloads)) if limit > 0 else 0
                 if limit <= 0 or remaining > 0:
                     org_limit_sql = f"LIMIT {remaining}" if limit > 0 else ""

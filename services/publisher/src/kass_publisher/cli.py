@@ -159,9 +159,13 @@ class MondaySingleBoardAdapter(DestinationAdapter):
     ) -> None:
         payload = self.payloads[(entity_type, entity_id)]
         safe_name = (payload.item_name or "").strip()[:255]
-        col_vals = self._col_values(payload)
         if safe_name:
-            col_vals = {"name": safe_name, **col_vals}
+            self.client.change_item_name(
+                board_id=self.board_id,
+                item_id=external_id,
+                item_name=safe_name,
+            )
+        col_vals = self._col_values(payload)
         if col_vals:
             self.client.change_multiple_column_values(
                 board_id=self.board_id,
@@ -248,10 +252,18 @@ def run_smoke_publish(
     group_id: str = "",
     mapping: Optional[MondayBoardMapping] = None,
     force: bool = False,
+    published_only: bool = False,
 ) -> dict[str, Any]:
     """Execute live single-board publish using PublisherService reconciliation."""
     started_at = datetime.now(timezone.utc)
-    snapshots = repo.fetch_snapshots(stage=stage, limit=limit, entity_id=entity_id)
+    if published_only and stage == "people" and not entity_id:
+        known_ids = repo.list_published_entity_ids(
+            destination_connection_id=destination_connection_id,
+            entity_types=("Person", "OrganizationIdentity"),
+        )
+        snapshots = repo.fetch_people_snapshots(limit=limit, entity_ids=known_ids)
+    else:
+        snapshots = repo.fetch_snapshots(stage=stage, limit=limit, entity_id=entity_id)
     payload_map = {(s.entity_type, s.entity_id): s for s in snapshots}
     adapter = MondaySingleBoardAdapter(
         client=client,
@@ -448,6 +460,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Overwrite existing Monday items (including the 'Item' name column) even if payload_sha256 matches",
     )
     parser.add_argument(
+        "--published-only",
+        action="store_true",
+        help="Update only entities already recorded in publishing.publishing_references for --connection-id",
+    )
+    parser.add_argument(
         "--log-level",
         default=os.environ.get("LOG_LEVEL", "INFO"),
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
@@ -518,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         group_id=args.smoke_group_id,
         mapping=board_mapping,
         force=args.force,
+        published_only=args.published_only,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0 if summary["ok"] else 1

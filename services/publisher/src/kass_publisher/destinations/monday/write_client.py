@@ -318,6 +318,41 @@ class MondayWriteClient:
         updated = data.get("change_multiple_column_values") or {}
         return str(updated.get("id") or item_id)
 
+    def change_item_name(
+        self,
+        *,
+        board_id: str,
+        item_id: str,
+        item_name: str,
+    ) -> str:
+        """Update an existing Monday item's primary 'Item' ('name') column via change_simple_column_value."""
+        safe_name = (item_name or "").strip()[:255]
+        if not safe_name:
+            raise ValueError("Monday item_name must not be empty.")
+        gql = """
+        mutation ($boardId: ID!, $itemId: ID!, $value: String!) {
+          change_simple_column_value(
+            board_id: $boardId,
+            item_id: $itemId,
+            column_id: "name",
+            value: $value
+          ) {
+            id
+            name
+          }
+        }
+        """
+        data = self.execute_graphql(
+            gql,
+            variables={
+                "boardId": str(board_id),
+                "itemId": str(item_id),
+                "value": safe_name,
+            },
+        )
+        updated = data.get("change_simple_column_value") or {}
+        return str(updated.get("id") or item_id)
+
     def move_item_to_group(self, *, item_id: str, group_id: str) -> str:
         gql = """
         mutation ($itemId: ID!, $groupId: String!) {
