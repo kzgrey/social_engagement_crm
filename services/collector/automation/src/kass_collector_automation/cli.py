@@ -132,6 +132,14 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--navigate-if-needed",
+        action="store_true",
+        help=(
+            "In --sync-uncaptured, if Chrome is currently on another non-auth LinkedIn page "
+            "(such as /notifications/), navigate back to /messaging/ via Ctrl+L before syncing"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Inspect Chrome UIA tree and print visible conversation rows, filters, and target coordinates without clicking",
@@ -207,6 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         filters=parsed_filters,
         seen_streak_limit=max(0, args.seen_streak_limit),
         skip_known_threads=args.skip_known_threads,
+        navigate_if_needed=args.navigate_if_needed,
     )
 
     walker = LinkedInConversationWalker(

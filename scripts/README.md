@@ -26,6 +26,10 @@ Both Bash (`.sh`) and PowerShell (`.ps1`) versions are provided:
 - `.\scripts\setup-collector-automation.ps1` — Legacy alias that delegates directly to `.\scripts\setup-venv.ps1`.
 - `.\scripts\walk-linkedin-conversations.ps1` — Windows PowerShell launcher for `kass_collector_automation.cli`: walks LinkedIn Messaging in a live Windows Chrome window using UIA row discovery, `Ctrl+Shift+Y` extension shortcut capture, `GET /captures/latest` confirmation, `SyncCheckpoint` persistence, and humanized cubic-Bezier Win32 mouse clicks (automatically uses `.venv` when present; pass `--dry-run` first to inspect targets without clicking; see `services/collector/automation/README.md`).
 - `.\scripts\walk-linkedin-notifications.ps1` — Windows PowerShell launcher for `kass_collector_automation.notifications_cli`: uses pure OS-level Win32 keyboard/mouse operations (`Ctrl+L`, `KEYEVENTF_UNICODE`, humanized Bezier mouse clicks, `Ctrl+Shift+Y` extension capture + `GET /captures/latest` confirmation, `Alt+Left`) to navigate Chrome to LinkedIn Notifications, optionally select a filter pill (e.g., `--filter Mentions`), capture notification views, open each item, expand truncated post controls (`…more` / `see more`), capture the expanded post/thread, and return idempotently (supports `--no-capture`, `--skip-known`/`--no-skip-known`, `--seen-streak-limit`, `--project`, `--receiver-url`).
+- `.\scripts\scheduler\run-linkedin-sync-job.ps1` — Back-to-back LinkedIn Messages + Notifications runner with mutex overlap protection, Chrome/Receiver pre-flight checks, safety-stop halting, and partitioned post-mortem logging (`<LogRoot>\YYYY\MM\DD\HHMMSS_<run-id>\` with `run.log`, `01-messages.log`, `02-notifications.log`, and `summary.json`).
+- `.\scripts\scheduler\register-linkedin-sync-task.ps1` — Creates the hourly Windows Scheduled Task (`KassCRM-LinkedIn-HourlySync`) configured with `-LogonType Interactive` and `-WindowStyle Minimized` so Windows UIA/SendInput can drive Chrome cleanly.
+- `.\scripts\scheduler\update-linkedin-sync-task.ps1` — Modifies an existing scheduled task's interval, start time, walker arguments, log root, execution time limit, or enabled/disabled state (`-Enable`, `-Disable`, `-RunNow`).
+- `.\scripts\scheduler\unregister-linkedin-sync-task.ps1` — Removes the scheduled task (supports `-StopIfRunning`, `-WhatIf`, and optional `-PurgeLogs`).
 
 Pass `--help` (Bash) or `-Help` (PowerShell) to any script for all supported options.
 
@@ -55,5 +59,6 @@ By default, all scripts read configuration from `.env` at the repository root (c
 | `MONDAY_API_TOKEN` | *(unset)* | Monday.com GraphQL API token (`inspect-monday` and `publish`) |
 | `MONDAY_API_VERSION` | `2024-10` | Monday.com `API-Version` header value |
 | `DB_BACKUP_DIR` | `<repo>/backups` | Host directory for `db-backup.ps1` / `db-backup.sh` outputs |
+| `KASS_SYNC_LOG_DIR` | `<repo>/logs/linkedin-sync` | Partitioned log root (`YYYY\MM\DD\HHMMSS_<run-id>`) for `scripts/scheduler/run-linkedin-sync-job.ps1` |
 | `DOCKER_IMAGE_NAME` | `kass-dom-capture-server:latest` | Override standalone Docker image name/tag |
 | `DOCKER_CONTAINER_NAME` | `kass-dom-capture-server` | Override standalone Docker container name |

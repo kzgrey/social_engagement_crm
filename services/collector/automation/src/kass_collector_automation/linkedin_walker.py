@@ -27,10 +27,13 @@ from kass_collector_automation.windows_chrome_uia import (
     MessagingSnapshot,
     MessagingUIBackend,
     extract_thread_id_from_url,
+    is_linkedin_url,
     match_filter_label,
 )
 
 
+DEFAULT_MESSAGING_URL = "https://www.linkedin.com/messaging/"
+_AUTH_OR_CHECKPOINT_PATHS = ("/checkpoint", "/login", "/uas/", "/authwall", "/challenge")
 DEFAULT_LINKEDIN_FILTERS: tuple[str, ...] = (
     "Focused",
     "Other",
@@ -68,6 +71,15 @@ class WalkConfig:
     max_scrolls_per_filter: int = 80
     max_stagnant_scrolls_per_filter: int = 5
     skip_known_threads: bool = False
+    messaging_url: str = DEFAULT_MESSAGING_URL
+    navigate_if_needed: bool = False
+
+
+def _can_auto_navigate_to_messaging(url: Optional[str]) -> bool:
+    if not url or not is_linkedin_url(url):
+        return False
+    lowered = url.lower()
+    return not any(tok in lowered for tok in _AUTH_OR_CHECKPOINT_PATHS)
 
 
 def normalize_row_fingerprint(raw_title: str) -> str:
@@ -414,26 +426,50 @@ class LinkedInConversationWalker:
             self.sleep(self.rng.uniform(0.15, 0.70))
 
     def reload_messaging(self, *, log: Callable[[str], None]) -> MessagingSnapshot:
-        """Reload the LinkedIn Messaging page cleanly and wait for the sidebar to settle."""
+        """Reload (or navigate back to) LinkedIn Messaging cleanly and wait for the sidebar to settle."""
         before = self.ui.inspect_messaging()
         if before.safety_stop_reason:
-            log(
-                f"Safety stop before reload ({before.safety_stop_reason}): "
-                f"{before.safety_stop_detail or 'aborted'}"
-            )
-            return before
+            if (
+                self.config.navigate_if_needed
+                and before.safety_stop_reason == "navigated_away_from_messaging"
+                and _can_auto_navigate_to_messaging(before.page_url)
+            ):
+                log(
+                    f"Navigating Chrome from '{before.page_url}' to "
+                    f"{self.config.messaging_url} via Omnibox (ctrl+l)..."
+                )
+                self.input_backend.press_hotkey("ctrl+l")
+                self.sleep(self.rng.uniform(0.20, 0.45))
+                self.input_backend.type_text(self.config.messaging_url)
+                self.sleep(self.rng.uniform(0.15, 0.35))
+                self.input_backend.press_hotkey("enter")
+            else:
+                log(
+                    f"Safety stop before reload ({before.safety_stop_reason}): "
+                    f"{before.safety_stop_detail or 'aborted'}"
+                )
+                return before
+        else:
+            log(f"Reloading LinkedIn Messaging ({self.config.reload_hotkey})...")
+            self.input_backend.press_hotkey(self.config.reload_hotkey)
 
-        log(f"Reloading LinkedIn Messaging ({self.config.reload_hotkey})...")
-        self.input_backend.press_hotkey(self.config.reload_hotkey)
         settle_s = self.rng.uniform(self.config.reload_settle_min_s, self.config.reload_settle_max_s)
         self.sleep(settle_s)
 
         deadline = self.monotonic() + self.config.reload_timeout_s
         last_snap = self._inspect_resilient()
         while self.monotonic() < deadline:
-            if last_snap.safety_stop_reason:
+            if last_snap.safety_stop_reason == "captcha_detected":
                 return last_snap
-            if last_snap.rows:
+            if (
+                last_snap.safety_stop_reason
+                and not (
+                    self.config.navigate_if_needed
+                    and last_snap.safety_stop_reason == "navigated_away_from_messaging"
+                )
+            ):
+                return last_snap
+            if last_snap.safety_stop_reason is None and last_snap.rows:
                 return last_snap
             self.sleep(0.5)
             last_snap = self._inspect_resilient()
