@@ -188,9 +188,12 @@ try {
     Write-RunLog "Another instance holds $SyncJobMutexName; skipping this scheduled tick." 'WARN'
   } else {
     $cfg = Get-StackConfig
+    $envFileVars = Import-EnvFile -Path $DefaultEnvFile
     $receiverHost = if ($cfg.BindHost -eq '0.0.0.0') { '127.0.0.1' } else { $cfg.BindHost }
     $receiverUrl = if (-not [string]::IsNullOrWhiteSpace($env:CAPTURE_RECEIVER_URL)) {
       $env:CAPTURE_RECEIVER_URL.TrimEnd('/')
+    } elseif ($envFileVars.ContainsKey('CAPTURE_RECEIVER_URL') -and -not [string]::IsNullOrWhiteSpace($envFileVars['CAPTURE_RECEIVER_URL'])) {
+      $envFileVars['CAPTURE_RECEIVER_URL'].TrimEnd('/')
     } else {
       "http://${receiverHost}:$($cfg.Port)"
     }
