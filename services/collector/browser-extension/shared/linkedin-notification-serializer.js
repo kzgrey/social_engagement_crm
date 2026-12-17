@@ -263,38 +263,25 @@ export function serializeLinkedInNotificationsPage() {
   const cardSeen = new Set();
   const notifications = [];
 
-  for (let i = 0; i < anchorCandidates.length; i += 1) {
-    const link = anchorCandidates[i];
-    const href = resolveAbsHref(link.getAttribute('href'));
-    if (!href) continue;
-    const activityUrn = extractActivityUrn(href);
-    const threadId = extractThreadIdFromUrl(href);
-    const isNotifTarget =
-      Boolean(activityUrn) ||
-      Boolean(threadId) ||
-      /highlightedUpdateUrn=|\/feed\/update\/|\/posts\/|\/pulse\//i.test(href);
-    if (!isNotifTarget) continue;
-
-    const card =
-      (typeof link.closest === 'function' &&
-        (link.closest('article, [data-urn], [data-notification-id], .nt-card, section > div, li') ||
-          link.parentElement?.parentElement)) ||
-      link;
-
-    if (!card || cardSeen.has(card)) continue;
+  function buildNotificationRecord(card, linkHref) {
     const cardText = getText(card).replace(/\s+/g, ' ');
-    if (!cardText || cardText.length < 10) continue;
+    if (!cardText || cardText.length < 10) return null;
 
-    // Ignore chrome nav links
     const rect = card.getBoundingClientRect ? card.getBoundingClientRect() : null;
-    if (rect && (rect.height < 24 || rect.height > 650 || rect.top < 200)) continue;
+    if (rect && (rect.height < 24 || rect.height > 650 || rect.top < 200)) return null;
 
-    cardSeen.add(card);
+    const href = resolveAbsHref(linkHref || card.querySelector?.('a[href]')?.getAttribute?.('href') || '');
+    const attrUrn =
+      extractActivityUrn(card.getAttribute?.('data-urn')) ||
+      extractActivityUrn(card.getAttribute?.('data-id')) ||
+      extractActivityUrn(card.getAttribute?.('componentkey')) ||
+      extractActivityUrn(card.getAttribute?.('data-view-tracking-scope'));
+    const activityUrn = extractActivityUrn(href) || attrUrn;
+    const threadId = extractThreadIdFromUrl(href);
 
     let nativeUrn =
       card.getAttribute?.('data-urn') ||
       card.getAttribute?.('data-notification-id') ||
-      link.getAttribute?.('data-urn') ||
       null;
     if (nativeUrn && !/notification/i.test(nativeUrn)) {
       nativeUrn = null;
@@ -308,7 +295,7 @@ export function serializeLinkedInNotificationsPage() {
         const ariaLabel = String(profileLinks[j].getAttribute?.('aria-label') || '')
           .replace(/^view\s+company:\s*/i, '')
           .replace(/^view\s+/i, '')
-          .replace(/['’]s profile$/i, '')
+          .replace(/['’]s\s+profile$/i, '')
           .trim();
         actorInfo = {
           ...parsedProf,
@@ -335,6 +322,32 @@ export function serializeLinkedInNotificationsPage() {
       }
     }
 
+    if (!actorInfo && card.querySelectorAll) {
+      const imgOrLabel = card.querySelectorAll('img[alt], [aria-label]');
+      for (let j = 0; j < imgOrLabel.length; j += 1) {
+        const raw = String(
+          imgOrLabel[j].getAttribute?.('alt') || imgOrLabel[j].getAttribute?.('aria-label') || ''
+        ).trim();
+        if (!raw || /more options|mark as read|notification|unread/i.test(raw)) continue;
+        const cleanedActor = raw
+          .replace(/^photo\s+of\s+/i, '')
+          .replace(/^view\s+/i, '')
+          .replace(/['’]s\s+(?:profile|photo).*$/i, '')
+          .trim();
+        if (cleanedActor && cleanedActor.length >= 2 && cleanedActor.length <= 70) {
+          actorInfo = {
+            identityType: 'person',
+            slug: cleanSlug(cleanedActor),
+            vanityName: null,
+            nativeProfileId: null,
+            profileUrl: null,
+            displayName: cleanedActor,
+          };
+          break;
+        }
+      }
+    }
+
     const notifType = classifyNotificationType(cardText.toLowerCase(), href);
     const isUnread =
       /\bunread notification\b/i.test(cardText) ||
@@ -351,13 +364,13 @@ export function serializeLinkedInNotificationsPage() {
       cardText
     );
 
-    notifications.push({
+    return {
       externalId,
       namespace: 'linkedin:notification',
       nativeUrn,
       notificationType: notifType,
       summary: cardText,
-      targetUrl: href,
+      targetUrl: href || null,
       relatedObjectType: relatedObjectExternalId ? 'Conversation' : null,
       relatedObjectExternalId,
       isRead: !isUnread,
@@ -373,7 +386,52 @@ export function serializeLinkedInNotificationsPage() {
             displayName: actorInfo.displayName,
           }
         : null,
-    });
+    };
+  }
+
+  for (let i = 0; i < anchorCandidates.length; i += 1) {
+    const link = anchorCandidates[i];
+    const href = resolveAbsHref(link.getAttribute('href'));
+    if (!href) continue;
+    const activityUrn = extractActivityUrn(href);
+    const threadId = extractThreadIdFromUrl(href);
+    const isNotifTarget =
+      Boolean(activityUrn) ||
+      Boolean(threadId) ||
+      /highlightedUpdateUrn=|\/feed\/update\/|\/posts\/|\/pulse\//i.test(href);
+    if (!isNotifTarget) continue;
+
+    const card =
+      (typeof link.closest === 'function' &&
+        (link.closest('article, [data-urn], [data-notification-id], .nt-card, section > div, li, [role="listitem"]') ||
+          link.parentElement?.parentElement)) ||
+      link;
+
+    if (!card || cardSeen.has(card)) continue;
+    const rec = buildNotificationRecord(card, href);
+    if (rec) {
+      cardSeen.add(card);
+      notifications.push(rec);
+    }
+  }
+
+  if (notifications.length === 0 && root && typeof root.querySelectorAll === 'function') {
+    const sduiCards = root.querySelectorAll(
+      '[data-view-name*="notification"], [role="listitem"], article, .nt-card'
+    );
+    const notifPhraseRe =
+      /\b(?:mentioned you|tagged you|sent you a message|replied to|commented on|reposted|shared|reacted|liked|accepted your invitation|congratulate)\b/i;
+    for (let i = 0; i < sduiCards.length; i += 1) {
+      const card = sduiCards[i];
+      if (!card || cardSeen.has(card)) continue;
+      const text = getText(card);
+      if (!notifPhraseRe.test(text)) continue;
+      const rec = buildNotificationRecord(card, '');
+      if (rec) {
+        cardSeen.add(card);
+        notifications.push(rec);
+      }
+    }
   }
 
   const viewer = discoverViewerIdentity();

@@ -721,6 +721,31 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
         'notif:mention:urn:li:activity:7538981316499906560:actor:ryan-kelly'
       );
 
+      // SDUI notifications card without static highlightedUpdateUrn <a href> still extracts actor & notification
+      const sduiNotifCard = {
+        className: 'unread',
+        innerText: 'mentioned you in a post. 34 reactions • 1 comment Lucas de Medeiros Henrique 4h',
+        getBoundingClientRect: () => ({ left: 1400, top: 450, width: 650, height: 140 }),
+        getAttribute: () => '',
+        querySelector: () => null,
+        querySelectorAll: (sel) =>
+          sel.includes('img[alt]')
+            ? [{ getAttribute: (k) => (k === 'alt' ? 'Photo of Lucas de Medeiros Henrique' : '') }]
+            : [],
+      };
+      globalThis.document.querySelector = (sel) =>
+        sel.includes('main')
+          ? {
+              outerHTML: '<main><div role="listitem">mentioned you in a post</div></main>',
+              querySelectorAll: (innerSel) =>
+                innerSel === 'a[href]' ? [] : innerSel.includes('role="listitem"') ? [sduiNotifCard] : [],
+            }
+          : null;
+      const sduiNotifRes = serializeLinkedInNotificationsPage();
+      assert.equal(sduiNotifRes.notifications.length, 1);
+      assert.equal(sduiNotifRes.notifications[0].notificationType, 'mention');
+      assert.equal(sduiNotifRes.notifications[0].actor.displayName, 'Lucas de Medeiros Henrique');
+
       // Highlighted post capture: scoped to target post ONLY and separates @mentions from participants
       currentTabUrl =
         'https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7538981316499906560&highlightedUpdateType=MENTIONED_YOU_IN_THIS';

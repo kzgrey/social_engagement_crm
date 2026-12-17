@@ -782,6 +782,7 @@ class IngestorTestCase(unittest.TestCase):
                     {
                         "project": "Kevin",
                         "source": "LinkedIn",
+                        "capturedAt": "2026-12-10T14:00:00Z",
                         "captureScope": "linkedin-conversation",
                         "resourceType": "conversation",
                         "conversation": {
