@@ -51,6 +51,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional project_id filter (e.g., Default, ZackKass)",
     )
     parser.add_argument(
+        "--stage",
+        default="all",
+        choices=("all", "identities", "conversations", "notifications"),
+        help="Pipeline stage(s) to run (default: all; use 'identities' for person resolution + name normalization only)",
+    )
+    parser.add_argument(
+        "--identity-limit",
+        type=int,
+        default=None,
+        help="Optional override for max identities/people (0 for all; defaults to 0 when --limit 0 or --stage identities, else 200)",
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=50,
@@ -93,20 +105,50 @@ def main(argv: list[str] | None = None) -> int:
     repo = PostgresEnrichmentRepository(args.database_url)
     repo.ensure_schema()
     project_id = args.project.strip() or None
+    eff_identity_limit = (
+        args.identity_limit
+        if args.identity_limit is not None
+        else (0 if (args.limit == 0 or args.stage == "identities") else 200)
+    )
+    eff_people_limit = (
+        args.identity_limit
+        if args.identity_limit is not None
+        else (0 if args.stage == "identities" else args.limit)
+    )
 
     if args.dry_run:
-        identities = repo.find_identities_needing_resolution(
-            project_id=project_id, force=args.force, limit=200
+        identities = (
+            repo.find_identities_needing_resolution(
+                project_id=project_id, force=args.force, limit=eff_identity_limit
+            )
+            if args.stage in ("all", "identities")
+            else []
         )
-        conversations = repo.find_conversations_needing_enrichment(
-            project_id=project_id, force=args.force, limit=args.limit
+        people = (
+            repo.find_people_needing_name_normalization(
+                project_id=project_id, force=args.force, limit=eff_people_limit
+            )
+            if args.stage in ("all", "identities")
+            else []
+        )
+        conversations = (
+            repo.find_conversations_needing_enrichment(
+                project_id=project_id, force=args.force, limit=args.limit
+            )
+            if args.stage in ("all", "conversations")
+            else []
         )
         notif_limit = args.limit if args.notification_limit is None else args.notification_limit
-        notifications = repo.find_notifications_needing_enrichment(
-            project_id=project_id, force=args.force, limit=notif_limit
+        notifications = (
+            repo.find_notifications_needing_enrichment(
+                project_id=project_id, force=args.force, limit=notif_limit
+            )
+            if args.stage in ("all", "notifications")
+            else []
         )
         payload = {
             "dryRun": True,
+            "stage": args.stage,
             "projectId": project_id,
             "pendingIdentitiesCount": len(identities),
             "pendingIdentities": [
@@ -117,6 +159,17 @@ def main(argv: list[str] | None = None) -> int:
                     "vanity_name": i.vanity_name,
                 }
                 for i in identities[:25]
+            ],
+            "pendingPeopleNameNormalizationsCount": len(people),
+            "pendingPeople": [
+                {
+                    "person_id": p.person_id,
+                    "project_id": p.project_id,
+                    "current_name": p.current_name,
+                    "raw_name": p.raw_name,
+                    "vanity_name": p.vanity_name,
+                }
+                for p in people[:25]
             ],
             "pendingConversationsCount": len(conversations),
             "pendingConversations": [
@@ -149,6 +202,9 @@ def main(argv: list[str] | None = None) -> int:
         summary = service.run_backfill_scan(
             project_id=project_id,
             force=args.force,
+            stage=args.stage,
+            identity_limit=eff_identity_limit,
+            people_limit=eff_people_limit,
             conversation_limit=args.limit,
             notification_limit=args.notification_limit,
         )
@@ -163,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
             summary.conversations_failed == 0
             and summary.notifications_failed == 0
             and summary.identities_failed == 0
+            and summary.people_failed == 0
         )
         else 1
     )

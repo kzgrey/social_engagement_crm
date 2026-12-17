@@ -631,3 +631,47 @@ class OpenAIConversationAnalyzer:
             action=action_result,
             raw_payload=parsed,
         )
+
+    def normalize_person_names(
+        self, candidates: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Batch-normalize ambiguous LinkedIn Person display names via OpenAI."""
+        if not self.config.enabled or not candidates:
+            return []
+
+        system_prompt = (
+            "You clean contact display names for a CRM directory. "
+            "For each entry, extract ONLY the person's real human name (first [middle] last). "
+            "Rules:\n"
+            "1. Remove all emojis, decorative symbols, clever catchphrases, quoted nicknames/monikers, "
+            "job titles, company taglines, pronouns (e.g., She/Her), and academic/professional credentials (e.g., CFP, MBA, PhD, MD).\n"
+            "2. Preserve authentic accents/diacritics (e.g., Núñez, Özer, Bösch), hyphens, apostrophes in surnames (e.g., O'Connor), "
+            "and generational suffixes (Jr., Sr., III).\n"
+            "3. Use vanity_name/profile_url as a hint when display_name is ambiguous or an all-lowercase merged handle (e.g. 'zackkass' -> 'Zack Kass').\n"
+            "4. Never invent an unrelated name or return a URL.\n"
+            "Return strict JSON matching {\"results\": [{\"person_id\": string, \"normalized_name\": string, "
+            "\"first_name\": string|null, \"last_name\": string|null, \"stripped_extras\": string|null, \"confidence\": number}]}."
+        )
+        req_body: dict[str, Any] = {
+            "model": self.config.model,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps({"candidates": candidates}, ensure_ascii=False)},
+            ],
+        }
+        if not _model_disallows_custom_temperature(self.config.model):
+            req_body["temperature"] = 0.0
+
+        data = _post_chat_completion(
+            self._client,
+            config=self.config,
+            body=req_body,
+            context_label=f"person-names:{len(candidates)}",
+        )
+        content = data["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        results = parsed.get("results")
+        if not isinstance(results, list):
+            return []
+        return [r for r in results if isinstance(r, dict)]

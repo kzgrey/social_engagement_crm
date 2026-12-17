@@ -307,6 +307,8 @@ class _FakeMondayServer:
         if "change_multiple_column_values(" in query:
             item_id = str(variables["itemId"])
             col_vals = json.loads(variables["columnValues"])
+            if "name" in col_vals and col_vals["name"]:
+                self.items[item_id]["name"] = str(col_vals["name"])
             self.items[item_id]["column_values"].update(col_vals)
             return {"data": {"change_multiple_column_values": {"id": item_id}}}
 
@@ -1119,6 +1121,81 @@ class PublisherReconciliationAndSmokeTests(unittest.TestCase):
                         )
                     self.assertEqual(rc, 0)
                     self.assertEqual(mocked_run.call_args.kwargs["limit"], 0)
+
+    def test_update_overwrites_monday_item_name_column_and_supports_force(self) -> None:
+        from kass_publisher.destinations.monday.provision import ensure_people_board
+
+        db = _FakeDatabase()
+        db.people_rows = [
+            {
+                "id": "person-eva",
+                "project_id": "ZackKass_LinkedIn",
+                "name": "🧚🏻‍♂️ Eva Bandelj",
+                "identity_count": 1,
+                "profile_url": "https://www.linkedin.com/in/eva-bandelj",
+                "primary_handle": "eva-bandelj",
+                "is_primary_owner": False,
+            }
+        ]
+        repo = PostgresPublishingRepository(
+            "postgresql://u:p@h:5432/db",
+            project_id="ZackKass_LinkedIn",
+            connect_fn=db.connect,
+        )
+        server = _FakeMondayServer()
+        client = MondayWriteClient(
+            api_token="tok-123",
+            transport_fn=server,
+            sleep_fn=lambda _s: None,
+        )
+        mapping = ensure_people_board(client, workspace_id="14549224")
+
+        res1 = run_smoke_publish(
+            repo=repo,
+            client=client,
+            board_id=mapping.board_id,
+            destination_connection_id="monday-sandbox",
+            stage="people",
+            limit=5,
+            mapping=mapping,
+        )
+        self.assertEqual(res1["created"], 1)
+        item_id = next(iter(server.items.keys()))
+        self.assertEqual(server.items[item_id]["name"], "🧚🏻‍♂️ Eva Bandelj")
+
+        # Simulate enricher normalizing canonical.people.name
+        db.people_rows[0]["name"] = "Eva Bandelj"
+        res2 = run_smoke_publish(
+            repo=repo,
+            client=client,
+            board_id=mapping.board_id,
+            destination_connection_id="monday-sandbox",
+            stage="people",
+            limit=5,
+            mapping=mapping,
+        )
+        self.assertEqual(res2["updated"], 1)
+        self.assertEqual(len(server.items), 1)
+        self.assertEqual(server.items[item_id]["name"], "Eva Bandelj")
+        self.assertEqual(
+            server.items[item_id]["column_values"][mapping.columns["linkedin_profile"]],
+            {"url": "https://www.linkedin.com/in/eva-bandelj", "text": "Eva Bandelj"},
+        )
+
+        # Force flag pushes update even when payload_sha256 already matches
+        server.items[item_id]["name"] = "Manual Stale Name"
+        res3 = run_smoke_publish(
+            repo=repo,
+            client=client,
+            board_id=mapping.board_id,
+            destination_connection_id="monday-sandbox",
+            stage="people",
+            limit=5,
+            mapping=mapping,
+            force=True,
+        )
+        self.assertEqual(res3["updated"], 1)
+        self.assertEqual(server.items[item_id]["name"], "Eva Bandelj")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from kass_contracts import AssignmentSource
 CONVERSATION_ENRICHMENT_PIPELINE = "conversation_enrichment"
 NOTIFICATION_ENRICHMENT_PIPELINE = "notification_enrichment"
 PERSON_RESOLUTION_PIPELINE = "person_resolution"
+PERSON_NAME_NORMALIZATION_PIPELINE = "person_name_normalization"
 
 
 def is_other_review_intent(intent_id: Optional[str]) -> bool:
@@ -461,6 +462,31 @@ class ReplySuggestionResult:
     model_or_rule_version: str
 
 
+@dataclass(frozen=True)
+class PersonNameCandidate:
+    person_id: str
+    project_id: str
+    raw_name: str
+    current_name: str
+    vanity_name: Optional[str] = None
+    profile_url: Optional[str] = None
+    username: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PersonNameNormalizationResult:
+    person_id: str
+    project_id: str
+    raw_name: str
+    normalized_name: str
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    stripped_extras: Optional[str] = None
+    assignment_source: AssignmentSource = AssignmentSource.RULE
+    confidence: float = 1.0
+    model_or_rule_version: str = "person-name-norm-v1"
+
+
 @dataclass
 class EnrichmentScanSummary:
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
@@ -468,6 +494,9 @@ class EnrichmentScanSummary:
     identities_found: int = 0
     identities_resolved: int = 0
     identities_failed: int = 0
+    people_found: int = 0
+    people_normalized: int = 0
+    people_failed: int = 0
     conversations_found: int = 0
     conversations_enriched: int = 0
     conversations_failed: int = 0

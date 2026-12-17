@@ -10,6 +10,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 import uuid
 
+from kass_canonical import PublishingReference
 from kass_contracts import ChangeOperation, PublishingStatus, load_repo_env
 from kass_publisher.destinations.monday.client import DEFAULT_MONDAY_API_VERSION, load_env_token
 from kass_publisher.destinations.monday.config import (
@@ -157,7 +158,10 @@ class MondaySingleBoardAdapter(DestinationAdapter):
         self, external_id: str, entity_type: str, entity_id: str, revision: int
     ) -> None:
         payload = self.payloads[(entity_type, entity_id)]
+        safe_name = (payload.item_name or "").strip()[:255]
         col_vals = self._col_values(payload)
+        if safe_name:
+            col_vals = {"name": safe_name, **col_vals}
         if col_vals:
             self.client.change_multiple_column_values(
                 board_id=self.board_id,
@@ -243,6 +247,7 @@ def run_smoke_publish(
     canonical_id_column_id: str = "",
     group_id: str = "",
     mapping: Optional[MondayBoardMapping] = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Execute live single-board publish using PublisherService reconciliation."""
     started_at = datetime.now(timezone.utc)
@@ -274,7 +279,7 @@ def run_smoke_publish(
         existing_ref = repo.get_reference(
             destination_connection_id, snap.entity_type, snap.entity_id
         )
-        if existing_ref is not None and existing_ref.payload_sha256 == snap.payload_sha256:
+        if existing_ref is not None and not force and existing_ref.payload_sha256 == snap.payload_sha256:
             target_rev = existing_ref.last_published_revision
             was_skip = True
         elif existing_ref is not None:
@@ -288,8 +293,26 @@ def run_smoke_publish(
             entity_type=snap.entity_type,
             entity_id=snap.entity_id,
             revision=target_rev,
-            payload_sha256=snap.payload_sha256,
+            payload_sha256=None if force else snap.payload_sha256,
         )
+        if force and res.status == PublishingStatus.SUCCEEDED:
+            updated_ref = repo.get_reference(
+                destination_connection_id, snap.entity_type, snap.entity_id
+            )
+            if updated_ref is not None and updated_ref.payload_sha256 != snap.payload_sha256:
+                repo.save_reference(
+                    PublishingReference(
+                        destination_connection_id=updated_ref.destination_connection_id,
+                        entity_type=updated_ref.entity_type,
+                        entity_id=updated_ref.entity_id,
+                        destination_object_type=updated_ref.destination_object_type,
+                        destination_scope=updated_ref.destination_scope,
+                        destination_external_id=updated_ref.destination_external_id,
+                        last_published_revision=updated_ref.last_published_revision,
+                        last_published_at=updated_ref.last_published_at,
+                        payload_sha256=snap.payload_sha256,
+                    )
+                )
         if res.status == PublishingStatus.FAILED:
             failed += 1
             if res.failure_reason:
@@ -420,6 +443,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Destination connection key in publishing.publishing_references",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing Monday items (including the 'Item' name column) even if payload_sha256 matches",
+    )
+    parser.add_argument(
         "--log-level",
         default=os.environ.get("LOG_LEVEL", "INFO"),
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
@@ -489,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
         canonical_id_column_id=args.smoke_canonical_column,
         group_id=args.smoke_group_id,
         mapping=board_mapping,
+        force=args.force,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0 if summary["ok"] else 1

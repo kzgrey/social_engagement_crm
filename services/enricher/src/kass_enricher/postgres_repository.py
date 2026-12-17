@@ -19,6 +19,7 @@ from kass_contracts import (
 from kass_enricher.models import (
     CONVERSATION_ENRICHMENT_PIPELINE,
     NOTIFICATION_ENRICHMENT_PIPELINE,
+    PERSON_NAME_NORMALIZATION_PIPELINE,
     PERSON_RESOLUTION_PIPELINE,
     ActionAssessmentResult,
     ConversationContext,
@@ -26,11 +27,17 @@ from kass_enricher.models import (
     ConversationParticipantRecord,
     EventCorrelationMatch,
     NotificationContext,
+    PersonNameCandidate,
+    PersonNameNormalizationResult,
     SpamAssessmentResult,
     UnresolvedIdentity,
     is_other_review_intent,
 )
 from kass_enricher.pipelines.event_correlator import normalize_event_name
+from kass_enricher.pipelines.person_name_normalizer import (
+    PERSON_NAME_NORMALIZER_VERSION,
+    normalize_person_name_deterministic,
+)
 from kass_enricher.repository import _normalize_key
 
 
@@ -482,7 +489,10 @@ class PostgresEnrichmentRepository:
             )
 
         where_sql = " AND ".join(filters)
-        params.append(limit)
+        limit_sql = ""
+        if limit > 0:
+            limit_sql = "LIMIT %s"
+            params.append(limit)
 
         with self._cursor() as cur:
             cur.execute(
@@ -504,7 +514,7 @@ class PostgresEnrichmentRepository:
                  AND es.pipeline_name = %s
                 WHERE {where_sql}
                 ORDER BY CASE WHEN es.entity_id IS NULL THEN 0 ELSE 1 END, pi.id ASC
-                LIMIT %s
+                {limit_sql}
                 """,
                 params,
             )
@@ -689,7 +699,16 @@ class PostgresEnrichmentRepository:
                     profile_url=row["profile_url"],
                     fallback_id=row["id"],
                 )
-                person = Person(name=display_name, project_id=row["project_id"])
+                det_norm = normalize_person_name_deterministic(
+                    display_name,
+                    vanity_name=row["vanity_name"],
+                    profile_url=row["profile_url"],
+                    fallback_id=row["id"],
+                )
+                person = Person(
+                    name=det_norm.cleaned_name or display_name,
+                    project_id=row["project_id"],
+                )
                 cur.execute(
                     """
                     INSERT INTO canonical.people (id, project_id, name)
@@ -756,6 +775,197 @@ class PostgresEnrichmentRepository:
                 status="failed",
                 error_message=error_message,
             )
+
+    def find_people_needing_name_normalization(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        force: bool = False,
+        limit: int = 0,
+    ) -> list[PersonNameCandidate]:
+        filters = ["COALESCE(pnn.assignment_source, '') <> 'human'"]
+        params: list[Any] = [PERSON_NAME_NORMALIZATION_PIPELINE]
+        if project_id:
+            filters.append("p.project_id = %s")
+            params.append(project_id)
+
+        if not force:
+            filters.append(
+                """(
+                    es.entity_id IS NULL
+                    OR pnn.person_id IS NULL
+                    OR (es.status = 'failed' AND es.updated_at < NOW() - INTERVAL '30 seconds')
+                    OR (
+                        COALESCE(NULLIF(TRIM(ident.display_name), ''), p.name) <> pnn.raw_name
+                    )
+                )"""
+            )
+
+        where_sql = " AND ".join(filters)
+        limit_sql = ""
+        if limit > 0:
+            limit_sql = "LIMIT %s"
+            params.append(limit)
+
+        with self._cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    p.id AS person_id,
+                    p.project_id,
+                    p.name AS current_name,
+                    COALESCE(NULLIF(TRIM(ident.display_name), ''), p.name) AS raw_name,
+                    ident.vanity_name,
+                    ident.profile_url,
+                    ident.username
+                FROM canonical.people p
+                LEFT JOIN LATERAL (
+                    SELECT
+                        pi.display_name,
+                        pi.vanity_name,
+                        pi.profile_url,
+                        pi.username
+                    FROM canonical.platform_identities pi
+                    WHERE pi.person_id = p.id
+                      AND pi.project_id = p.project_id
+                    ORDER BY
+                        CASE
+                            WHEN pi.display_name IS NOT NULL
+                             AND TRIM(pi.display_name) <> ''
+                             AND LEFT(LOWER(TRIM(pi.display_name)), 4) <> 'http'
+                            THEN 0 ELSE 1
+                        END,
+                        pi.id ASC
+                    LIMIT 1
+                ) ident ON TRUE
+                LEFT JOIN enrichment.person_name_normalizations pnn
+                  ON pnn.person_id = p.id
+                LEFT JOIN enrichment.entity_state es
+                  ON es.entity_type = 'Person'
+                 AND es.entity_id = p.id
+                 AND es.pipeline_name = %s
+                WHERE {where_sql}
+                ORDER BY CASE WHEN es.entity_id IS NULL THEN 0 ELSE 1 END, p.id ASC
+                {limit_sql}
+                """,
+                params,
+            )
+            return [
+                PersonNameCandidate(
+                    person_id=row["person_id"],
+                    project_id=row["project_id"],
+                    raw_name=row["raw_name"] or row["current_name"],
+                    current_name=row["current_name"],
+                    vanity_name=row.get("vanity_name"),
+                    profile_url=row.get("profile_url"),
+                    username=row.get("username"),
+                )
+                for row in cur.fetchall()
+            ]
+
+    def apply_person_name_normalizations(
+        self,
+        results: list[PersonNameNormalizationResult],
+    ) -> list[EnrichmentChange]:
+        if not results:
+            return []
+
+        now = datetime.now(timezone.utc)
+        emitted: list[EnrichmentChange] = []
+        with self._cursor() as cur:
+            for item in results:
+                clean_name = (item.normalized_name or "").strip()
+                if not clean_name:
+                    continue
+
+                cur.execute(
+                    "SELECT assignment_source FROM enrichment.person_name_normalizations WHERE person_id = %s",
+                    (item.person_id,),
+                )
+                existing_norm = cur.fetchone()
+                if existing_norm and existing_norm.get("assignment_source") == "human":
+                    continue
+
+                cur.execute(
+                    "SELECT name FROM canonical.people WHERE id = %s",
+                    (item.person_id,),
+                )
+                prow = cur.fetchone()
+                if prow is None:
+                    continue
+
+                prev_name = prow["name"]
+                if prev_name != clean_name:
+                    cur.execute(
+                        "UPDATE canonical.people SET name = %s WHERE id = %s",
+                        (clean_name, item.person_id),
+                    )
+
+                cur.execute(
+                    """
+                    INSERT INTO enrichment.person_name_normalizations (
+                        person_id, project_id, raw_name, normalized_name,
+                        first_name, last_name, stripped_extras,
+                        assignment_source, confidence, model_or_rule_version, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (person_id) DO UPDATE SET
+                        project_id = EXCLUDED.project_id,
+                        raw_name = EXCLUDED.raw_name,
+                        normalized_name = EXCLUDED.normalized_name,
+                        first_name = EXCLUDED.first_name,
+                        last_name = EXCLUDED.last_name,
+                        stripped_extras = EXCLUDED.stripped_extras,
+                        assignment_source = EXCLUDED.assignment_source,
+                        confidence = EXCLUDED.confidence,
+                        model_or_rule_version = EXCLUDED.model_or_rule_version,
+                        updated_at = EXCLUDED.updated_at
+                    WHERE enrichment.person_name_normalizations.assignment_source <> 'human'
+                    """,
+                    (
+                        item.person_id,
+                        item.project_id,
+                        item.raw_name,
+                        clean_name,
+                        item.first_name,
+                        item.last_name,
+                        item.stripped_extras,
+                        item.assignment_source.value,
+                        item.confidence,
+                        item.model_or_rule_version,
+                        now,
+                    ),
+                )
+                self._upsert_entity_state(
+                    cur,
+                    entity_type="Person",
+                    entity_id=item.person_id,
+                    pipeline_name=PERSON_NAME_NORMALIZATION_PIPELINE,
+                    project_id=item.project_id,
+                    revision=1,
+                    source_updated_at=now,
+                    model_or_rule_version=item.model_or_rule_version,
+                    status="succeeded",
+                )
+                if prev_name != clean_name or existing_norm is None:
+                    change = EnrichmentChange(
+                        entity_type="Person",
+                        entity_id=item.person_id,
+                        enrichment_type=PERSON_NAME_NORMALIZATION_PIPELINE,
+                        revision=self._next_change_revision(
+                            cur, "Person", item.person_id
+                        ),
+                        input_revision=1,
+                        assignment_source=item.assignment_source,
+                        project_id=item.project_id,
+                        confidence=item.confidence,
+                        model_or_rule_version=item.model_or_rule_version,
+                        evidence=f"'{prev_name}' -> '{clean_name}'",
+                        occurred_at=now,
+                    )
+                    self._record_change(cur, change)
+                    emitted.append(change)
+        return emitted
 
     def find_conversations_needing_enrichment(
         self,

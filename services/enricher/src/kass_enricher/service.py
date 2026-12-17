@@ -26,6 +26,7 @@ from kass_enricher.pipelines.person_resolver import (
     PERSON_RESOLVER_VERSION,
     PersonResolver,
 )
+from kass_enricher.pipelines.person_name_normalizer import PersonNameNormalizer
 from kass_enricher.pipelines.reply_suggester import ReplySuggester
 from kass_enricher.repository import EnrichmentRepository
 
@@ -40,6 +41,7 @@ class EnricherService:
         openai_analyzer: Optional[OpenAIConversationAnalyzer] = None,
         intent_classifier: Optional[IntentClassifier] = None,
         person_resolver: Optional[PersonResolver] = None,
+        person_name_normalizer: Optional[PersonNameNormalizer] = None,
         event_correlator: Optional[EventCorrelator] = None,
         reply_suggester: Optional[ReplySuggester] = None,
         action_classifier: Optional[ActionClassifier] = None,
@@ -48,6 +50,7 @@ class EnricherService:
         self.openai_analyzer = openai_analyzer
         self.intent_classifier = intent_classifier or IntentClassifier()
         self.person_resolver = person_resolver or PersonResolver()
+        self.person_name_normalizer = person_name_normalizer or PersonNameNormalizer()
         self.event_correlator = event_correlator or EventCorrelator()
         self.reply_suggester = reply_suggester or ReplySuggester()
         self.action_classifier = action_classifier or ActionClassifier()
@@ -328,109 +331,163 @@ class EnricherService:
         *,
         project_id: Optional[str] = None,
         force: bool = False,
+        stage: str = "all",
         identity_limit: int = 200,
+        people_limit: int = 0,
         conversation_limit: int = 50,
         notification_limit: Optional[int] = None,
     ) -> EnrichmentScanSummary:
-        """Auto-detect and enrich un-enriched/updated identities, conversations, and notifications."""
+        """Auto-detect and enrich un-enriched/updated identities, people names, conversations, and notifications."""
+        stage_norm = (stage or "all").strip().lower()
+        if stage_norm not in ("all", "identities", "conversations", "notifications"):
+            raise ValueError(f"Unsupported enrichment stage '{stage}'")
+
         summary = EnrichmentScanSummary()
 
-        repair_fn = getattr(self.repository, "repair_corrupted_person_names", None)
-        if callable(repair_fn):
-            repair_fn()
+        if stage_norm in ("all", "identities"):
+            repair_fn = getattr(self.repository, "repair_corrupted_person_names", None)
+            if callable(repair_fn):
+                repair_fn()
 
-        identities = self.repository.find_identities_needing_resolution(
-            project_id=project_id, force=force, limit=identity_limit
-        )
-        summary.identities_found = len(identities)
-        logger.info(
-            "Starting backfill scan (project=%s, force=%s, model=%s, identities=%d, conv_limit=%s)",
-            project_id or "ALL",
-            force,
-            self.active_model_version,
-            summary.identities_found,
-            conversation_limit if conversation_limit > 0 else "ALL",
-        )
-        for ident in identities:
-            try:
-                _person, change = self.person_resolver.resolve(self.repository, ident)
-                summary.identities_resolved += 1
-                if change is not None:
-                    summary.changes_emitted += 1
-            except Exception as exc:
-                summary.identities_failed += 1
-                err_msg = f"identity {ident.identity_id}: {exc}"
-                summary.errors.append(err_msg)
-                logger.error("%s", err_msg)
-                self.repository.mark_identity_failed(
-                    ident,
-                    error_message=str(exc),
-                    model_or_rule_version=PERSON_RESOLVER_VERSION,
-                )
-
-        enabled_intents = self.repository.list_enabled_intents()
-        conversations = self.repository.find_conversations_needing_enrichment(
-            project_id=project_id, force=force, limit=conversation_limit
-        )
-        summary.conversations_found = len(conversations)
-        logger.info(
-            "Found %d conversation(s) needing enrichment (%d enabled intents).",
-            summary.conversations_found,
-            len(enabled_intents),
-        )
-        for idx, ctx in enumerate(conversations, start=1):
-            try:
-                changes = self.enrich_conversation(ctx, enabled_intents=enabled_intents)
-                summary.conversations_enriched += 1
-                summary.changes_emitted += len(changes)
-            except Exception as exc:
-                summary.conversations_failed += 1
-                summary.errors.append(f"conversation {ctx.conversation_id}: {exc}")
-            if idx == 1 or idx % 10 == 0 or idx == summary.conversations_found:
-                logger.info(
-                    "Enrichment progress: %d/%d (succeeded=%d, failed=%d)",
-                    idx,
-                    summary.conversations_found,
-                    summary.conversations_enriched,
-                    summary.conversations_failed,
-                )
-
-        find_notif_fn = getattr(self.repository, "find_notifications_needing_enrichment", None)
-        eff_notif_limit = conversation_limit if notification_limit is None else notification_limit
-        if callable(find_notif_fn):
-            notifications = find_notif_fn(
-                project_id=project_id, force=force, limit=eff_notif_limit
+            identities = self.repository.find_identities_needing_resolution(
+                project_id=project_id, force=force, limit=identity_limit
             )
-            summary.notifications_found = len(notifications)
-            if summary.notifications_found > 0:
-                logger.info(
-                    "Found %d notification(s) needing enrichment (%d enabled intents).",
-                    summary.notifications_found,
-                    len(enabled_intents),
-                )
-            for idx, nctx in enumerate(notifications, start=1):
+            summary.identities_found = len(identities)
+            logger.info(
+                "Starting backfill scan (stage=%s, project=%s, force=%s, model=%s, identities=%d, conv_limit=%s)",
+                stage_norm,
+                project_id or "ALL",
+                force,
+                self.active_model_version,
+                summary.identities_found,
+                conversation_limit if conversation_limit > 0 else "ALL",
+            )
+            for ident in identities:
                 try:
-                    n_changes = self.enrich_notification(nctx, enabled_intents=enabled_intents)
-                    summary.notifications_enriched += 1
-                    summary.changes_emitted += len(n_changes)
+                    _person, change = self.person_resolver.resolve(self.repository, ident)
+                    summary.identities_resolved += 1
+                    if change is not None:
+                        summary.changes_emitted += 1
                 except Exception as exc:
-                    summary.notifications_failed += 1
-                    summary.errors.append(f"notification {nctx.notification_id}: {exc}")
-                if idx == 1 or idx % 10 == 0 or idx == summary.notifications_found:
-                    logger.info(
-                        "Notification enrichment progress: %d/%d (succeeded=%d, failed=%d)",
-                        idx,
-                        summary.notifications_found,
-                        summary.notifications_enriched,
-                        summary.notifications_failed,
+                    summary.identities_failed += 1
+                    err_msg = f"identity {ident.identity_id}: {exc}"
+                    summary.errors.append(err_msg)
+                    logger.error("%s", err_msg)
+                    self.repository.mark_identity_failed(
+                        ident,
+                        error_message=str(exc),
+                        model_or_rule_version=PERSON_RESOLVER_VERSION,
                     )
+
+            find_people_fn = getattr(self.repository, "find_people_needing_name_normalization", None)
+            apply_people_fn = getattr(self.repository, "apply_person_name_normalizations", None)
+            if callable(find_people_fn) and callable(apply_people_fn):
+                people_candidates = find_people_fn(
+                    project_id=project_id, force=force, limit=people_limit
+                )
+                summary.people_found = len(people_candidates)
+                if summary.people_found > 0:
+                    logger.info(
+                        "Found %d person(s) needing name normalization.",
+                        summary.people_found,
+                    )
+                    try:
+                        norm_results = self.person_name_normalizer.normalize_batch(
+                            people_candidates,
+                            openai_analyzer=self.openai_analyzer,
+                        )
+                        norm_changes = apply_people_fn(norm_results)
+                        summary.people_normalized = len(norm_results)
+                        summary.changes_emitted += len(norm_changes)
+                    except Exception as exc:
+                        summary.people_failed = len(people_candidates)
+                        err_msg = f"person name normalization failed: {exc}"
+                        summary.errors.append(err_msg)
+                        logger.error("%s", err_msg)
+        else:
+            logger.info(
+                "Starting backfill scan (stage=%s, project=%s, force=%s, model=%s, conv_limit=%s)",
+                stage_norm,
+                project_id or "ALL",
+                force,
+                self.active_model_version,
+                conversation_limit if conversation_limit > 0 else "ALL",
+            )
+
+        enabled_intents = (
+            self.repository.list_enabled_intents()
+            if stage_norm in ("all", "conversations", "notifications")
+            else []
+        )
+
+        if stage_norm in ("all", "conversations"):
+            conversations = self.repository.find_conversations_needing_enrichment(
+                project_id=project_id, force=force, limit=conversation_limit
+            )
+            summary.conversations_found = len(conversations)
+            logger.info(
+                "Found %d conversation(s) needing enrichment (%d enabled intents).",
+                summary.conversations_found,
+                len(enabled_intents),
+            )
+            for idx, ctx in enumerate(conversations, start=1):
+                try:
+                    changes = self.enrich_conversation(ctx, enabled_intents=enabled_intents)
+                    summary.conversations_enriched += 1
+                    summary.changes_emitted += len(changes)
+                except Exception as exc:
+                    summary.conversations_failed += 1
+                    summary.errors.append(f"conversation {ctx.conversation_id}: {exc}")
+                if idx == 1 or idx % 10 == 0 or idx == summary.conversations_found:
+                    logger.info(
+                        "Enrichment progress: %d/%d (succeeded=%d, failed=%d)",
+                        idx,
+                        summary.conversations_found,
+                        summary.conversations_enriched,
+                        summary.conversations_failed,
+                    )
+
+        if stage_norm in ("all", "notifications"):
+            find_notif_fn = getattr(self.repository, "find_notifications_needing_enrichment", None)
+            eff_notif_limit = conversation_limit if notification_limit is None else notification_limit
+            if callable(find_notif_fn):
+                notifications = find_notif_fn(
+                    project_id=project_id, force=force, limit=eff_notif_limit
+                )
+                summary.notifications_found = len(notifications)
+                if summary.notifications_found > 0:
+                    logger.info(
+                        "Found %d notification(s) needing enrichment (%d enabled intents).",
+                        summary.notifications_found,
+                        len(enabled_intents),
+                    )
+                for idx, nctx in enumerate(notifications, start=1):
+                    try:
+                        n_changes = self.enrich_notification(nctx, enabled_intents=enabled_intents)
+                        summary.notifications_enriched += 1
+                        summary.changes_emitted += len(n_changes)
+                    except Exception as exc:
+                        summary.notifications_failed += 1
+                        summary.errors.append(f"notification {nctx.notification_id}: {exc}")
+                    if idx == 1 or idx % 10 == 0 or idx == summary.notifications_found:
+                        logger.info(
+                            "Notification enrichment progress: %d/%d (succeeded=%d, failed=%d)",
+                            idx,
+                            summary.notifications_found,
+                            summary.notifications_enriched,
+                            summary.notifications_failed,
+                        )
 
         summary.completed_at = datetime.now(timezone.utc)
         logger.info(
-            "Backfill scan complete: identities=%d/%d failed=%d, conversations=%d/%d failed=%d, notifications=%d/%d failed=%d, changes=%d",
+            "Backfill scan complete: identities=%d/%d failed=%d, people=%d/%d failed=%d, "
+            "conversations=%d/%d failed=%d, notifications=%d/%d failed=%d, changes=%d",
             summary.identities_resolved,
             summary.identities_found,
             summary.identities_failed,
+            summary.people_normalized,
+            summary.people_found,
+            summary.people_failed,
             summary.conversations_enriched,
             summary.conversations_found,
             summary.conversations_failed,
