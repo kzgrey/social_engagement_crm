@@ -25,8 +25,8 @@ const el = (tag, attrs = {}, children = []) => {
     else node.setAttribute(k, String(v));
   }
   for (const child of Array.isArray(children) ? children : [children]) {
-    if (child === null || child === undefined) continue;
-    node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+    if (child === null || child === undefined || child === false) continue;
+    node.appendChild(child instanceof Node ? child : document.createTextNode(String(child)));
   }
   return node;
 };
@@ -88,7 +88,7 @@ function buildSortableTable({ id, caption, columns, rows, onRowClick }) {
     'aria-labelledby': `${id}-caption`,
   });
   const table = el('table', { id });
-  table.appendChild(el('caption', { id: `${id}-caption`, textContent: `${caption} (${rows.length})` }));
+  table.appendChild(el('caption', { id: `${id}-caption`, textContent: `${caption} (showing ${rows.length})` }));
 
   const thead = el('thead');
   const headRow = el('tr');
@@ -134,11 +134,14 @@ function buildSortableTable({ id, caption, columns, rows, onRowClick }) {
       });
       const rendered = col.render ? col.render(row) : (row[col.key] ?? '—');
       if (Array.isArray(rendered)) {
-        rendered.forEach((item) => td.appendChild(typeof item === 'string' ? document.createTextNode(item) : item));
+        rendered.forEach((item) => {
+          if (item === null || item === undefined || item === false) return;
+          td.appendChild(item instanceof Node ? item : document.createTextNode(String(item)));
+        });
       } else if (rendered instanceof Node) {
         td.appendChild(rendered);
       } else {
-        td.textContent = String(rendered);
+        td.textContent = rendered === null || rendered === undefined ? '—' : String(rendered);
       }
       tr.appendChild(td);
     }
