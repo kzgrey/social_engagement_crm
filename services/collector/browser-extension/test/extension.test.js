@@ -820,6 +820,88 @@ test('service-worker loads with manifest-gated chrome APIs and handles TEST_ENDP
       await listeners.onCommand[0]('capture-linkedin-conversation');
       assert.equal(storageData[STORAGE_KEYS.LAST_CAPTURE].ok, false);
       assert.match(storageData[STORAGE_KEYS.LAST_CAPTURE].error, /CAPTCHA/i);
+
+      // SDUI feed post without data-urn where author header links sit inside <p> tags
+      simulateVisibleCaptcha = false;
+      currentTabUrl =
+        'https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7539000000000000001&highlightedUpdateType=MENTIONED_YOU_IN_THIS';
+      globalThis.window.location = {
+        href: currentTabUrl,
+        origin: 'https://www.linkedin.com',
+        hostname: 'www.linkedin.com',
+        pathname: '/feed/foryou/',
+        search:
+          '?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A7539000000000000001&highlightedUpdateType=MENTIONED_YOU_IN_THIS',
+      };
+      const sduiAvatarLink = {
+        getAttribute: (k) => (k === 'href' ? '/in/lucas-medeiros/' : ''),
+        innerText: '',
+        closest: (sel) => (sel.includes('feed-commentary') ? null : sel.includes('p') ? {} : null),
+        querySelector: () => ({ getAttribute: () => "Lucas de Medeiros Henrique's profile" }),
+      };
+      const sduiNameLink = {
+        getAttribute: (k) => (k === 'href' ? '/in/lucas-medeiros/' : ''),
+        innerText: 'Lucas de Medeiros Henrique • 3rd+',
+        closest: (sel) => (sel.includes('feed-commentary') ? null : sel.includes('p') ? {} : null),
+      };
+      const sduiCristina = {
+        getAttribute: (k) => (k === 'href' ? '/in/cristina-junqueira/' : ''),
+        innerText: 'Cristina Junqueira',
+        closest: () => null,
+      };
+      const sduiZack = {
+        getAttribute: (k) => (k === 'href' ? '/in/zackkass/' : ''),
+        innerText: 'Zack Kass',
+        closest: () => null,
+      };
+      const sduiBodyEl = {
+        innerText: 'A Cristina Junqueira disse algo. O Zack Kass deixou uma pergunta.',
+        querySelectorAll: (sel) => (sel.includes('/in/') ? [sduiCristina, sduiZack] : []),
+      };
+      const sduiCardEl = {
+        outerHTML: '<div role="listitem">72% dos brasileiros...</div>',
+        innerText: 'Lucas de Medeiros Henrique 4h 72% dos brasileiros...',
+        getAttribute: () => '',
+        getBoundingClientRect: () => ({ left: 2383, top: 300, width: 820, height: 900, bottom: 1200 }),
+        cloneNode: () => ({
+          innerText: sduiBodyEl.innerText,
+          querySelector: (sel) => (sel.includes('feed-commentary') ? sduiBodyEl : null),
+          querySelectorAll: () => [],
+        }),
+        querySelector: () => null,
+        querySelectorAll: (sel) => {
+          if (sel === '[data-view-name="feed-full-update"], [role="listitem"], article, .feed-shared-update-v2, .occludable-update') {
+            return [];
+          }
+          if (sel.includes('/in/')) return [sduiAvatarLink, sduiNameLink];
+          if (sel === '*') return new Array(20);
+          return [];
+        },
+        closest: () => null,
+      };
+      globalThis.document.querySelector = (sel) =>
+        sel.includes('main')
+          ? {
+              querySelector: () => null,
+              querySelectorAll: (innerSel) => (innerSel.includes('role="listitem"') ? [sduiCardEl] : []),
+            }
+          : null;
+
+      await listeners.onCommand[0]('capture-linkedin-conversation');
+      const sduiPostCap = storageData[STORAGE_KEYS.LAST_CAPTURE];
+      assert.equal(sduiPostCap.ok, true);
+      const sduiMeta = JSON.parse(
+        await fs.readFile(path.join(path.dirname(sduiPostCap.filePath), sduiPostCap.sidecarFiles[0]), 'utf8')
+      );
+      assert.equal(sduiMeta.conversation.participants.length, 1);
+      assert.equal(sduiMeta.conversation.participants[0].externalId, 'lucas-medeiros');
+      assert.equal(sduiMeta.conversation.participants[0].displayName, 'Lucas de Medeiros Henrique');
+      assert.equal(sduiMeta.conversation.messages[0].authorExternalId, 'lucas-medeiros');
+      assert.equal(sduiMeta.conversation.messages[0].authorDisplayName, 'Lucas de Medeiros Henrique');
+      assert.deepEqual(
+        sduiMeta.conversation.messages[0].mentions.map((m) => m.targetExternalId),
+        ['cristina-junqueira', 'zackkass']
+      );
     } finally {
       globalThis.window = origWindow;
       globalThis.document = origDocument;

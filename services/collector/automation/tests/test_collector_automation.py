@@ -2637,6 +2637,85 @@ class CollectorAutomationTestCase(unittest.TestCase):
         self.assertEqual(summary2.skipped_known_count, 2)
         self.assertEqual(summary2.stopped_reason, "seen_streak_limit")
 
+    def test_no_capture_notifications_run_does_not_poison_checkpoint(self) -> None:
+        item = NotificationItem(
+            index=0,
+            title="Lucas de Medeiros Henrique mentioned you in a post. 4h",
+            rect=ScreenRect(2400, 390, 3000, 510),
+            target_rect=ScreenRect(2574, 395, 2957, 502),
+            is_unread=True,
+            raw_name="Lucas de Medeiros Henrique mentioned you in a post. 4h",
+            is_mention_hint=True,
+        )
+
+        class _MockUI:
+            def __init__(self) -> None:
+                self.url = "https://www.linkedin.com/notifications/"
+
+            def focus_chrome_window(self) -> str:
+                return "Notifications | LinkedIn - Google Chrome"
+
+            def inspect_notifications(self, *, require_linkedin_host: bool = True) -> NotificationSnapshot:
+                return NotificationSnapshot(
+                    window_title="Notifications | LinkedIn - Google Chrome",
+                    items=(item,) if is_linkedin_notifications_url(self.url) else (),
+                    list_rect=ScreenRect(2400, 390, 3000, 510),
+                    page_url=self.url,
+                    page_kind="notifications" if is_linkedin_notifications_url(self.url) else "post",
+                )
+
+            def inspect_post_expansions(self) -> PostExpansionSnapshot:
+                return PostExpansionSnapshot(
+                    window_title="Feed | LinkedIn - Google Chrome",
+                    expand_buttons=(),
+                    page_url=self.url,
+                    page_kind="notifications" if is_linkedin_notifications_url(self.url) else "post",
+                )
+
+        ui = _MockUI()
+
+        class _Input(_FakeInput):
+            def press_hotkey(self, chord: str) -> None:
+                super().press_hotkey(chord)
+                if chord == "alt+left":
+                    ui.url = "https://www.linkedin.com/notifications/"
+
+            def click_left(self, hold_min_s: float = 0.055, hold_max_s: float = 0.125) -> None:
+                super().click_left(hold_min_s, hold_max_s)
+                if is_linkedin_notifications_url(ui.url):
+                    ui.url = "https://www.linkedin.com/feed/foryou/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A999"
+
+        ckpt_store = InMemoryCheckpointStore()
+        clock = [0.0]
+        walker = LinkedInNotificationWalker(
+            ui=ui,
+            input_backend=_Input(),
+            receiver=None,
+            checkpoint_store=ckpt_store,
+            config=NotificationWalkConfig(
+                max_notifications=1,
+                max_scrolls=0,
+                min_delay_s=0.0,
+                max_delay_s=0.0,
+                post_dwell_min_s=0.0,
+                post_dwell_max_s=0.0,
+                wander_probability=0.0,
+                capture_enabled=False,
+                skip_known=True,
+            ),
+            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + max(dt, 0.01)),
+            monotonic_fn=lambda: clock[0],
+            rng=random.Random(3),
+        )
+        summary = walker.run(log=lambda _: None)
+        self.assertEqual(summary.visited_count, 1)
+        saved = ckpt_store.get(
+            LinkedInNotificationWalker.PLATFORM_CONNECTION_ID,
+            LinkedInNotificationWalker.RESOURCE_TYPE,
+            LinkedInNotificationWalker.SCOPE_KEY,
+        )
+        self.assertIsNone(saved)
+
 
 if __name__ == "__main__":
     unittest.main()

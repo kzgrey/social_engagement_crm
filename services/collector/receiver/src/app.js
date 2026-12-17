@@ -591,10 +591,16 @@ async function collectKnownCaptures(repositoryPath, projectFilter = '') {
             scope === 'linkedin-post' || parsed?.conversation?.conversationType === 'feed_post';
           const threadId = !isPostCapture ? convExtId : null;
           if (threadId) threadIds.add(threadId);
-          const activityUrn =
-            (isPostCapture && convExtId ? extractLinkedInActivityUrn(convExtId) || convExtId : null) ||
-            extractLinkedInActivityUrn(parsed?.conversation?.activityUrn) ||
-            (isPostCapture ? extractLinkedInActivityUrn(parsed?.url) : null);
+          const convMessages = Array.isArray(parsed?.conversation?.messages)
+            ? parsed.conversation.messages
+            : [];
+          const postHasContent =
+            !isPostCapture || convMessages.some((m) => Boolean(String(m?.content || '').trim()));
+          const activityUrn = postHasContent
+            ? (isPostCapture && convExtId ? extractLinkedInActivityUrn(convExtId) || convExtId : null) ||
+              extractLinkedInActivityUrn(parsed?.conversation?.activityUrn) ||
+              (isPostCapture ? extractLinkedInActivityUrn(parsed?.url) : null)
+            : null;
           if (activityUrn) activityUrns.add(activityUrn);
 
           const notifList = Array.isArray(parsed?.notifications) ? parsed.notifications : [];

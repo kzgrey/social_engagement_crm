@@ -1458,6 +1458,37 @@ class IngestorTestCase(unittest.TestCase):
             "urn:li:activity:7538981316499906560",
         )
 
+        # HTML-only post capture still recovers post author (participant) and inline mentions separately
+        html_post_with_links = LinkedInNormalizer().normalize(
+            RawCapture.from_dict(
+                {
+                    "captureId": "cap-post-html-links",
+                    "platformId": "linkedin",
+                    "platformConnectionId": "zackkass",
+                    "resourceType": "post",
+                    "payloadFormat": "captured-html",
+                    "payloadVersion": "1.0",
+                    "payload": {
+                        "html": (
+                            '<html data-kass-capture-scope="linkedin-post" '
+                            'data-activity-urn="urn:li:activity:7539000000000000001"><main>'
+                            '<a href="https://www.linkedin.com/in/lucas-medeiros/">Lucas de Medeiros Henrique</a>'
+                            '<p>A <a href="https://www.linkedin.com/in/cristina-junqueira/">Cristina Junqueira</a> e '
+                            'o <a href="https://www.linkedin.com/in/zackkass/">Zack Kass</a> falaram disso.</p>'
+                            '</main></html>'
+                        )
+                    },
+                }
+            )
+        )
+        conv = html_post_with_links.conversations[0]
+        self.assertEqual(conv.participant_external_ids, ("lucas-medeiros",))
+        self.assertEqual(conv.messages[0].author_external_id, "lucas-medeiros")
+        self.assertEqual(
+            [m.target_identity_external_id for m in html_post_with_links.mentions],
+            ["cristina-junqueira", "zackkass"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

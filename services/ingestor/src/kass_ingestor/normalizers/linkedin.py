@@ -1262,26 +1262,125 @@ class LinkedInNormalizer:
         activity_urn = extract_linkedin_activity_urn(urn_m.group(1)) if urn_m else None
         if not activity_urn:
             activity_urn = extract_linkedin_activity_urn(html) or "linkedin-post"
-        stripped = " ".join(re.sub(r"<script\b[\s\S]*?</script>|<style\b[\s\S]*?</style>|<[^>]+>", " ", html).split()).strip()
+
+        clean_html = re.sub(r"<script\b[\s\S]*?</script>|<style\b[\s\S]*?</style>", " ", html)
+        identities: dict[tuple[str, str], NormalizedIdentity] = {}
+        author_identity: Optional[NormalizedIdentity] = None
+        mentions: list[NormalizedMention] = []
+        seen_mentions: set[str] = set()
+
+        for a_match in re.finditer(
+            r'<a\b([^>]*\bhref="([^"]+)"[^>]*)>([\s\S]*?)</a>',
+            clean_html,
+            re.IGNORECASE,
+        ):
+            attrs, href, inner = a_match.group(1), a_match.group(2), a_match.group(3)
+            in_match = _IN_PROFILE_RE.search(href)
+            co_match = _COMPANY_RE.search(href)
+            if not (in_match or co_match):
+                continue
+            slug = unquote((in_match or co_match).group(1)).strip().strip("/")
+            if not slug:
+                continue
+            is_company = bool(co_match and not in_match)
+            is_native = _is_native_member_id(slug)
+            ns = "linkedin:id" if is_native else "linkedin:vanity"
+            kind = "company" if is_company else "in"
+            profile_url = normalize_linkedin_profile_url(f"https://www.linkedin.com/{kind}/{slug}")
+            inner_text = " ".join(re.sub(r"<[^>]+>", " ", inner).split()).strip()
+            aria_m = re.search(r'aria-label="([^"]+)"', attrs, re.IGNORECASE)
+            aria_text = aria_m.group(1).strip() if aria_m else ""
+            aria_clean = re.sub(
+                r"^(?:view\s+company:\s*|view\s+)|['’]s\s+(?:profile|graphic\s+link)$",
+                "",
+                aria_text,
+                flags=re.IGNORECASE,
+            ).strip()
+            display_name = sanitize_display_name(
+                re.split(r"\s*[•·]\s*(?:\d+(?:st|nd|rd|th)\+?|Follow)", inner_text)[0].strip()
+                or aria_clean
+            )
+
+            ident = identities.get((ns, slug)) or NormalizedIdentity(
+                external_id=slug,
+                external_namespace=ns,
+                identity_type="organization" if is_company else "person",
+                native_profile_id=slug if is_native else None,
+                vanity_name=None if is_native else slug,
+                display_name=display_name,
+                profile_url=profile_url,
+            )
+            if not ident.display_name and display_name:
+                ident = NormalizedIdentity(
+                    external_id=ident.external_id,
+                    external_namespace=ident.external_namespace,
+                    identity_type=ident.identity_type,
+                    native_profile_id=ident.native_profile_id,
+                    vanity_name=ident.vanity_name,
+                    display_name=display_name,
+                    profile_url=ident.profile_url,
+                )
+            identities[(ns, slug)] = ident
+
+            if author_identity is None:
+                author_identity = ident
+                continue
+
+            if ident.external_id == author_identity.external_id and not author_identity.display_name and ident.display_name:
+                author_identity = ident
+                continue
+            if ident.external_id == author_identity.external_id:
+                continue
+
+            mention_text = inner_text or aria_clean or display_name
+            if not mention_text:
+                continue
+            m_key = f"{activity_urn}:post:{slug}"
+            if m_key in seen_mentions:
+                continue
+            seen_mentions.add(m_key)
+            mentions.append(
+                NormalizedMention(
+                    external_id=m_key,
+                    external_namespace="linkedin:mention",
+                    message_external_id=f"{activity_urn}:post",
+                    mention_text=mention_text,
+                    is_explicit_link=True,
+                    target_identity_external_id=ident.external_id,
+                    target_identity_namespace=ident.external_namespace,
+                    target_url=ident.profile_url,
+                )
+            )
+
+        stripped = " ".join(re.sub(r"<[^>]+>", " ", clean_html).split()).strip()
         msg = NormalizedMessage(
             external_id=f"{activity_urn}:post",
             external_namespace="linkedin:post",
             content=stripped,
             message_type="feed_post",
             conversation_external_id=activity_urn,
+            author_external_id=author_identity.external_id if author_identity else None,
+            author_namespace=author_identity.external_namespace if author_identity else "linkedin:vanity",
+            author_display_name=author_identity.display_name if author_identity else None,
             activity_urn=activity_urn,
             created_at=reference_dt.isoformat() if reference_dt else None,
+            mentions=tuple(mentions),
         )
+        participants = (author_identity.external_id,) if author_identity else ()
+        subject_prefix = f"{author_identity.display_name}: " if author_identity and author_identity.display_name else ""
         conv = NormalizedConversation(
             external_id=activity_urn,
             external_namespace="linkedin:post",
-            subject=stripped[:90] or activity_urn,
+            subject=(f"{subject_prefix}{stripped}")[:90] or activity_urn,
             conversation_type="feed_post",
+            participant_external_ids=participants,
             messages=(msg,),
         )
         return NormalizedBundle(
             platform=NormalizedPlatformMetadata(platform_id="linkedin"),
+            identities=tuple(identities.values()),
             conversations=(conv,),
+            mentions=tuple(mentions),
         )
 
     def _normalize_scoped_conversation_html(
@@ -1566,6 +1665,14 @@ class LinkedInNormalizer:
                             i.external_id for i in identities.values() if i.identity_type == "organization"
                         } else "person")
                     )
+                    author_profile_url = normalize_linkedin_profile_url(
+                        _as_opt_str(msg.get("authorProfileUrl"))
+                    )
+                    if not author_profile_url and author_ns in ("linkedin:vanity", "linkedin:id"):
+                        path_kind = "company" if author_identity_type == "organization" else "in"
+                        author_profile_url = normalize_linkedin_profile_url(
+                            f"https://www.linkedin.com/{path_kind}/{author_ext_id}"
+                        )
                     identities.setdefault(
                         (author_ns, author_ext_id),
                         NormalizedIdentity(
@@ -1573,7 +1680,9 @@ class LinkedInNormalizer:
                             external_namespace=author_ns,
                             identity_type=author_identity_type,
                             native_profile_id=author_ext_id if author_is_native else None,
-                            display_name=author_name,
+                            vanity_name=None if author_is_native else author_ext_id,
+                            display_name=sanitize_display_name(author_name),
+                            profile_url=author_profile_url,
                         ),
                     )
                     if author_ext_id not in participants:

@@ -480,7 +480,43 @@ export function serializeLinkedInPostPage() {
     return m ? m[1].replace(/\s+/g, '') : null;
   }
 
-  function extractMentionsFromContainer(container, authorProfileUrl) {
+  const COMMENT_CONTAINER_SELECTOR =
+    '.comments-comments-list, .comments-comment-item, [data-view-name*="comment-item"], [data-view-name*="comment-list"], article[data-id*="comment"]';
+  const COMMENTARY_BODY_SELECTOR =
+    '.update-components-text, .feed-shared-update-v2__description, .feed-shared-text, [data-test-id="main-feed-activity-card__commentary"], [data-view-name="feed-commentary"], [data-testid="expandable-text-box"]';
+  const ACTOR_HEADER_SELECTOR =
+    '[data-view-name="feed-actor"], .update-components-actor, .feed-shared-actor, header';
+
+  function cleanDisplayName(rawName, ariaLabel, imgAlt, fallbackSlug) {
+    let candidate = String(rawName || '')
+      .split('\n')
+      .map((s) => s.trim())
+      .find(Boolean) || '';
+    candidate = candidate
+      .replace(/\s*[•·]\s*(?:\d+(?:st|nd|rd|th)\+?|following|follow)\b.*$/i, '')
+      .replace(/\s+(?:Verified|Author)\s*$/i, '')
+      .trim();
+    if (/^view\b/i.test(candidate) || /^[•·\d]+(?:st|nd|rd|th)\+?$/i.test(candidate)) {
+      candidate = '';
+    }
+    if (!candidate && ariaLabel) {
+      candidate = String(ariaLabel)
+        .replace(/^view\s+company:\s*/i, '')
+        .replace(/^view\s+/i, '')
+        .replace(/['’]s\s+(?:profile|graphic\s+link|photo)\b.*$/i, '')
+        .trim();
+    }
+    if (!candidate && imgAlt) {
+      candidate = String(imgAlt)
+        .replace(/^view\s+/i, '')
+        .replace(/^photo\s+of\s+/i, '')
+        .replace(/['’]s\s+(?:profile|photo)\b.*$/i, '')
+        .trim();
+    }
+    return candidate || fallbackSlug || null;
+  }
+
+  function extractMentionsFromContainer(container, authorProfileUrl, allowAuthorSelfMention = false) {
     const mentions = [];
     const seen = new Set();
     if (!container || typeof container.querySelectorAll !== 'function') return mentions;
@@ -489,10 +525,14 @@ export function serializeLinkedInPostPage() {
       const a = links[i];
       const prof = normalizeProfileHref(a.getAttribute('href'));
       if (!prof) continue;
-      // Do not treat the post/comment header author link as an @mention
+      if (a.closest?.(`${ACTOR_HEADER_SELECTOR}, .comments-comment-meta`)) {
+        continue;
+      }
+      // Do not treat post/comment header author link as an @mention
       if (authorProfileUrl && prof.profileUrl === authorProfileUrl) {
         const textVal = getText(a);
-        if (!textVal || a.closest?.('header, .update-components-actor, .comments-comment-meta')) {
+        const inCommentary = Boolean(a.closest?.(`${COMMENTARY_BODY_SELECTOR}, p`));
+        if (!textVal || !allowAuthorSelfMention || !inCommentary) {
           continue;
         }
       }
@@ -500,7 +540,7 @@ export function serializeLinkedInPostPage() {
       const ariaClean = String(a.getAttribute?.('aria-label') || '')
         .replace(/^view\s+company:\s*/i, '')
         .replace(/^view\s+/i, '')
-        .replace(/['’]s profile$/i, '')
+        .replace(/['’]s\s+profile$/i, '')
         .trim();
       const mentionText = rawText || ariaClean;
       if (!mentionText) continue;
@@ -524,6 +564,30 @@ export function serializeLinkedInPostPage() {
 
   const targetActivityUrn = extractActivityUrn(window.location.href);
   const mainRoot = document.querySelector('main, [role="main"]') || document.body;
+  const CARD_SELECTOR =
+    '[data-view-name="feed-full-update"], [role="listitem"], article, .feed-shared-update-v2, .occludable-update';
+
+  function matchesTargetId(el, numericId, fullUrn) {
+    if (!el) return false;
+    for (const attr of ['data-urn', 'data-id', 'componentkey', 'data-view-tracking-scope']) {
+      const val = el.getAttribute?.(attr);
+      if (val && ((fullUrn && val.includes(fullUrn)) || (numericId && val.includes(numericId)))) {
+        return true;
+      }
+    }
+    return Boolean(numericId && typeof el.querySelector === 'function' && el.querySelector(`[href*="${numericId}"]`));
+  }
+
+  function isInnermostCard(el) {
+    if (!el || typeof el.querySelectorAll !== 'function') return true;
+    const nested = el.querySelectorAll(CARD_SELECTOR);
+    for (let i = 0; i < nested.length; i += 1) {
+      if (nested[i] !== el && !nested[i].closest?.(COMMENT_CONTAINER_SELECTOR)) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   // Pick ONLY the target/highlighted post container so unrelated feed items below are ignored
   let postEl = null;
@@ -532,17 +596,13 @@ export function serializeLinkedInPostPage() {
       mainRoot.querySelector(`[data-urn="${targetActivityUrn}"], [data-id="${targetActivityUrn}"]`) ||
       mainRoot.querySelector(`[data-urn*="${targetActivityUrn}"]`);
     if (!postEl) {
-      const sduiCandidates = mainRoot.querySelectorAll(
-        '[data-view-name*="feed"], [role="listitem"], article'
-      );
+      const sduiCandidates = mainRoot.querySelectorAll(CARD_SELECTOR);
+      const numericId = targetActivityUrn.split(':').pop();
       for (let i = 0; i < sduiCandidates.length; i += 1) {
         const el = sduiCandidates[i];
-        const numericId = targetActivityUrn.split(':').pop();
-        if (
-          numericId &&
-          typeof el.querySelector === 'function' &&
-          el.querySelector(`[href*="${numericId}"]`)
-        ) {
+        if (el.closest?.(COMMENT_CONTAINER_SELECTOR)) continue;
+        if (!isInnermostCard(el)) continue;
+        if (matchesTargetId(el, numericId, targetActivityUrn)) {
           postEl = el;
           break;
         }
@@ -550,18 +610,21 @@ export function serializeLinkedInPostPage() {
     }
   }
   if (!postEl && mainRoot) {
-    const candidates = mainRoot.querySelectorAll(
-      '[role="listitem"], article, .feed-shared-update-v2, .occludable-update, [data-view-name*="feed-full-update"]'
-    );
+    const candidates = mainRoot.querySelectorAll(CARD_SELECTOR);
     let best = null;
     let bestTop = Infinity;
     for (let i = 0; i < candidates.length; i += 1) {
       const el = candidates[i];
-      if (el.closest?.('.comments-comments-list, .comments-comment-item')) continue;
+      if (el.closest?.(COMMENT_CONTAINER_SELECTOR)) continue;
+      if (!isInnermostCard(el)) continue;
       const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-      if (rect && (rect.height < 60 || rect.width < 250)) continue;
+      if (rect && (rect.height < 60 || rect.width < 250 || rect.bottom < 100)) continue;
+      const hasProfileOrBody =
+        Boolean(el.querySelector?.('a[href*="/in/"], a[href*="/company/"]')) ||
+        getText(el).length >= 25;
+      if (!hasProfileOrBody) continue;
       const top = rect ? rect.top : i;
-      if (top < bestTop) {
+      if (top >= -120 && top < bestTop) {
         bestTop = top;
         best = el;
       }
@@ -579,33 +642,48 @@ export function serializeLinkedInPostPage() {
     extractActivityUrn(postEl.getAttribute?.('data-id')) ||
     `post:${window.location.pathname.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')}`;
 
-  // Identify post author from header / first profile link inside post container (outside comments)
-  let postAuthor = null;
-  const authorLinks = postEl.querySelectorAll('a[href*="/in/"], a[href*="/company/"]');
+  // Identify post author from header / actor links (outside comments & commentary body, NOT skipping <p>!)
+  const actorContainer = postEl.querySelector?.(ACTOR_HEADER_SELECTOR) || null;
+  const authorSearchRoot = actorContainer || postEl;
+  const authorLinks = authorSearchRoot.querySelectorAll
+    ? authorSearchRoot.querySelectorAll('a[href*="/in/"], a[href*="/company/"]')
+    : [];
+  const headerCandidates = [];
   for (let i = 0; i < authorLinks.length; i += 1) {
     const a = authorLinks[i];
-    if (a.closest?.('.comments-comments-list, .comments-comment-item, .feed-shared-update-v2__description, p')) {
+    if (a.closest?.(`${COMMENT_CONTAINER_SELECTOR}, ${COMMENTARY_BODY_SELECTOR}`)) {
       continue;
     }
     const prof = normalizeProfileHref(a.getAttribute('href'));
-    if (prof) {
-      const nameText = getText(a).split('\n')[0].trim();
-      postAuthor = {
-        ...prof,
-        displayName:
-          (nameText && !/^view\b/i.test(nameText) ? nameText : null) ||
-          (a.getAttribute?.('aria-label') || '')
-            .replace(/^view\s+/i, '')
-            .replace(/['’]s profile$/i, '')
-            .trim() ||
-          prof.vanityName ||
-          prof.externalId,
-      };
-      break;
-    }
+    if (!prof) continue;
+    const rawName = getText(a);
+    const aria = a.getAttribute?.('aria-label') || '';
+    const imgAlt = a.querySelector?.('img')?.getAttribute?.('alt') || '';
+    const parentText = getText(a.parentElement || null);
+    const isSocialActivityLine =
+      !actorContainer &&
+      headerCandidates.length === 0 &&
+      /\b(?:likes?|loves?|celebrates?|supports?|reposted|commented on)\s+(?:this|that)\b/i.test(parentText);
+    const name = cleanDisplayName(rawName, aria, imgAlt, prof.vanityName || prof.externalId);
+    const hasHumanName = Boolean(cleanDisplayName(rawName, aria, imgAlt, ''));
+    headerCandidates.push({ prof, name, hasHumanName, isSocialActivityLine });
+  }
+  const primaryPool = headerCandidates.filter((c) => !c.isSocialActivityLine);
+  const chosenList = primaryPool.length > 0 ? primaryPool : headerCandidates;
+  let postAuthor = null;
+  if (chosenList.length > 0) {
+    const first = chosenList[0];
+    const matchingWithText = chosenList.find(
+      (c) => c.prof.profileUrl === first.prof.profileUrl && c.hasHumanName
+    );
+    const chosen = matchingWithText || first;
+    postAuthor = {
+      ...chosen.prof,
+      displayName: chosen.name,
+    };
   }
 
-  // Extract main post body (cloning and stripping comment subtree so comments stay cleanly separated)
+  // Extract main post body (cloning and stripping comment subtree + actor header so mentions/body stay clean)
   const cloneForBody = typeof postEl.cloneNode === 'function' ? postEl.cloneNode(true) : postEl;
   const commentContainersInClone = cloneForBody.querySelectorAll
     ? cloneForBody.querySelectorAll('.comments-comments-list, .comments-comment-item, [data-view-name*="comment"]')
@@ -614,12 +692,29 @@ export function serializeLinkedInPostPage() {
     commentContainersInClone[i].remove?.();
   }
 
-  const bodySelectors =
-    '.update-components-text, .feed-shared-update-v2__description, .feed-shared-text, [data-test-id="main-feed-activity-card__commentary"]';
-  const bodyEl = cloneForBody.querySelector?.(bodySelectors) || cloneForBody;
+  const explicitBodyEl = cloneForBody.querySelector?.(COMMENTARY_BODY_SELECTOR) || null;
+  let bodyEl = explicitBodyEl;
+  if (!bodyEl) {
+    // Fallback for SDUI posts without explicit commentary selector: strip actor header & action bar in clone
+    const noiseEls = cloneForBody.querySelectorAll
+      ? cloneForBody.querySelectorAll(
+          `${ACTOR_HEADER_SELECTOR}, .social-details-social-counts, .feed-shared-social-action-bar, [data-view-name*="social"]`
+        )
+      : [];
+    for (let i = 0; i < noiseEls.length; i += 1) {
+      noiseEls[i].remove?.();
+    }
+    bodyEl = cloneForBody;
+  }
   const postText = getText(bodyEl);
-  const postRelTime = extractRelativeTime(getText(postEl.querySelector?.('header, time, .update-components-actor') || postEl));
-  const postMentions = extractMentionsFromContainer(bodyEl, postAuthor?.profileUrl || null);
+  const postRelTime = extractRelativeTime(
+    getText(postEl.querySelector?.(`${ACTOR_HEADER_SELECTOR}, time`) || postEl)
+  );
+  const postMentions = extractMentionsFromContainer(
+    bodyEl,
+    postAuthor?.profileUrl || null,
+    Boolean(explicitBodyEl)
+  );
 
   // Extract comments separately; ONLY post author + comment authors become participants
   const participantsByExtId = new Map();
@@ -636,6 +731,8 @@ export function serializeLinkedInPostPage() {
       authorExternalId: postAuthor?.externalId || null,
       authorNamespace: postAuthor?.namespace || 'linkedin:vanity',
       authorDisplayName: postAuthor?.displayName || null,
+      authorProfileUrl: postAuthor?.profileUrl || null,
+      authorIdentityType: postAuthor?.identityType || 'person',
       activityUrn: resolvedActivityUrn,
       postSlugUrl: window.location.href,
       relativeTimestamp: postRelTime,
@@ -657,12 +754,17 @@ export function serializeLinkedInPostPage() {
     let cAuthor = null;
     const cLinks = cEl.querySelectorAll ? cEl.querySelectorAll('a[href*="/in/"], a[href*="/company/"]') : [];
     for (let j = 0; j < cLinks.length; j += 1) {
-      if (cLinks[j].closest?.('.comments-comment-item__main-content, p')) continue;
+      if (cLinks[j].closest?.(`.comments-comment-item__main-content, ${COMMENTARY_BODY_SELECTOR}`)) continue;
       const prof = normalizeProfileHref(cLinks[j].getAttribute('href'));
       if (prof) {
         cAuthor = {
           ...prof,
-          displayName: getText(cLinks[j]).split('\n')[0].trim() || prof.vanityName || prof.externalId,
+          displayName: cleanDisplayName(
+            getText(cLinks[j]),
+            cLinks[j].getAttribute?.('aria-label') || '',
+            cLinks[j].querySelector?.('img')?.getAttribute?.('alt') || '',
+            prof.vanityName || prof.externalId
+          ),
         };
         break;
       }
@@ -671,10 +773,10 @@ export function serializeLinkedInPostPage() {
       participantsByExtId.set(cAuthor.externalId, cAuthor);
     }
     const cBodyEl =
-      cEl.querySelector?.('.comments-comment-item__main-content, .update-components-text, p') || cEl;
+      cEl.querySelector?.('.comments-comment-item__main-content, .update-components-text, [data-testid="expandable-text-box"], p') || cEl;
     const cContent = getText(cBodyEl);
     if (!cContent) continue;
-    const cMentions = extractMentionsFromContainer(cBodyEl, cAuthor?.profileUrl || null);
+    const cMentions = extractMentionsFromContainer(cBodyEl, cAuthor?.profileUrl || null, true);
     messages.push({
       externalId: commentUrn,
       namespace: 'linkedin:comment',
@@ -684,6 +786,8 @@ export function serializeLinkedInPostPage() {
       authorExternalId: cAuthor?.externalId || null,
       authorNamespace: cAuthor?.namespace || 'linkedin:vanity',
       authorDisplayName: cAuthor?.displayName || null,
+      authorProfileUrl: cAuthor?.profileUrl || null,
+      authorIdentityType: cAuthor?.identityType || 'person',
       activityUrn: resolvedActivityUrn,
       relativeTimestamp: extractRelativeTime(getText(cEl)),
       mentions: cMentions,

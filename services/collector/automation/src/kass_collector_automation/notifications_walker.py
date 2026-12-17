@@ -572,7 +572,7 @@ class LinkedInNotificationWalker:
                 if dest_thread_id:
                     known_thread_ids.add(dest_thread_id)
 
-            if fp not in checkpoint_fp_set:
+            if (already_known_dest or dest_receipt is not None) and fp not in checkpoint_fp_set:
                 checkpoint_fp_set.add(fp)
                 checkpoint_fps.append(fp)
                 self._save_checkpoint_fps(checkpoint_fps, last_capture_id=last_capture_id)
