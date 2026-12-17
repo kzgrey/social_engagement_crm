@@ -250,6 +250,7 @@ class _FakeDatabase:
 class _FakeMondayServer:
     def __init__(self) -> None:
         self._next_id = 5000
+        self.boards: dict[str, dict] = {}
         self.items: dict[str, dict] = {}
         self.updates: list[dict] = []
         self.calls: list[dict] = []
@@ -321,6 +322,47 @@ class _FakeMondayServer:
                 {"id": upd_id, "item_id": str(variables["itemId"]), "body": variables["body"]}
             )
             return {"data": {"create_update": {"id": upd_id}}}
+
+        if "boards(workspace_ids:" in query:
+            ws_id = str(variables["workspaceIds"][0])
+            matches = [b for b in self.boards.values() if b["workspace_id"] == ws_id]
+            return {"data": {"boards": matches}}
+
+        if "boards(ids:" in query:
+            b_id = str(variables["boardIds"][0])
+            b = self.boards.get(b_id)
+            return {"data": {"boards": [b] if b else []}}
+
+        if "create_board(" in query:
+            self._next_id += 1
+            b_id = str(self._next_id)
+            is_empty = bool(variables.get("empty"))
+            self.boards[b_id] = {
+                "id": b_id,
+                "name": variables["boardName"],
+                "workspace_id": str(variables["workspaceId"]),
+                "groups": [] if is_empty else [{"id": "topics", "title": "Group Title"}],
+                "columns": [{"id": "name", "title": "Name", "type": "name"}],
+            }
+            return {"data": {"create_board": {"id": b_id}}}
+
+        if "create_group(" in query:
+            self._next_id += 1
+            g_id = f"grp_{self._next_id}"
+            b = self.boards[str(variables["boardId"])]
+            b["groups"].append({"id": g_id, "title": variables["groupName"]})
+            return {"data": {"create_group": {"id": g_id}}}
+
+        if "create_column(" in query:
+            self._next_id += 1
+            c_id = f"col_{self._next_id}"
+            col = {
+                "id": c_id,
+                "title": variables["title"],
+                "type": variables["columnType"],
+            }
+            self.boards[str(variables["boardId"])]["columns"].append(col)
+            return {"data": {"create_column": col}}
 
         raise AssertionError(f"Unhandled GraphQL query: {query}")
 
@@ -873,6 +915,210 @@ class PublisherReconciliationAndSmokeTests(unittest.TestCase):
                 parsed = json.loads(stdout_buf.getvalue())
                 self.assertTrue(parsed["dryRun"])
                 self.assertEqual(parsed["wouldCreate"], 1)
+
+    def test_provision_people_board_and_publish_full_columns_and_groups(self) -> None:
+        from kass_publisher.destinations.monday.provision import ensure_people_board
+
+        db = _FakeDatabase()
+        db.people_rows = [
+            {
+                "id": "person-zack",
+                "project_id": "ZackKass_LinkedIn",
+                "name": "Zack Kass",
+                "identity_count": 1,
+                "profile_url": "https://www.linkedin.com/in/zackkass",
+                "primary_handle": "zackkass",
+                "is_primary_owner": True,
+            },
+            {
+                "id": "person-jane",
+                "project_id": "ZackKass_LinkedIn",
+                "name": "Jane Doe",
+                "identity_count": 2,
+                "profile_url": "https://www.linkedin.com/in/janedoe",
+                "primary_handle": "janedoe",
+                "is_primary_owner": False,
+            },
+        ]
+        repo = PostgresPublishingRepository(
+            "postgresql://u:p@h:5432/db",
+            project_id="ZackKass_LinkedIn",
+            connect_fn=db.connect,
+        )
+        server = _FakeMondayServer()
+        client = MondayWriteClient(
+            api_token="tok-123",
+            transport_fn=server,
+            sleep_fn=lambda _s: None,
+        )
+
+        mapping1 = ensure_people_board(client, workspace_id="14549224")
+        self.assertEqual(len(server.boards), 1)
+        self.assertIn("Primary Owner", mapping1.groups)
+        self.assertIn("External Contacts", mapping1.groups)
+        self.assertIn("Organizations", mapping1.groups)
+        self.assertNotIn("relationship_notes", mapping1.columns)
+        self.assertTrue(bool(mapping1.canonical_id_column_id))
+
+        # Second call reuses existing board, groups, and columns without creating duplicates
+        calls_before = len(server.calls)
+        mapping2 = ensure_people_board(client, workspace_id="14549224")
+        self.assertEqual(mapping2.board_id, mapping1.board_id)
+        self.assertEqual(len(server.boards), 1)
+        self.assertEqual(len(server.calls) - calls_before, 1)
+
+        summary = run_smoke_publish(
+            repo=repo,
+            client=client,
+            board_id=mapping1.board_id,
+            destination_connection_id="monday-sandbox",
+            stage="people",
+            limit=5,
+            mapping=mapping1,
+        )
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["created"], 2)
+        items_by_name = {item["name"]: item for item in server.items.values()}
+        zack_item = items_by_name["Zack Kass"]
+        jane_item = items_by_name["Jane Doe"]
+        self.assertEqual(zack_item["group_id"], mapping1.groups["Primary Owner"])
+        self.assertEqual(jane_item["group_id"], mapping1.groups["External Contacts"])
+        self.assertEqual(
+            zack_item["column_values"][mapping1.columns["linkedin_profile"]],
+            {"url": "https://www.linkedin.com/in/zackkass", "text": "Zack Kass"},
+        )
+        self.assertEqual(
+            zack_item["column_values"][mapping1.columns["entity_type"]],
+            {"label": "Person"},
+        )
+        create_board_calls = [
+            c for c in server.calls if "create_board(" in (c.get("query") or "")
+        ]
+        self.assertTrue(create_board_calls[0]["variables"]["empty"])
+
+    def test_same_name_people_with_canonical_column_never_collide(self) -> None:
+        db = _FakeDatabase()
+        db.people_rows = [
+            {
+                "id": "person-john-1",
+                "project_id": "ZackKass_LinkedIn",
+                "name": "John Smith",
+                "identity_count": 1,
+                "profile_url": "https://www.linkedin.com/in/johnsmith1",
+                "primary_handle": "johnsmith1",
+                "is_primary_owner": False,
+            },
+            {
+                "id": "person-john-2",
+                "project_id": "ZackKass_LinkedIn",
+                "name": "John Smith",
+                "identity_count": 1,
+                "profile_url": "https://www.linkedin.com/in/johnsmith2",
+                "primary_handle": "johnsmith2",
+                "is_primary_owner": False,
+            },
+        ]
+        repo = PostgresPublishingRepository(
+            "postgresql://u:p@h:5432/db",
+            project_id="ZackKass_LinkedIn",
+            connect_fn=db.connect,
+        )
+        server = _FakeMondayServer()
+        client = MondayWriteClient(
+            api_token="tok-123",
+            transport_fn=server,
+            sleep_fn=lambda _s: None,
+        )
+        from kass_publisher.destinations.monday.provision import ensure_people_board
+
+        mapping = ensure_people_board(client, workspace_id="14549224")
+        summary = run_smoke_publish(
+            repo=repo,
+            client=client,
+            board_id=mapping.board_id,
+            destination_connection_id="monday-sandbox",
+            stage="people",
+            limit=5,
+            mapping=mapping,
+        )
+        self.assertEqual(summary["created"], 2)
+        self.assertEqual(len(server.items), 2)
+        cids = {
+            item["column_values"][mapping.canonical_id_column_id]
+            for item in server.items.values()
+        }
+        self.assertEqual(cids, {"person-john-1", "person-john-2"})
+
+    def test_provision_column_type_mismatch_and_url_and_limit_zero_guards(self) -> None:
+        from kass_publisher.destinations.monday.provision import ensure_people_board
+        from kass_publisher.postgres_repository import PublishEntityPayload
+
+        mapping = MondayBoardMapping(
+            board_id="1001",
+            canonical_id_column_id="text_cid",
+            columns={"linkedin_profile": "link_col", "primary_handle": "text_handle"},
+        )
+        bad_payload = PublishEntityPayload(
+            entity_type="Person",
+            entity_id="p-1",
+            item_name="Alice",
+            group_hint="External Contacts",
+            fields={"linkedin_profile": "not a url", "primary_handle": "  "},
+        )
+        self.assertEqual(build_monday_column_values(bad_payload, mapping), {})
+
+        norm_payload = PublishEntityPayload(
+            entity_type="Person",
+            entity_id="p-2",
+            item_name="Bob",
+            group_hint="External Contacts",
+            fields={"linkedin_profile": "www.linkedin.com/in/bob"},
+        )
+        self.assertEqual(
+            build_monday_column_values(norm_payload, mapping),
+            {"link_col": {"url": "https://www.linkedin.com/in/bob", "text": "Bob"}},
+        )
+
+        # Column type mismatch raises clear MondayApiError
+        server = _FakeMondayServer()
+        server.boards["888"] = {
+            "id": "888",
+            "name": "People & Organizations",
+            "workspace_id": "14549224",
+            "groups": [],
+            "columns": [{"id": "col_x", "title": "Entity Type", "type": "text"}],
+        }
+        client = MondayWriteClient(
+            api_token="tok-123",
+            transport_fn=server,
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(MondayApiError):
+            ensure_people_board(client, workspace_id="14549224")
+
+        # --limit 0 is preserved instead of coerced to 1
+        db = _FakeDatabase()
+        with mock.patch.dict(
+            os.environ,
+            {"MONDAY_PUBLISH_PROJECT_ID": "ZackKass_LinkedIn", "MONDAY_API_TOKEN": "tok-123"},
+            clear=False,
+        ):
+            with mock.patch(
+                "kass_publisher.cli.PostgresPublishingRepository",
+                side_effect=lambda dsn, project_id=None: PostgresPublishingRepository(
+                    dsn, project_id=project_id, connect_fn=db.connect
+                ),
+            ):
+                with mock.patch(
+                    "kass_publisher.cli.run_smoke_publish",
+                    return_value={"ok": True},
+                ) as mocked_run:
+                    with mock.patch("sys.stdout", io.StringIO()):
+                        rc = publisher_cli_main(
+                            ["--smoke-board-id", "9999", "--stage", "people", "--limit", "0"]
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(mocked_run.call_args.kwargs["limit"], 0)
 
 
 if __name__ == "__main__":

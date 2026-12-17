@@ -17,6 +17,12 @@ from kass_publisher.destinations.monday.config import (
     MondayPublisherConfig,
     resolve_publish_project_id,
 )
+from kass_publisher.destinations.monday.provision import (
+    DEFAULT_PEOPLE_BOARD_NAME,
+    PEOPLE_BOARD_COLUMNS,
+    PEOPLE_BOARD_GROUPS,
+    ensure_people_board,
+)
 from kass_publisher.destinations.monday.write_client import MondayWriteClient
 
 __all__ = [
@@ -24,13 +30,17 @@ __all__ = [
     "DEFAULT_MONDAY_API_URL",
     "DEFAULT_MONDAY_API_VERSION",
     "DEFAULT_MONDAY_CONNECTION_ID",
+    "DEFAULT_PEOPLE_BOARD_NAME",
     "DEFAULT_SANDBOX_WORKSPACE_ID",
     "MondayApiError",
     "MondayBoardMapping",
     "MondayPublisherConfig",
     "MondayReadOnlyClient",
     "MondayWriteClient",
+    "PEOPLE_BOARD_COLUMNS",
+    "PEOPLE_BOARD_GROUPS",
     "STAFF_OWNED_COLUMN_KEYS",
+    "ensure_people_board",
     "load_env_token",
     "parse_column_labels",
     "resolve_publish_project_id",

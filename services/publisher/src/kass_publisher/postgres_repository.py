@@ -371,7 +371,7 @@ class PostgresPublishingRepository:
                     PublishEntityPayload(
                         entity_type="Person",
                         entity_id=row["id"],
-                        item_name=row["name"] or row["id"],
+                        item_name=(row.get("name") or "").strip() or row["id"],
                         group_hint=group_hint,
                         fields={
                             "canonical_id": row["id"],

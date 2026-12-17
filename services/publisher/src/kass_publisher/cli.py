@@ -7,15 +7,21 @@ import logging
 import os
 import sys
 from typing import Any, Optional
+from urllib.parse import urlparse
 import uuid
 
 from kass_contracts import ChangeOperation, PublishingStatus, load_repo_env
 from kass_publisher.destinations.monday.client import DEFAULT_MONDAY_API_VERSION, load_env_token
 from kass_publisher.destinations.monday.config import (
     DEFAULT_MONDAY_CONNECTION_ID,
+    DEFAULT_SANDBOX_WORKSPACE_ID,
     STAFF_OWNED_COLUMN_KEYS,
     MondayBoardMapping,
     resolve_publish_project_id,
+)
+from kass_publisher.destinations.monday.provision import (
+    DEFAULT_PEOPLE_BOARD_NAME,
+    ensure_people_board,
 )
 from kass_publisher.destinations.monday.write_client import MondayWriteClient
 from kass_publisher.postgres_repository import PostgresPublishingRepository, PublishEntityPayload
@@ -23,6 +29,18 @@ from kass_publisher.reconciliation import DestinationAdapter, PublisherService
 
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_http_url(raw_url: Any) -> Optional[str]:
+    text = str(raw_url or "").strip()
+    if not text or any(ch.isspace() for ch in text):
+        return None
+    if text.startswith(("www.linkedin.com/", "linkedin.com/")):
+        text = f"https://{text}"
+    parsed = urlparse(text)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return text
 
 
 def build_monday_column_values(
@@ -42,6 +60,7 @@ def build_monday_column_values(
             out[mapping.canonical_id_column_id] = str(raw_fields["canonical_id"])
         return out
 
+    display_name = (payload.item_name or "").strip()[:255]
     mapped: dict[str, Any] = {}
     for logical_key, value in raw_fields.items():
         if value is None:
@@ -52,11 +71,21 @@ def build_monday_column_values(
         if isinstance(value, bool):
             mapped[col_id] = {"checked": "true"} if value else {}
         elif isinstance(value, list):
-            clean = [str(x) for x in value if x is not None]
+            clean = [str(x) for x in value if x is not None and str(x).strip()]
             if clean:
                 mapped[col_id] = {"labels": clean}
+        elif logical_key in ("linkedin_profile", "thread_link", "post_url", "target_link"):
+            url_str = _normalize_http_url(value)
+            if url_str:
+                mapped[col_id] = {"url": url_str, "text": display_name or url_str[:255]}
+        elif logical_key in ("entity_type", "read_state", "action_owner", "action_status", "intent_category"):
+            text_val = str(value).strip()
+            if text_val:
+                mapped[col_id] = {"label": text_val}
         else:
-            mapped[col_id] = str(value)
+            text_val = str(value).strip()
+            if text_val:
+                mapped[col_id] = text_val
     return mapped
 
 
@@ -71,43 +100,57 @@ class MondaySingleBoardAdapter(DestinationAdapter):
         payloads: dict[tuple[str, str], PublishEntityPayload],
         canonical_id_column_id: str = "",
         group_id: str = "",
+        mapping: Optional[MondayBoardMapping] = None,
     ) -> None:
         self.client = client
         self.board_id = str(board_id)
         self.payloads = payloads
-        self.canonical_id_column_id = canonical_id_column_id.strip()
+        self.mapping = mapping
+        self.canonical_id_column_id = (
+            canonical_id_column_id.strip()
+            or (mapping.canonical_id_column_id.strip() if mapping else "")
+        )
         self.group_id = group_id.strip() or None
 
     def find_existing_id(self, entity_type: str, entity_id: str) -> str | None:
-        payload = self.payloads.get((entity_type, entity_id))
         if self.canonical_id_column_id:
-            found = self.client.find_item_by_column_value(
+            return self.client.find_item_by_column_value(
                 board_id=self.board_id,
                 column_id=self.canonical_id_column_id,
                 value=entity_id,
             )
-            if found:
-                return found
+        payload = self.payloads.get((entity_type, entity_id))
         if payload is not None:
             return self.client.find_item_by_name(
                 board_id=self.board_id,
-                item_name=payload.item_name,
+                item_name=payload.item_name[:255],
             )
         return None
 
     def _col_values(self, payload: PublishEntityPayload) -> dict[str, Any]:
+        if self.mapping is not None and self.mapping.columns:
+            return build_monday_column_values(payload, self.mapping)
         if not self.canonical_id_column_id:
             return {}
         return {self.canonical_id_column_id: str(payload.entity_id)}
 
+    def _group_id_for(self, payload: PublishEntityPayload) -> Optional[str]:
+        if self.mapping is not None and payload.group_hint:
+            mapped_gid = self.mapping.groups.get(payload.group_hint)
+            if mapped_gid:
+                return mapped_gid
+        return self.group_id
+
     def create_record(self, entity_type: str, entity_id: str, revision: int) -> str:
         payload = self.payloads[(entity_type, entity_id)]
         col_vals = self._col_values(payload)
+        safe_name = (payload.item_name or entity_id).strip()[:255] or entity_id
         return self.client.create_item(
             board_id=self.board_id,
-            item_name=payload.item_name,
-            group_id=self.group_id,
+            item_name=safe_name,
+            group_id=self._group_id_for(payload),
             column_values=col_vals or None,
+            create_labels_if_missing=bool(self.mapping and self.mapping.columns),
         )
 
     def update_record(
@@ -120,7 +163,11 @@ class MondaySingleBoardAdapter(DestinationAdapter):
                 board_id=self.board_id,
                 item_id=external_id,
                 column_values=col_vals,
+                create_labels_if_missing=bool(self.mapping and self.mapping.columns),
             )
+        target_group = self._group_id_for(payload)
+        if target_group:
+            self.client.move_item_to_group(item_id=external_id, group_id=target_group)
 
 
 def plan_dry_run(
@@ -195,8 +242,9 @@ def run_smoke_publish(
     entity_id: Optional[str] = None,
     canonical_id_column_id: str = "",
     group_id: str = "",
+    mapping: Optional[MondayBoardMapping] = None,
 ) -> dict[str, Any]:
-    """Execute Milestone 1 live throwaway Sandbox publish using PublisherService reconciliation."""
+    """Execute live single-board publish using PublisherService reconciliation."""
     started_at = datetime.now(timezone.utc)
     snapshots = repo.fetch_snapshots(stage=stage, limit=limit, entity_id=entity_id)
     payload_map = {(s.entity_type, s.entity_id): s for s in snapshots}
@@ -206,6 +254,7 @@ def run_smoke_publish(
         payloads=payload_map,
         canonical_id_column_id=canonical_id_column_id,
         group_id=group_id,
+        mapping=mapping,
     )
     service = PublisherService(
         destination_connection_id=destination_connection_id,
@@ -348,6 +397,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional Monday group ID on the smoke test board",
     )
     parser.add_argument(
+        "--provision-people-board",
+        action="store_true",
+        help=(
+            "Create or reuse the 'People & Organizations' board with full columns/groups in "
+            "--workspace-id and publish --stage people records into it"
+        ),
+    )
+    parser.add_argument(
+        "--workspace-id",
+        default=os.environ.get("MONDAY_WORKSPACE_ID", "").strip() or DEFAULT_SANDBOX_WORKSPACE_ID,
+        help=f"Monday workspace ID for --provision-people-board (default: {DEFAULT_SANDBOX_WORKSPACE_ID} Sandbox)",
+    )
+    parser.add_argument(
+        "--board-name",
+        default=DEFAULT_PEOPLE_BOARD_NAME,
+        help=f"Board name for --provision-people-board (default: '{DEFAULT_PEOPLE_BOARD_NAME}')",
+    )
+    parser.add_argument(
         "--connection-id",
         default=os.environ.get("MONDAY_DESTINATION_CONNECTION_ID", DEFAULT_MONDAY_CONNECTION_ID),
         help="Destination connection key in publishing.publishing_references",
@@ -379,10 +446,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(plan, indent=2, ensure_ascii=False))
         return 0
 
-    if not args.smoke_board_id.strip():
+    if not args.provision_people_board and not args.smoke_board_id.strip():
         print(
-            "Pass --dry-run to preview payloads, or --smoke-board-id <SANDBOX_BOARD_ID> "
-            "for a Milestone 1 live Sandbox smoke test.",
+            "Pass --dry-run to preview payloads, --provision-people-board to create/reuse "
+            "a People & Organizations board and publish people, or --smoke-board-id <BOARD_ID>.",
             file=sys.stderr,
         )
         return 2
@@ -393,16 +460,35 @@ def main(argv: list[str] | None = None) -> int:
     client = MondayWriteClient(api_token=token, api_version=api_ver)
 
     repo.ensure_schema()
+    board_mapping: Optional[MondayBoardMapping] = None
+    target_board_id = args.smoke_board_id.strip()
+    target_stage = args.stage if args.stage != "all" else "people"
+    if args.provision_people_board:
+        board_mapping = ensure_people_board(
+            client,
+            workspace_id=args.workspace_id.strip(),
+            board_name=args.board_name,
+        )
+        target_board_id = board_mapping.board_id
+        target_stage = "people"
+        logger.info(
+            "Using People board '%s' (board_id=%s, workspace_id=%s)",
+            args.board_name,
+            target_board_id,
+            args.workspace_id.strip(),
+        )
+
     summary = run_smoke_publish(
         repo=repo,
         client=client,
-        board_id=args.smoke_board_id.strip(),
+        board_id=target_board_id,
         destination_connection_id=args.connection_id,
-        stage=args.stage if args.stage != "all" else "people",
-        limit=max(1, args.limit or 1),
+        stage=target_stage,
+        limit=max(0, args.limit),
         entity_id=args.entity_id.strip() or None,
         canonical_id_column_id=args.smoke_canonical_column,
         group_id=args.smoke_group_id,
+        mapping=board_mapping,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0 if summary["ok"] else 1

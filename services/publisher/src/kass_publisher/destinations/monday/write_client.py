@@ -350,3 +350,141 @@ class MondayWriteClient:
         if not update_id:
             raise MondayApiError("Monday create_update response did not return an update id.")
         return str(update_id)
+
+    def list_workspace_boards(
+        self, *, workspace_id: str, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        gql = """
+        query ($workspaceIds: [ID], $limit: Int!) {
+          boards(workspace_ids: $workspaceIds, limit: $limit, state: active) {
+            id
+            name
+            groups {
+              id
+              title
+            }
+            columns {
+              id
+              title
+              type
+            }
+          }
+        }
+        """
+        data = self.execute_graphql(
+            gql,
+            variables={"workspaceIds": [str(workspace_id)], "limit": int(limit)},
+        )
+        boards = data.get("boards") or []
+        return [b for b in boards if isinstance(b, dict)]
+
+    def get_board_schema(self, *, board_id: str) -> dict[str, Any]:
+        gql = """
+        query ($boardIds: [ID!]) {
+          boards(ids: $boardIds) {
+            id
+            name
+            groups {
+              id
+              title
+            }
+            columns {
+              id
+              title
+              type
+            }
+          }
+        }
+        """
+        data = self.execute_graphql(gql, variables={"boardIds": [str(board_id)]})
+        boards = data.get("boards") or []
+        if not boards or not isinstance(boards[0], dict):
+            raise MondayApiError(f"Monday board {board_id} was not found.")
+        return boards[0]
+
+    def create_board(
+        self,
+        *,
+        board_name: str,
+        workspace_id: str,
+        board_kind: str = "public",
+        empty: bool = True,
+    ) -> str:
+        gql = """
+        mutation (
+          $boardName: String!,
+          $boardKind: BoardKind!,
+          $workspaceId: ID!,
+          $empty: Boolean!
+        ) {
+          create_board(
+            board_name: $boardName,
+            board_kind: $boardKind,
+            workspace_id: $workspaceId,
+            empty: $empty
+          ) {
+            id
+          }
+        }
+        """
+        data = self.execute_graphql(
+            gql,
+            variables={
+                "boardName": board_name,
+                "boardKind": board_kind,
+                "workspaceId": str(workspace_id),
+                "empty": bool(empty),
+            },
+        )
+        created = data.get("create_board") or {}
+        board_id = created.get("id")
+        if not board_id:
+            raise MondayApiError("Monday create_board response did not return a board id.")
+        return str(board_id)
+
+    def create_group(self, *, board_id: str, group_name: str) -> str:
+        gql = """
+        mutation ($boardId: ID!, $groupName: String!) {
+          create_group(board_id: $boardId, group_name: $groupName) {
+            id
+          }
+        }
+        """
+        data = self.execute_graphql(
+            gql,
+            variables={"boardId": str(board_id), "groupName": group_name},
+        )
+        created = data.get("create_group") or {}
+        group_id = created.get("id")
+        if not group_id:
+            raise MondayApiError("Monday create_group response did not return a group id.")
+        return str(group_id)
+
+    def create_column(
+        self,
+        *,
+        board_id: str,
+        title: str,
+        column_type: str,
+    ) -> dict[str, Any]:
+        gql = """
+        mutation ($boardId: ID!, $title: String!, $columnType: ColumnType!) {
+          create_column(board_id: $boardId, title: $title, column_type: $columnType) {
+            id
+            title
+            type
+          }
+        }
+        """
+        data = self.execute_graphql(
+            gql,
+            variables={
+                "boardId": str(board_id),
+                "title": title,
+                "columnType": column_type,
+            },
+        )
+        created = data.get("create_column") or {}
+        if not created.get("id"):
+            raise MondayApiError("Monday create_column response did not return a column id.")
+        return created
