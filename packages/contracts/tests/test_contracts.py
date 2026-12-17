@@ -129,7 +129,9 @@ class ContractsTestCase(unittest.TestCase):
 
     def test_identity_url_sanitization_and_slug_humanization(self) -> None:
         self.assertIsNone(sanitize_display_name("https://www.linkedin.com/in/genoferraro"))
+        self.assertIsNone(sanitize_display_name("@"))
         self.assertEqual(sanitize_display_name("  Olivier   Attia "), "Olivier Attia")
+        self.assertEqual(sanitize_display_name(" @Hari Nair "), "Hari Nair")
         self.assertEqual(
             normalize_linkedin_profile_url(
                 "https://www.linkedin.com/in/julia-b%C3%B6sch?utm_source=share&utm_medium=ios_app"

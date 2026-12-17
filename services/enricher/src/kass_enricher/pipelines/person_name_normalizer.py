@@ -15,7 +15,7 @@ from kass_enricher.models import (
 
 logger = logging.getLogger(__name__)
 
-PERSON_NAME_NORMALIZER_VERSION = "person-name-norm-v2"
+PERSON_NAME_NORMALIZER_VERSION = "person-name-norm-v3"
 
 _PRONOUN_TAG_RE = re.compile(
     r"[\(\[]\s*(?:he|she|they|ze|xe|any)(?:\s*/\s*(?:him|her|them|they|his|hers|theirs|zir|xem|all)){1,2}\s*[\)\]]",
@@ -112,6 +112,10 @@ def normalize_person_name_deterministic(
     if step != raw:
         extras.append("symbols_or_emojis")
 
+    if step.startswith("@"):
+        extras.append("leading_at")
+        step = step.lstrip("@").strip()
+
     # Strip pronoun parentheticals/brackets
     no_pronouns = _PRONOUN_TAG_RE.sub(" ", step)
     if no_pronouns != step:
@@ -142,7 +146,7 @@ def normalize_person_name_deterministic(
         step = trimmed
 
     # Trim stray outer punctuation
-    step = step.strip(" -–—|/\\:;,.!*+~")
+    step = step.strip(" -–—|/\\:;,.!*+~@")
     step = " ".join(step.split()).strip()
 
     if not step or not any(ch.isalpha() for ch in step):

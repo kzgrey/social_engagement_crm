@@ -53,13 +53,14 @@ def is_url_like(value: Optional[str]) -> bool:
 
 
 def sanitize_display_name(value: Optional[str]) -> Optional[str]:
-    """Strip whitespace and reject raw URL strings as display names."""
+    """Strip whitespace, leading @ mention prefixes, and raw URL strings."""
     if not value:
         return None
     cleaned = " ".join(value.split()).strip()
     if not cleaned or is_url_like(cleaned):
         return None
-    return cleaned
+    cleaned = cleaned.lstrip("@").strip()
+    return cleaned or None
 
 
 def extract_linkedin_slug(value: Optional[str]) -> Optional[str]:

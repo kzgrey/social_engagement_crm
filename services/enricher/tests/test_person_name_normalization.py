@@ -233,6 +233,14 @@ class PersonNameNormalizationTests(unittest.TestCase):
         jim = normalize_person_name_deterministic("Jim Connell, CPA, Financial Advisor")
         self.assertTrue(jim.needs_llm)
 
+        hari = normalize_person_name_deterministic("@Hari Nair")
+        self.assertEqual(hari.cleaned_name, "Hari Nair")
+        self.assertFalse(hari.needs_llm)
+        self.assertEqual(
+            normalize_person_name_deterministic("@Nicole Ramirez").cleaned_name,
+            "Nicole Ramirez",
+        )
+
     def test_two_tier_batch_uses_openai_only_for_ambiguous_names(self) -> None:
         candidates = [
             PersonNameCandidate("p-clean", "ZackKass_LinkedIn", "🧚🏻‍♂️ Eva Bandelj", "🧚🏻‍♂️ Eva Bandelj", "eva-bandelj"),
