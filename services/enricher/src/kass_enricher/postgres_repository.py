@@ -798,8 +798,13 @@ class PostgresEnrichmentRepository:
                     OR (
                         COALESCE(NULLIF(TRIM(ident.display_name), ''), p.name) <> pnn.raw_name
                     )
+                    OR (
+                        pnn.assignment_source = 'rule'
+                        AND pnn.model_or_rule_version <> %s
+                    )
                 )"""
             )
+            params.append(PERSON_NAME_NORMALIZER_VERSION)
 
         where_sql = " AND ".join(filters)
         limit_sql = ""

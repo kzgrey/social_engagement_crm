@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import re
 from typing import Optional
 import unicodedata
@@ -12,7 +13,9 @@ from kass_enricher.models import (
 )
 
 
-PERSON_NAME_NORMALIZER_VERSION = "person-name-norm-v1"
+logger = logging.getLogger(__name__)
+
+PERSON_NAME_NORMALIZER_VERSION = "person-name-norm-v2"
 
 _PRONOUN_TAG_RE = re.compile(
     r"[\(\[]\s*(?:he|she|they|ze|xe|any)(?:\s*/\s*(?:him|her|them|they|his|hers|theirs|zir|xem|all)){1,2}\s*[\)\]]",
@@ -24,9 +27,16 @@ _TRAILING_CREDENTIAL_RE = re.compile(
     r"(?:\s*,\s*|\s+)"
     r"(?:CFP|ChFC|MBA|Ph\.?D\.?|M\.?D\.?|CPA|CFA|PMP|CISSP|Esq\.?|J\.?D\.?|PE|"
     r"M\.?S\.?|M\.?A\.?|MSc|BSc|B\.?S\.?|B\.?A\.?|LL\.?M\.?|RN|DDS|DVM|"
-    r"FACHE|FRS|CSP|CSM|CISA|CISM|CLU|CASL|RICP|AIF|CEBS|CEPA|CRPC)"
+    r"FACHE|FRS|CSP|CSM|CISA|CISM|CLU|CASL|RICP|AIF|CEBS|CEPA|CRPC|"
+    r"CCM|CCE|PGA|CAM|MNM|IOM|CAE|AAiP|CIPP|CIPM|AIGP|SHRM-SCP|SHRM-CP|SPHR|PHR)"
     r"\s*$",
     re.IGNORECASE,
+)
+_TRAILING_UPPER_CREDENTIAL_RE = re.compile(
+    r"(?:\s*,\s*|\s+)(?!(?:II|III|IV|V|VI|JR|SR)\b)(?:[A-Z]{2,}(?:-[A-Z]{2,})+|[A-Z][A-Za-z]?[A-Z][A-Z0-9-]*)\s*$"
+)
+_ACRONYM_TOKEN_RE = re.compile(
+    r"^(?!(?:II|III|IV|V|VI|JR|SR)\b)(?:[A-Z]{2,}(?:-[A-Z0-9]{2,})*|[A-Z]{2,}[a-z][A-Z]+)$"
 )
 _LEADING_ROLE_CLUE_RE = re.compile(
     r"^(?:building|helping|founder|co-founder|ceo|cto|cfo|coo|vp|director|head of|the\s+.+\s+guy)\b",
@@ -117,9 +127,13 @@ def normalize_person_name_deterministic(
             extras.append(right)
         step = left
 
-    # Strip trailing credentials repeatedly (e.g. ", CFP, ChFC")
+    # Strip trailing credentials repeatedly (e.g. ", MBA, MNM, IOM, CAE, AAiP" or "SHRM-SCP SPHR")
     while True:
         trimmed = _TRAILING_CREDENTIAL_RE.sub("", step).strip(" ,;-")
+        if trimmed == step:
+            cand_upper = _TRAILING_UPPER_CREDENTIAL_RE.sub("", step).strip(" ,;-")
+            if cand_upper != step and len(cand_upper.split()) >= 2:
+                trimmed = cand_upper
         if trimmed == step or not trimmed or not any(ch.isalpha() for ch in trimmed):
             break
         removed = step[len(trimmed):].strip(" ,;-")
@@ -139,7 +153,7 @@ def normalize_person_name_deterministic(
     needs_llm = False
     if _QUOTED_PHRASE_RE.search(step):
         needs_llm = True
-    elif any(ch in step for ch in ("(", ")", "[", "]", "/", "@", "+", ":")):
+    elif any(ch in step for ch in ("(", ")", "[", "]", "/", "@", "+", ":", ",")):
         needs_llm = True
     elif any(ch.isdigit() for ch in step):
         needs_llm = True
@@ -153,6 +167,8 @@ def normalize_person_name_deterministic(
         # Merged lowercase vanity handle used as name (e.g., "zackkass")
         needs_llm = True
     elif len(step) > 4 and step.isupper():
+        needs_llm = True
+    elif any(_ACRONYM_TOKEN_RE.match(tok.strip(",.")) for tok in tokens[1:]):
         needs_llm = True
 
     slug_hint = humanize_slug(profile_url or vanity_name)
@@ -180,7 +196,7 @@ def normalize_person_name_deterministic(
 class PersonNameNormalizer:
     """Two-tier person name normalizer: fast Unicode/rule cleaning + optional batched OpenAI disambiguation."""
 
-    def __init__(self, *, batch_size: int = 25) -> None:
+    def __init__(self, *, batch_size: int = 15) -> None:
         self.batch_size = max(1, int(batch_size))
 
     def normalize_batch(
@@ -208,6 +224,7 @@ class PersonNameNormalizer:
                 flagged_for_llm.append((cand, det))
 
         llm_overrides: dict[str, dict[str, object]] = {}
+        failed_llm_ids: set[str] = set()
         llm_model_name = PERSON_NAME_NORMALIZER_VERSION
         if (
             flagged_for_llm
@@ -234,8 +251,13 @@ class PersonNameNormalizer:
                         pid = str(item.get("person_id") or "").strip()
                         if pid:
                             llm_overrides[pid] = item
-                except Exception:
-                    # Fall back gracefully to deterministic outcomes for this batch
+                except Exception as exc:
+                    logger.warning(
+                        "OpenAI person name normalization batch failed (%d candidates); falling back to rules: %s",
+                        len(chunk),
+                        exc,
+                    )
+                    failed_llm_ids.update(c.person_id for c, _ in chunk)
                     continue
 
         results: list[PersonNameNormalizationResult] = []
@@ -290,7 +312,11 @@ class PersonNameNormalizer:
                     stripped_extras=det.stripped_extras,
                     assignment_source=AssignmentSource.RULE,
                     confidence=det.confidence,
-                    model_or_rule_version=PERSON_NAME_NORMALIZER_VERSION,
+                    model_or_rule_version=(
+                        f"{PERSON_NAME_NORMALIZER_VERSION}:llm_fallback"
+                        if cand.person_id in failed_llm_ids
+                        else PERSON_NAME_NORMALIZER_VERSION
+                    ),
                 )
             )
         return results

@@ -209,6 +209,30 @@ class PersonNameNormalizationTests(unittest.TestCase):
         handle = normalize_person_name_deterministic("zackkass", vanity_name="zackkass")
         self.assertTrue(handle.needs_llm)
 
+        # Multi-credential and acronym cases observed in live LinkedIn data
+        self.assertEqual(
+            normalize_person_name_deterministic("Rob Oosterhuis CCM, CCE, PGA, CAM").cleaned_name,
+            "Rob Oosterhuis",
+        )
+        self.assertEqual(
+            normalize_person_name_deterministic("Spenser Villwock, MBA, MNM, IOM, CAE, AAiP").cleaned_name,
+            "Spenser Villwock",
+        )
+        self.assertEqual(
+            normalize_person_name_deterministic("Amy Reeder Worley, JD, CIPP, CIPM, CISSP, AIGP").cleaned_name,
+            "Amy Reeder Worley",
+        )
+        self.assertEqual(
+            normalize_person_name_deterministic("Theresa Wilson SHRM-SCP SPHR").cleaned_name,
+            "Theresa Wilson",
+        )
+        self.assertEqual(
+            normalize_person_name_deterministic("Dale Falk Jr").cleaned_name,
+            "Dale Falk Jr",
+        )
+        jim = normalize_person_name_deterministic("Jim Connell, CPA, Financial Advisor")
+        self.assertTrue(jim.needs_llm)
+
     def test_two_tier_batch_uses_openai_only_for_ambiguous_names(self) -> None:
         candidates = [
             PersonNameCandidate("p-clean", "ZackKass_LinkedIn", "🧚🏻‍♂️ Eva Bandelj", "🧚🏻‍♂️ Eva Bandelj", "eva-bandelj"),
