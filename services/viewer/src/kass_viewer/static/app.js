@@ -54,6 +54,8 @@ function showError(message) {
 
 function clearError() {
   const banner = document.getElementById('error-banner');
+  const text = document.getElementById('error-banner-text');
+  if (text) text.textContent = '';
   if (banner) banner.hidden = true;
 }
 
