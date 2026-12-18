@@ -12,7 +12,7 @@ from kass_contracts import find_repo_root, parse_env_file
 
 
 DEFAULT_MONDAY_API_URL = "https://api.monday.com/v2"
-DEFAULT_MONDAY_API_VERSION = "2025-04"
+DEFAULT_MONDAY_API_VERSION = "2025-10"
 
 _MUTATION_RE = re.compile(r"^\s*(?:#[^\n]*\n\s*)*mutation\b", re.IGNORECASE)
 
@@ -21,14 +21,17 @@ class MondayApiError(RuntimeError):
     """Raised when Monday.com returns HTTP or GraphQL errors."""
 
 
-def parse_column_labels(settings_str: str | None) -> list[str]:
-    """Extract configured status/dropdown labels from a Monday column's settings_str JSON."""
+def parse_column_labels(settings_str: str | dict[str, Any] | None) -> list[str]:
+    """Extract configured status/dropdown labels from a Monday column's settings JSON."""
     if not settings_str:
         return []
-    try:
-        parsed = json.loads(settings_str)
-    except (TypeError, ValueError):
-        return []
+    if isinstance(settings_str, dict):
+        parsed: Any = settings_str
+    else:
+        try:
+            parsed = json.loads(settings_str)
+        except (TypeError, ValueError):
+            return []
     if not isinstance(parsed, dict):
         return []
 

@@ -264,7 +264,7 @@ function Get-StackConfig {
     BackupDir                  = Resolve-Val 'DB_BACKUP_DIR' (Join-Path $RepoRoot 'backups')
     PublisherPort              = Resolve-Val 'PUBLISHER_PORT' '8793'
     MondayApiToken             = Resolve-Val 'MONDAY_API_TOKEN' ''
-    MondayApiVersion           = Resolve-Val 'MONDAY_API_VERSION' '2024-10'
+    MondayApiVersion           = Resolve-Val 'MONDAY_API_VERSION' '2025-10'
     MondayPublishProjectId     = Resolve-Val 'MONDAY_PUBLISH_PROJECT_ID' ''
     MondayDestinationConnId    = Resolve-Val 'MONDAY_DESTINATION_CONNECTION_ID' 'monday-content-workspace'
     MondayWorkspaceId          = Resolve-Val 'MONDAY_WORKSPACE_ID' ''

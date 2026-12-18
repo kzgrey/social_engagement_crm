@@ -665,9 +665,15 @@ class TestMondayM0AndM2(unittest.TestCase):
                     {
                         "MONDAY_PUBLISH_PROJECT_ID": "ZackKass_LinkedIn",
                         "MONDAY_API_TOKEN": "tok-test",
+                        "MONDAY_PEOPLE_BOARD_ID": "",
+                        "MONDAY_CONVERSATIONS_BOARD_ID": "",
+                        "MONDAY_POSTS_BOARD_ID": "",
+                        "MONDAY_NOTIFICATIONS_BOARD_ID": "",
+                        "MONDAY_CONFIG_FILE": "",
                     },
                     clear=False,
                 ),
+                mock.patch("kass_publisher.cli.load_repo_env"),
                 mock.patch("kass_publisher.cli.MondayWriteClient", return_value=client),
                 mock.patch("kass_publisher.cli.PostgresPublishingRepository", return_value=fake_repo),
             ):
@@ -706,6 +712,68 @@ class TestMondayM0AndM2(unittest.TestCase):
                 self.assertEqual(sync_json["created"], 1)
                 self.assertEqual(sync_json["scanned"], 1)
                 self.assertIn("Jane Doe", {it["name"] for it in server.items.values()})
+
+    def test_m0_board_relation_retries_2025_10_and_gracefully_skips_if_unsupported(self) -> None:
+        server = _StatefulMondayServer()
+        seen_versions: list[str] = []
+
+        def version_aware_transport(url: str, headers: dict, payload: dict, timeout: float) -> dict:
+            query = str(payload.get("query") or "")
+            variables = payload.get("variables") or {}
+            ver = str(headers.get("API-Version") or "")
+            seen_versions.append(ver)
+            if "create_column(" in query and variables.get("columnType") == "board_relation":
+                if ver < "2025-10":
+                    return {"errors": [{"message": "This column type is not supported yet in the API"}]}
+            return server.transport(url, headers, payload, timeout)
+
+        old_ver_client = MondayWriteClient(
+            api_token="tok-test",
+            api_version="2024-10",
+            transport_fn=version_aware_transport,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "monday-boards.json"
+            cfg = ensure_content_workspace(
+                old_ver_client,
+                workspace_id=DEFAULT_CONTENT_WORKSPACE_ID,
+                project_id="ZackKass_LinkedIn",
+                output_config_path=cfg_path,
+            )
+            self.assertIn("2025-10", seen_versions)
+            self.assertIn("participants", cfg.conversations.columns)
+            self.assertIn("source_post", cfg.notifications.columns)
+
+        # Now verify that if Monday STILL rejects board_relation even on 2025-10,
+        # provisioning completes all standard columns, all 4 boards, and writes config cleanly.
+        server2 = _StatefulMondayServer()
+
+        def strict_reject_transport(url: str, headers: dict, payload: dict, timeout: float) -> dict:
+            query = str(payload.get("query") or "")
+            variables = payload.get("variables") or {}
+            if "create_column(" in query and variables.get("columnType") == "board_relation":
+                return {"errors": [{"message": "This column type is not supported yet in the API"}]}
+            return server2.transport(url, headers, payload, timeout)
+
+        strict_client = MondayWriteClient(
+            api_token="tok-test",
+            api_version="2025-10",
+            transport_fn=strict_reject_transport,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path2 = Path(tmpdir) / "monday-boards.json"
+            cfg2 = ensure_content_workspace(
+                strict_client,
+                workspace_id=DEFAULT_CONTENT_WORKSPACE_ID,
+                project_id="ZackKass_LinkedIn",
+                output_config_path=cfg_path2,
+            )
+            self.assertTrue(cfg_path2.is_file())
+            self.assertIn("canonical_id", cfg2.conversations.columns)
+            self.assertIn("intent_category", cfg2.conversations.columns)
+            self.assertNotIn("participants", cfg2.conversations.columns)
+            self.assertIn("canonical_id", cfg2.posts.columns)
+            self.assertIn("canonical_id", cfg2.notifications.columns)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 import re
 import time
 from typing import Any, Callable, Optional
@@ -94,11 +95,17 @@ class MondayWriteClient:
                 "Missing Monday.com API token. Set MONDAY_API_TOKEN or add it to repo root .env."
             )
 
-    def execute_graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_graphql(
+        self,
+        query: str,
+        variables: dict[str, Any] | None = None,
+        *,
+        api_version_override: Optional[str] = None,
+    ) -> dict[str, Any]:
         headers = {
             "Authorization": self.api_token.strip(),
             "Content-Type": "application/json",
-            "API-Version": self.api_version,
+            "API-Version": (api_version_override or self.api_version).strip(),
         }
         payload: dict[str, Any] = {"query": query}
         if variables:
@@ -544,7 +551,27 @@ class MondayWriteClient:
                 "title": title,
                 "columnType": column_type,
             }
-        data = self.execute_graphql(gql, variables=variables)
+        try:
+            data = self.execute_graphql(gql, variables=variables)
+        except MondayApiError as exc:
+            if (
+                column_type.strip().lower() == "board_relation"
+                and "not supported yet in the api" in str(exc).lower()
+                and self.api_version.strip() < "2025-10"
+            ):
+                logging.getLogger(__name__).warning(
+                    "Monday API-Version '%s' rejected board_relation creation for '%s'; "
+                    "retrying once with API-Version 2025-10.",
+                    self.api_version,
+                    title,
+                )
+                data = self.execute_graphql(
+                    gql,
+                    variables=variables,
+                    api_version_override="2025-10",
+                )
+            else:
+                raise
         created = data.get("create_column") or {}
         if not created.get("id"):
             raise MondayApiError("Monday create_column response did not return a column id.")

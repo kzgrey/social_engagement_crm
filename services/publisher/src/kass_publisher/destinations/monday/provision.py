@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 from typing import Any, Optional
 
@@ -129,12 +130,30 @@ def _ensure_board_schema(
                     f"'{existing_type}', expected '{spec.column_type}'."
                 )
         else:
-            created = client.create_column(
-                board_id=board_id,
-                title=spec.title,
-                column_type=spec.column_type,
-                defaults=spec.defaults,
-            )
+            try:
+                created = client.create_column(
+                    board_id=board_id,
+                    title=spec.title,
+                    column_type=spec.column_type,
+                    defaults=spec.defaults,
+                )
+            except MondayApiError as exc:
+                if (
+                    spec.column_type.lower() == "board_relation"
+                    and "not supported yet in the api" in str(exc).lower()
+                ):
+                    target_ids = (spec.defaults or {}).get("boardIds") or []
+                    logging.getLogger(__name__).warning(
+                        "Skipping unsupported API creation of Connect Boards column '%s' on "
+                        "board '%s' (%s). Add it manually in Monday UI linking board(s) %s, "
+                        "then re-run --provision-workspace --write-config to record its column ID.",
+                        spec.title,
+                        board_name,
+                        board_id,
+                        target_ids,
+                    )
+                    continue
+                raise
             cid = str(created["id"])
         if spec.logical_key == "canonical_id":
             canonical_col_id = cid

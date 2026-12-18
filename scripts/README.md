@@ -57,7 +57,7 @@ By default, all scripts read configuration from `.env` at the repository root (c
 | `MONDAY_PUBLISH_PROJECT_ID` | *(required for sync)* | Single PostgreSQL `project_id` bound to Monday.com publishing (e.g., `ZackKass_LinkedIn`; invisible inside Monday.com) |
 | `MONDAY_DESTINATION_CONNECTION_ID` | `monday-content-workspace` | Destination key stored in `publishing.publishing_references` and `publishing.publish_runs` |
 | `MONDAY_API_TOKEN` | *(unset)* | Monday.com GraphQL API token (`inspect-monday` and `publish`) |
-| `MONDAY_API_VERSION` | `2024-10` | Monday.com `API-Version` header value |
+| `MONDAY_API_VERSION` | `2025-10` | Monday.com `API-Version` header value |
 | `DB_BACKUP_DIR` | `<repo>/backups` | Host directory for `db-backup.ps1` / `db-backup.sh` outputs |
 | `KASS_SYNC_LOG_DIR` | `<repo>/logs/linkedin-sync` | Partitioned log root (`YYYY\MM\DD\HHMMSS_<run-id>`) for `scripts/scheduler/run-linkedin-sync-job.ps1` |
 | `DOCKER_IMAGE_NAME` | `kass-dom-capture-server:latest` | Override standalone Docker image name/tag |
