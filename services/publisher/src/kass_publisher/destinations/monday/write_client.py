@@ -501,24 +501,50 @@ class MondayWriteClient:
         board_id: str,
         title: str,
         column_type: str,
+        defaults: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        gql = """
-        mutation ($boardId: ID!, $title: String!, $columnType: ColumnType!) {
-          create_column(board_id: $boardId, title: $title, column_type: $columnType) {
-            id
-            title
-            type
-          }
-        }
-        """
-        data = self.execute_graphql(
-            gql,
-            variables={
+        if defaults is not None:
+            gql = """
+            mutation (
+              $boardId: ID!,
+              $title: String!,
+              $columnType: ColumnType!,
+              $defaults: JSON
+            ) {
+              create_column(
+                board_id: $boardId,
+                title: $title,
+                column_type: $columnType,
+                defaults: $defaults
+              ) {
+                id
+                title
+                type
+              }
+            }
+            """
+            variables: dict[str, Any] = {
                 "boardId": str(board_id),
                 "title": title,
                 "columnType": column_type,
-            },
-        )
+                "defaults": json.dumps(defaults, ensure_ascii=False),
+            }
+        else:
+            gql = """
+            mutation ($boardId: ID!, $title: String!, $columnType: ColumnType!) {
+              create_column(board_id: $boardId, title: $title, column_type: $columnType) {
+                id
+                title
+                type
+              }
+            }
+            """
+            variables = {
+                "boardId": str(board_id),
+                "title": title,
+                "columnType": column_type,
+            }
+        data = self.execute_graphql(gql, variables=variables)
         created = data.get("create_column") or {}
         if not created.get("id"):
             raise MondayApiError("Monday create_column response did not return a column id.")

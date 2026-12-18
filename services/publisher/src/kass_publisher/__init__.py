@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from kass_publisher.people_publisher import (
+    MondaySingleBoardAdapter,
+    PeoplePublisher,
+    build_monday_column_values,
+)
 from kass_publisher.postgres_repository import PostgresPublishingRepository, PublishEntityPayload
 from kass_publisher.reconciliation import (
     DestinationAdapter,
@@ -11,8 +16,11 @@ from kass_publisher.reconciliation import (
 __all__ = [
     "DestinationAdapter",
     "InMemoryPublishingStore",
+    "MondaySingleBoardAdapter",
+    "PeoplePublisher",
     "PostgresPublishingRepository",
     "PublishEntityPayload",
     "PublisherService",
     "PublishingStore",
+    "build_monday_column_values",
 ]

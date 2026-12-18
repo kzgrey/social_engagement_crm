@@ -10,8 +10,8 @@ from kass_contracts import find_repo_root, parse_env_file
 
 
 DEFAULT_MONDAY_CONNECTION_ID = "monday-content-workspace"
-DEFAULT_CONTENT_WORKSPACE_ID = "13568966"
-DEFAULT_SANDBOX_WORKSPACE_ID = "14549224"
+DEFAULT_CONTENT_WORKSPACE_ID = "19012544"
+DEFAULT_SANDBOX_WORKSPACE_ID = "19012544"
 
 STAFF_OWNED_COLUMN_KEYS = frozenset(
     {
@@ -68,6 +68,14 @@ class MondayBoardMapping:
     groups: dict[str, str] = field(default_factory=dict)
     columns: dict[str, str] = field(default_factory=dict)
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "board_id": self.board_id,
+            "canonical_id_column_id": self.canonical_id_column_id,
+            "groups": dict(self.groups),
+            "columns": dict(self.columns),
+        }
+
 
 @dataclass(frozen=True)
 class MondayPublisherConfig:
@@ -78,6 +86,22 @@ class MondayPublisherConfig:
     conversations: MondayBoardMapping = field(default_factory=MondayBoardMapping)
     posts: MondayBoardMapping = field(default_factory=MondayBoardMapping)
     notifications: MondayBoardMapping = field(default_factory=MondayBoardMapping)
+
+    def to_dict(self) -> dict[str, Any]:
+        # Intentionally omit project_id so exported Monday config contains no project concept.
+        return {
+            "destination_connection_id": self.destination_connection_id,
+            "workspace_id": self.workspace_id,
+            "people": self.people.to_dict(),
+            "conversations": self.conversations.to_dict(),
+            "posts": self.posts.to_dict(),
+            "notifications": self.notifications.to_dict(),
+        }
+
+    def save_to_file(self, path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        return path
 
     @classmethod
     def from_env(

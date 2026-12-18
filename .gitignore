@@ -32,3 +32,5 @@ one-liners*
 audit-applied.json
 audit-report.md
 suspects.md
+monday-boards.json
+*.monday-config.json

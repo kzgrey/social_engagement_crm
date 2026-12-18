@@ -1,181 +1,50 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
 import logging
 import os
+from pathlib import Path
 import sys
 from typing import Any, Optional
-from urllib.parse import urlparse
-import uuid
 
-from kass_canonical import PublishingReference
-from kass_contracts import ChangeOperation, PublishingStatus, load_repo_env
+from kass_contracts import load_repo_env
 from kass_publisher.destinations.monday.client import DEFAULT_MONDAY_API_VERSION, load_env_token
 from kass_publisher.destinations.monday.config import (
+    DEFAULT_CONTENT_WORKSPACE_ID,
     DEFAULT_MONDAY_CONNECTION_ID,
-    DEFAULT_SANDBOX_WORKSPACE_ID,
-    STAFF_OWNED_COLUMN_KEYS,
     MondayBoardMapping,
+    MondayPublisherConfig,
     resolve_publish_project_id,
 )
 from kass_publisher.destinations.monday.provision import (
     DEFAULT_PEOPLE_BOARD_NAME,
+    ensure_content_workspace,
     ensure_people_board,
+    validate_workspace_config,
 )
 from kass_publisher.destinations.monday.write_client import MondayWriteClient
+from kass_publisher.people_publisher import (
+    MondaySingleBoardAdapter,
+    PeoplePublisher,
+    _normalize_http_url,
+    build_monday_column_values,
+    execute_board_sync,
+)
 from kass_publisher.postgres_repository import PostgresPublishingRepository, PublishEntityPayload
-from kass_publisher.reconciliation import DestinationAdapter, PublisherService
 
 
 logger = logging.getLogger(__name__)
 
-
-def _normalize_http_url(raw_url: Any) -> Optional[str]:
-    text = str(raw_url or "").strip()
-    if not text or any(ch.isspace() for ch in text):
-        return None
-    if text.startswith(("www.linkedin.com/", "linkedin.com/")):
-        text = f"https://{text}"
-    parsed = urlparse(text)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        return None
-    return text
-
-
-def build_monday_column_values(
-    payload: PublishEntityPayload,
-    mapping: Optional[MondayBoardMapping] = None,
-) -> dict[str, Any]:
-    """Build Monday-compatible column values for `payload` without project/staff fields."""
-    col_map = mapping.columns if mapping is not None else {}
-    raw_fields = {
-        k: v
-        for k, v in payload.fields.items()
-        if k not in STAFF_OWNED_COLUMN_KEYS and k not in ("project", "project_id", "account")
-    }
-    if not col_map:
-        out: dict[str, Any] = {}
-        if mapping and mapping.canonical_id_column_id and raw_fields.get("canonical_id"):
-            out[mapping.canonical_id_column_id] = str(raw_fields["canonical_id"])
-        return out
-
-    display_name = (payload.item_name or "").strip()[:255]
-    mapped: dict[str, Any] = {}
-    for logical_key, value in raw_fields.items():
-        if value is None:
-            continue
-        col_id = col_map.get(logical_key)
-        if not col_id:
-            continue
-        if isinstance(value, bool):
-            mapped[col_id] = {"checked": "true"} if value else {}
-        elif isinstance(value, list):
-            clean = [str(x) for x in value if x is not None and str(x).strip()]
-            if clean:
-                mapped[col_id] = {"labels": clean}
-        elif logical_key in ("linkedin_profile", "thread_link", "post_url", "target_link"):
-            url_str = _normalize_http_url(value)
-            if url_str:
-                mapped[col_id] = {"url": url_str, "text": display_name or url_str[:255]}
-        elif logical_key in ("entity_type", "read_state", "action_owner", "action_status", "intent_category"):
-            text_val = str(value).strip()
-            if text_val:
-                mapped[col_id] = {"label": text_val}
-        else:
-            text_val = str(value).strip()
-            if text_val:
-                mapped[col_id] = text_val
-    return mapped
-
-
-class MondaySingleBoardAdapter(DestinationAdapter):
-    """Milestone 1 DestinationAdapter for live single-board create/update/reconcile smoke tests."""
-
-    def __init__(
-        self,
-        *,
-        client: MondayWriteClient,
-        board_id: str,
-        payloads: dict[tuple[str, str], PublishEntityPayload],
-        canonical_id_column_id: str = "",
-        group_id: str = "",
-        mapping: Optional[MondayBoardMapping] = None,
-    ) -> None:
-        self.client = client
-        self.board_id = str(board_id)
-        self.payloads = payloads
-        self.mapping = mapping
-        self.canonical_id_column_id = (
-            canonical_id_column_id.strip()
-            or (mapping.canonical_id_column_id.strip() if mapping else "")
-        )
-        self.group_id = group_id.strip() or None
-
-    def find_existing_id(self, entity_type: str, entity_id: str) -> str | None:
-        if self.canonical_id_column_id:
-            return self.client.find_item_by_column_value(
-                board_id=self.board_id,
-                column_id=self.canonical_id_column_id,
-                value=entity_id,
-            )
-        payload = self.payloads.get((entity_type, entity_id))
-        if payload is not None:
-            return self.client.find_item_by_name(
-                board_id=self.board_id,
-                item_name=payload.item_name[:255],
-            )
-        return None
-
-    def _col_values(self, payload: PublishEntityPayload) -> dict[str, Any]:
-        if self.mapping is not None and self.mapping.columns:
-            return build_monday_column_values(payload, self.mapping)
-        if not self.canonical_id_column_id:
-            return {}
-        return {self.canonical_id_column_id: str(payload.entity_id)}
-
-    def _group_id_for(self, payload: PublishEntityPayload) -> Optional[str]:
-        if self.mapping is not None and payload.group_hint:
-            mapped_gid = self.mapping.groups.get(payload.group_hint)
-            if mapped_gid:
-                return mapped_gid
-        return self.group_id
-
-    def create_record(self, entity_type: str, entity_id: str, revision: int) -> str:
-        payload = self.payloads[(entity_type, entity_id)]
-        col_vals = self._col_values(payload)
-        safe_name = (payload.item_name or entity_id).strip()[:255] or entity_id
-        return self.client.create_item(
-            board_id=self.board_id,
-            item_name=safe_name,
-            group_id=self._group_id_for(payload),
-            column_values=col_vals or None,
-            create_labels_if_missing=bool(self.mapping and self.mapping.columns),
-        )
-
-    def update_record(
-        self, external_id: str, entity_type: str, entity_id: str, revision: int
-    ) -> None:
-        payload = self.payloads[(entity_type, entity_id)]
-        safe_name = (payload.item_name or "").strip()[:255]
-        if safe_name:
-            self.client.change_item_name(
-                board_id=self.board_id,
-                item_id=external_id,
-                item_name=safe_name,
-            )
-        col_vals = self._col_values(payload)
-        if col_vals:
-            self.client.change_multiple_column_values(
-                board_id=self.board_id,
-                item_id=external_id,
-                column_values=col_vals,
-                create_labels_if_missing=bool(self.mapping and self.mapping.columns),
-            )
-        target_group = self._group_id_for(payload)
-        if target_group:
-            self.client.move_item_to_group(item_id=external_id, group_id=target_group)
+__all__ = [
+    "MondaySingleBoardAdapter",
+    "PeoplePublisher",
+    "_normalize_http_url",
+    "build_monday_column_values",
+    "main",
+    "plan_dry_run",
+    "run_smoke_publish",
+]
 
 
 def plan_dry_run(
@@ -255,7 +124,20 @@ def run_smoke_publish(
     published_only: bool = False,
 ) -> dict[str, Any]:
     """Execute live single-board publish using PublisherService reconciliation."""
-    started_at = datetime.now(timezone.utc)
+    if stage == "people" and mapping is not None:
+        return PeoplePublisher(
+            repo=repo,
+            client=client,
+            mapping=mapping,
+            destination_connection_id=destination_connection_id,
+            group_id=group_id,
+        ).sync(
+            limit=limit,
+            entity_id=entity_id,
+            force=force,
+            published_only=published_only,
+        )
+
     if published_only and stage == "people" and not entity_id:
         known_ids = repo.list_published_entity_ids(
             destination_connection_id=destination_connection_id,
@@ -264,109 +146,18 @@ def run_smoke_publish(
         snapshots = repo.fetch_people_snapshots(limit=limit, entity_ids=known_ids)
     else:
         snapshots = repo.fetch_snapshots(stage=stage, limit=limit, entity_id=entity_id)
-    payload_map = {(s.entity_type, s.entity_id): s for s in snapshots}
-    adapter = MondaySingleBoardAdapter(
+    return execute_board_sync(
+        repo=repo,
         client=client,
         board_id=board_id,
-        payloads=payload_map,
+        snapshots=snapshots,
+        destination_connection_id=destination_connection_id,
+        stage=stage,
         canonical_id_column_id=canonical_id_column_id,
         group_id=group_id,
         mapping=mapping,
+        force=force,
     )
-    service = PublisherService(
-        destination_connection_id=destination_connection_id,
-        destination_scope=f"board:{board_id}",
-        adapter=adapter,
-        store=repo,
-    )
-
-    created = 0
-    updated = 0
-    skipped = 0
-    failed = 0
-    errors: list[str] = []
-    results_out: list[dict[str, Any]] = []
-
-    for snap in snapshots:
-        existing_ref = repo.get_reference(
-            destination_connection_id, snap.entity_type, snap.entity_id
-        )
-        if existing_ref is not None and not force and existing_ref.payload_sha256 == snap.payload_sha256:
-            target_rev = existing_ref.last_published_revision
-            was_skip = True
-        elif existing_ref is not None:
-            target_rev = existing_ref.last_published_revision + 1
-            was_skip = False
-        else:
-            target_rev = 1
-            was_skip = False
-
-        res = service.publish(
-            entity_type=snap.entity_type,
-            entity_id=snap.entity_id,
-            revision=target_rev,
-            payload_sha256=None if force else snap.payload_sha256,
-        )
-        if force and res.status == PublishingStatus.SUCCEEDED:
-            updated_ref = repo.get_reference(
-                destination_connection_id, snap.entity_type, snap.entity_id
-            )
-            if updated_ref is not None and updated_ref.payload_sha256 != snap.payload_sha256:
-                repo.save_reference(
-                    PublishingReference(
-                        destination_connection_id=updated_ref.destination_connection_id,
-                        entity_type=updated_ref.entity_type,
-                        entity_id=updated_ref.entity_id,
-                        destination_object_type=updated_ref.destination_object_type,
-                        destination_scope=updated_ref.destination_scope,
-                        destination_external_id=updated_ref.destination_external_id,
-                        last_published_revision=updated_ref.last_published_revision,
-                        last_published_at=updated_ref.last_published_at,
-                        payload_sha256=snap.payload_sha256,
-                    )
-                )
-        if res.status == PublishingStatus.FAILED:
-            failed += 1
-            if res.failure_reason:
-                errors.append(f"{snap.entity_type}:{snap.entity_id}: {res.failure_reason}")
-        elif was_skip:
-            skipped += 1
-        elif res.operation == ChangeOperation.CREATE:
-            created += 1
-        else:
-            updated += 1
-        results_out.append(res.to_dict())
-
-    completed_at = datetime.now(timezone.utc)
-    summary = {
-        "ok": failed == 0,
-        "dryRun": False,
-        "boardId": str(board_id),
-        "destinationConnectionId": destination_connection_id,
-        "stage": stage,
-        "scanned": len(snapshots),
-        "created": created,
-        "updated": updated,
-        "skipped": skipped,
-        "failed": failed,
-        "results": results_out,
-    }
-    repo.record_run(
-        run_id=str(uuid.uuid4()),
-        destination_connection_id=destination_connection_id,
-        stage=stage,
-        dry_run=False,
-        started_at=started_at,
-        completed_at=completed_at,
-        scanned_count=len(snapshots),
-        created_count=created,
-        updated_count=updated,
-        skipped_count=skipped,
-        failed_count=failed,
-        errors=errors,
-        summary=summary,
-    )
-    return summary
 
 
 def _configure_logging(level_name: str) -> None:
@@ -377,6 +168,13 @@ def _configure_logging(level_name: str) -> None:
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
         force=True,
     )
+
+
+def _build_monday_write_client() -> MondayWriteClient:
+    env_tok, env_ver = load_env_token()
+    token = os.environ.get("MONDAY_API_TOKEN") or os.environ.get("MONDAY_API_KEY") or env_tok
+    api_ver = os.environ.get("MONDAY_API_VERSION") or env_ver or DEFAULT_MONDAY_API_VERSION
+    return MondayWriteClient(api_token=token, api_version=api_ver)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -432,6 +230,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional Monday group ID on the smoke test board",
     )
     parser.add_argument(
+        "--provision-workspace",
+        action="store_true",
+        help=(
+            "Idempotently create or reuse all 4 Content Workspace boards (People, Conversations, "
+            "Social Posts, Mentions & Notifications) with relation columns in --workspace-id"
+        ),
+    )
+    parser.add_argument(
+        "--write-config",
+        default="",
+        help="Optional JSON path to write provisioned Monday board/column/group mappings (project-free)",
+    )
+    parser.add_argument(
+        "--config-file",
+        default=os.environ.get("MONDAY_CONFIG_FILE", "").strip(),
+        help="Optional JSON board-mapping config file (overrides env board IDs if set)",
+    )
+    parser.add_argument(
+        "--validate-config",
+        action="store_true",
+        help="Validate configured Monday board/column/group mappings against the live workspace and exit",
+    )
+    parser.add_argument(
         "--provision-people-board",
         action="store_true",
         help=(
@@ -441,8 +262,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--workspace-id",
-        default=os.environ.get("MONDAY_WORKSPACE_ID", "").strip() or DEFAULT_SANDBOX_WORKSPACE_ID,
-        help=f"Monday workspace ID for --provision-people-board (default: {DEFAULT_SANDBOX_WORKSPACE_ID} Sandbox)",
+        default=os.environ.get("MONDAY_WORKSPACE_ID", "").strip() or DEFAULT_CONTENT_WORKSPACE_ID,
+        help=f"Monday workspace ID for provisioning (default: {DEFAULT_CONTENT_WORKSPACE_ID})",
     )
     parser.add_argument(
         "--board-name",
@@ -491,18 +312,63 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(plan, indent=2, ensure_ascii=False))
         return 0
 
-    if not args.provision_people_board and not args.smoke_board_id.strip():
+    config_path = Path(args.config_file.strip()) if args.config_file.strip() else None
+    loaded_cfg: Optional[MondayPublisherConfig] = None
+    if config_path or args.validate_config or args.stage == "people":
+        try:
+            loaded_cfg = MondayPublisherConfig.from_env(
+                project_id=project_id,
+                config_path=config_path,
+            )
+        except ValueError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.validate_config:
+        assert loaded_cfg is not None
+        client = _build_monday_write_client()
+        validation = validate_workspace_config(client, loaded_cfg)
+        print(json.dumps(validation, indent=2, ensure_ascii=False))
+        return 0 if validation["ok"] else 1
+
+    has_people_mapping = bool(loaded_cfg and loaded_cfg.people.board_id and args.stage == "people")
+    if (
+        not args.provision_workspace
+        and not args.provision_people_board
+        and not args.smoke_board_id.strip()
+        and not has_people_mapping
+    ):
         print(
-            "Pass --dry-run to preview payloads, --provision-people-board to create/reuse "
-            "a People & Organizations board and publish people, or --smoke-board-id <BOARD_ID>.",
+            "Pass --dry-run to preview payloads, --provision-workspace to provision all 4 Content "
+            "Workspace boards, --validate-config to verify mappings, --provision-people-board to "
+            "create/reuse 'People & Organizations' and publish people, --config-file with --stage "
+            "people, or --smoke-board-id <BOARD_ID>.",
             file=sys.stderr,
         )
         return 2
 
-    env_tok, env_ver = load_env_token()
-    token = os.environ.get("MONDAY_API_TOKEN") or os.environ.get("MONDAY_API_KEY") or env_tok
-    api_ver = os.environ.get("MONDAY_API_VERSION") or env_ver or DEFAULT_MONDAY_API_VERSION
-    client = MondayWriteClient(api_token=token, api_version=api_ver)
+    client = _build_monday_write_client()
+
+    write_config_path = Path(args.write_config.strip()) if args.write_config.strip() else None
+    if args.provision_workspace:
+        workspace_cfg = ensure_content_workspace(
+            client,
+            workspace_id=args.workspace_id.strip(),
+            project_id=project_id,
+            destination_connection_id=args.connection_id,
+            output_config_path=write_config_path,
+        )
+        if args.stage != "people":
+            out: dict[str, Any] = {
+                "ok": True,
+                "provisionedWorkspace": True,
+                "workspaceId": workspace_cfg.workspace_id,
+                "configFile": str(write_config_path) if write_config_path else None,
+                "config": workspace_cfg.to_dict(),
+            }
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+            return 0
+        loaded_cfg = workspace_cfg
 
     repo.ensure_schema()
     board_mapping: Optional[MondayBoardMapping] = None
@@ -522,6 +388,10 @@ def main(argv: list[str] | None = None) -> int:
             target_board_id,
             args.workspace_id.strip(),
         )
+    elif loaded_cfg is not None and args.stage == "people" and loaded_cfg.people.board_id:
+        board_mapping = loaded_cfg.people
+        target_board_id = board_mapping.board_id
+        target_stage = "people"
 
     summary = run_smoke_publish(
         repo=repo,

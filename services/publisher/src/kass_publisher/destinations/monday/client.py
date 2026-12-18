@@ -153,7 +153,13 @@ class MondayReadOnlyClient:
         """Run an arbitrary read-only GraphQL query (mutations rejected)."""
         return self._post_graphql(graphql_query, variables=variables)
 
-    def fetch_overview(self, *, board_limit: int = 50, include_users: bool = False) -> dict[str, Any]:
+    def fetch_overview(
+        self,
+        *,
+        board_limit: int = 50,
+        include_users: bool = False,
+        workspace_id: Optional[str] = None,
+    ) -> dict[str, Any]:
         """Inspect authenticated identity, workspaces, boards, groups, and column schemas."""
         users_fragment = (
             """
@@ -169,8 +175,14 @@ class MondayReadOnlyClient:
             if include_users
             else ""
         )
+        ws_filter_arg = (
+            ", workspace_ids: $workspaceIds" if workspace_id else ""
+        )
+        ws_var_decl = (
+            ", $workspaceIds: [ID]" if workspace_id else ""
+        )
         gql = f"""
-        query ($boardLimit: Int!) {{
+        query ($boardLimit: Int!, $page: Int!{ws_var_decl}) {{
           me {{
             id
             name
@@ -187,7 +199,7 @@ class MondayReadOnlyClient:
             kind
             description
           }}
-          boards(limit: $boardLimit) {{
+          boards(limit: $boardLimit, page: $page{ws_filter_arg}) {{
             id
             name
             state
@@ -212,7 +224,60 @@ class MondayReadOnlyClient:
           {users_fragment}
         }}
         """
-        data = self._post_graphql(gql, variables={"boardLimit": board_limit})
+        variables: dict[str, Any] = {"boardLimit": int(board_limit), "page": 1}
+        if workspace_id:
+            variables["workspaceIds"] = [str(workspace_id)]
+
+        data = self._post_graphql(gql, variables=variables)
+        all_boards: list[dict[str, Any]] = list(data.get("boards") or [])
+
+        # Paginate all boards when filtering inside a specific workspace
+        if workspace_id and len(all_boards) >= int(board_limit):
+            page_gql = """
+            query ($boardLimit: Int!, $page: Int!, $workspaceIds: [ID]) {
+              boards(limit: $boardLimit, page: $page, workspace_ids: $workspaceIds) {
+                id
+                name
+                state
+                board_kind
+                items_count
+                workspace {
+                  id
+                  name
+                }
+                groups {
+                  id
+                  title
+                  color
+                }
+                columns {
+                  id
+                  title
+                  type
+                  settings_str
+                }
+              }
+            }
+            """
+            page = 2
+            while page <= 20:
+                more = self._post_graphql(
+                    page_gql,
+                    variables={
+                        "boardLimit": int(board_limit),
+                        "page": page,
+                        "workspaceIds": [str(workspace_id)],
+                    },
+                )
+                batch = more.get("boards") or []
+                if not batch:
+                    break
+                all_boards.extend(batch)
+                if len(batch) < int(board_limit):
+                    break
+                page += 1
+            data["boards"] = all_boards
+
         for board in data.get("boards") or []:
             if not isinstance(board, dict):
                 continue

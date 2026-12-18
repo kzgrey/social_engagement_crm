@@ -382,16 +382,32 @@ class PostgresPublishingRepository:
                     p.id,
                     p.name,
                     COUNT(DISTINCT pi.id) AS identity_count,
-                    MAX(pi.profile_url) AS profile_url,
-                    MAX(COALESCE(pi.vanity_name, pi.username)) AS primary_handle,
+                    primary_pi.profile_url AS profile_url,
+                    primary_pi.primary_handle AS primary_handle,
                     BOOL_OR(pc.id IS NOT NULL) AS is_primary_owner
                 FROM canonical.people p
                 LEFT JOIN canonical.platform_identities pi
                   ON pi.person_id = p.id AND pi.project_id = p.project_id
                 LEFT JOIN canonical.platform_connections pc
                   ON pc.account_identity_id = pi.id AND pc.project_id = p.project_id
+                LEFT JOIN LATERAL (
+                    SELECT
+                        NULLIF(BTRIM(pi2.profile_url), '') AS profile_url,
+                        NULLIF(BTRIM(COALESCE(pi2.vanity_name, pi2.username, '')), '') AS primary_handle
+                    FROM canonical.platform_identities pi2
+                    LEFT JOIN canonical.platform_connections pc2
+                      ON pc2.account_identity_id = pi2.id AND pc2.project_id = pi2.project_id
+                    WHERE pi2.person_id = p.id
+                      AND pi2.project_id = p.project_id
+                    ORDER BY
+                        (pc2.id IS NOT NULL) DESC,
+                        (NULLIF(BTRIM(pi2.vanity_name), '') IS NOT NULL) DESC,
+                        (NULLIF(BTRIM(pi2.profile_url), '') IS NOT NULL) DESC,
+                        pi2.id ASC
+                    LIMIT 1
+                ) primary_pi ON TRUE
                 WHERE {" AND ".join(filters)}
-                GROUP BY p.id, p.name
+                GROUP BY p.id, p.name, primary_pi.profile_url, primary_pi.primary_handle
                 ORDER BY is_primary_owner DESC, p.name ASC, p.id ASC
                 {limit_sql}
                 """,
@@ -399,17 +415,20 @@ class PostgresPublishingRepository:
             )
             for row in cur.fetchall():
                 group_hint = "Primary Owner" if row.get("is_primary_owner") else "External Contacts"
+                clean_name = (row.get("name") or "").strip()[:255] or row["id"]
+                clean_profile = (row.get("profile_url") or "").strip() or None
+                clean_handle = (row.get("primary_handle") or "").strip() or None
                 payloads.append(
                     PublishEntityPayload(
                         entity_type="Person",
                         entity_id=row["id"],
-                        item_name=(row.get("name") or "").strip() or row["id"],
+                        item_name=clean_name,
                         group_hint=group_hint,
                         fields={
                             "canonical_id": row["id"],
                             "entity_type": "Person",
-                            "linkedin_profile": row.get("profile_url"),
-                            "primary_handle": row.get("primary_handle"),
+                            "linkedin_profile": clean_profile,
+                            "primary_handle": clean_handle,
                             "identities_count": int(row.get("identity_count") or 0),
                         },
                     )
@@ -431,9 +450,14 @@ class PostgresPublishingRepository:
                         f"""
                         SELECT
                             pi.id,
-                            COALESCE(pi.display_name, pi.vanity_name, pi.username, pi.id) AS name,
-                            pi.profile_url,
-                            COALESCE(pi.vanity_name, pi.username) AS primary_handle
+                            COALESCE(
+                                NULLIF(BTRIM(pi.display_name), ''),
+                                NULLIF(BTRIM(pi.vanity_name), ''),
+                                NULLIF(BTRIM(pi.username), ''),
+                                pi.id
+                            ) AS name,
+                            NULLIF(BTRIM(pi.profile_url), '') AS profile_url,
+                            NULLIF(BTRIM(COALESCE(pi.vanity_name, pi.username, '')), '') AS primary_handle
                         FROM canonical.platform_identities pi
                         WHERE {" AND ".join(org_filters)}
                         ORDER BY name ASC, pi.id ASC
@@ -442,17 +466,20 @@ class PostgresPublishingRepository:
                         org_params,
                     )
                     for row in cur.fetchall():
+                        clean_org_name = (row.get("name") or "").strip()[:255] or row["id"]
+                        clean_org_profile = (row.get("profile_url") or "").strip() or None
+                        clean_org_handle = (row.get("primary_handle") or "").strip() or None
                         payloads.append(
                             PublishEntityPayload(
                                 entity_type="OrganizationIdentity",
                                 entity_id=row["id"],
-                                item_name=row["name"],
+                                item_name=clean_org_name,
                                 group_hint="Organizations",
                                 fields={
                                     "canonical_id": row["id"],
                                     "entity_type": "Organization",
-                                    "linkedin_profile": row.get("profile_url"),
-                                    "primary_handle": row.get("primary_handle"),
+                                    "linkedin_profile": clean_org_profile,
+                                    "primary_handle": clean_org_handle,
                                     "identities_count": 1,
                                 },
                             )

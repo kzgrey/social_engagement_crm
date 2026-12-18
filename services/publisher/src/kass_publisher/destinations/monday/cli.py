@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -15,6 +16,11 @@ from kass_publisher.destinations.monday.client import (
     MondayReadOnlyClient,
     load_env_token,
 )
+from kass_publisher.destinations.monday.config import (
+    MondayBoardMapping,
+    MondayPublisherConfig,
+)
+from kass_publisher.destinations.monday.provision import validate_workspace_config
 
 
 def _format_overview(data: dict[str, Any]) -> str:
@@ -125,10 +131,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Inspect a specific board ID (columns, labels, groups, and sample items)",
     )
     parser.add_argument(
+        "--workspace-id",
+        default="",
+        help="Filter and paginate all boards inside a specific Monday workspace ID",
+    )
+    parser.add_argument(
         "--board-limit",
         type=int,
         default=50,
-        help="Maximum boards to list in overview mode (default: 50)",
+        help="Maximum boards to list per page (default: 50)",
     )
     parser.add_argument(
         "--items",
@@ -140,6 +151,16 @@ def main(argv: list[str] | None = None) -> int:
         "--users",
         action="store_true",
         help="Also list users in the Monday.com account",
+    )
+    parser.add_argument(
+        "--validate-config",
+        action="store_true",
+        help="Validate Monday board/group/column mappings (from --config-file or env) against live Monday schemas",
+    )
+    parser.add_argument(
+        "--config-file",
+        default=os.environ.get("MONDAY_CONFIG_FILE", ""),
+        help="Optional path to Monday mapping JSON file for --validate-config",
     )
     parser.add_argument(
         "--json",
@@ -164,6 +185,43 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         client = MondayReadOnlyClient(api_token=token, api_version=api_version)
+        if args.validate_config:
+            cfg_path = Path(args.config_file) if args.config_file.strip() else None
+            try:
+                cfg = MondayPublisherConfig.from_env(config_path=cfg_path)
+            except ValueError:
+                # Allow validating board schema even when project binding isn't set during read-only inspection
+                raw_json: dict[str, Any] = {}
+                if cfg_path and cfg_path.is_file():
+                    raw_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+                def _raw_map(section: str, prefix: str) -> MondayBoardMapping:
+                    sec = raw_json.get(section) or {}
+                    return MondayBoardMapping(
+                        board_id=os.environ.get(f"{prefix}_BOARD_ID", "").strip() or str(sec.get("board_id") or ""),
+                        canonical_id_column_id=os.environ.get(f"{prefix}_CANONICAL_ID_COL", "").strip() or str(sec.get("canonical_id_column_id") or ""),
+                        groups=dict(sec.get("groups") or {}),
+                        columns=dict(sec.get("columns") or {}),
+                    )
+                cfg = MondayPublisherConfig(
+                    project_id="inspect-only",
+                    workspace_id=args.workspace_id.strip() or str(raw_json.get("workspace_id") or ""),
+                    people=_raw_map("people", "MONDAY_PEOPLE"),
+                    conversations=_raw_map("conversations", "MONDAY_CONVERSATIONS"),
+                    posts=_raw_map("posts", "MONDAY_POSTS"),
+                    notifications=_raw_map("notifications", "MONDAY_NOTIFICATIONS"),
+                )
+            report = validate_workspace_config(client, cfg)
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print(f"Config Valid: {report['ok']}")
+                for board_key, b_rep in report["boards"].items():
+                    print(f"  * {board_key}: status={b_rep['status']} board_id={b_rep.get('board_id') or '-'}")
+                    for err in b_rep.get("errors") or []:
+                        print(f"      ERROR: {err}")
+                    for warn in b_rep.get("warnings") or []:
+                        print(f"      WARN : {warn}")
+            return 0 if report["ok"] else 1
         if args.board_id:
             result = client.inspect_board(args.board_id, item_limit=args.items)
             if args.json:
@@ -171,7 +229,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(_format_board_detail(result))
         else:
-            result = client.fetch_overview(board_limit=args.board_limit, include_users=args.users)
+            result = client.fetch_overview(
+                board_limit=args.board_limit,
+                include_users=args.users,
+                workspace_id=args.workspace_id.strip() or None,
+            )
             if args.json:
                 print(json.dumps(result, indent=2))
             else:
