@@ -487,23 +487,33 @@ class PostgresPublishingRepository:
         return payloads
 
     def fetch_conversation_snapshots(
-        self, *, limit: int = 25, entity_id: Optional[str] = None
+        self,
+        *,
+        limit: int = 25,
+        entity_id: Optional[str] = None,
+        entity_ids: Optional[list[str]] = None,
     ) -> list[PublishEntityPayload]:
         return self._fetch_thread_snapshots(
             conversation_type="direct_message",
             entity_type="Conversation",
             limit=limit,
             entity_id=entity_id,
+            entity_ids=entity_ids,
         )
 
     def fetch_post_snapshots(
-        self, *, limit: int = 25, entity_id: Optional[str] = None
+        self,
+        *,
+        limit: int = 25,
+        entity_id: Optional[str] = None,
+        entity_ids: Optional[list[str]] = None,
     ) -> list[PublishEntityPayload]:
         return self._fetch_thread_snapshots(
             conversation_type="feed_post",
             entity_type="FeedPost",
             limit=limit,
             entity_id=entity_id,
+            entity_ids=entity_ids,
         )
 
     def _fetch_thread_snapshots(
@@ -513,6 +523,7 @@ class PostgresPublishingRepository:
         entity_type: str,
         limit: int,
         entity_id: Optional[str],
+        entity_ids: Optional[list[str]] = None,
     ) -> list[PublishEntityPayload]:
         filters = [
             "c.project_id = %s",
@@ -522,6 +533,11 @@ class PostgresPublishingRepository:
         if entity_id:
             filters.append("c.id = %s")
             params.append(entity_id)
+        if entity_ids is not None:
+            if not entity_ids:
+                return []
+            filters.append("c.id = ANY(%s)")
+            params.append(list(entity_ids))
         limit_sql = f"LIMIT {max(1, int(limit))}" if limit > 0 else ""
 
         payloads: list[PublishEntityPayload] = []
@@ -532,6 +548,7 @@ class PostgresPublishingRepository:
                     c.id,
                     c.subject,
                     c.source_url,
+                    MAX(CASE WHEN er.external_namespace = 'linkedin:thread' THEN er.external_id END) AS thread_external_id,
                     c.revision,
                     c.updated_at,
                     COALESCE(ca.is_spam, FALSE) AS is_spam,
@@ -547,6 +564,8 @@ class PostgresPublishingRepository:
                     MAX(CASE WHEN SPLIT_PART(ci.intent_id, '.', 1) = 'other_review' THEN ci.llm_description END) AS other_intent_details,
                     ARRAY_REMOVE(ARRAY_AGG(DISTINCT ev.name), NULL) AS event_names
                 FROM canonical.conversations c
+                LEFT JOIN canonical.external_references er
+                  ON er.entity_type = 'Conversation' AND er.entity_id = c.id
                 LEFT JOIN enrichment.conversation_assessments ca ON ca.conversation_id = c.id
                 LEFT JOIN enrichment.conversation_intents ci ON ci.conversation_id = c.id
                 LEFT JOIN enrichment.conversation_events ce ON ce.conversation_id = c.id
@@ -579,9 +598,16 @@ class PostgresPublishingRepository:
 
             cur.execute(
                 """
-                SELECT cp.conversation_id, pi.id AS identity_id, pi.person_id, pi.identity_type
+                SELECT
+                    cp.conversation_id,
+                    pi.id AS identity_id,
+                    pi.person_id,
+                    pi.identity_type,
+                    (pc.id IS NOT NULL) AS is_owner
                 FROM canonical.conversation_participants cp
                 JOIN canonical.platform_identities pi ON pi.id = cp.platform_identity_id
+                LEFT JOIN canonical.platform_connections pc
+                  ON pc.account_identity_id = pi.id AND pc.project_id = pi.project_id
                 WHERE cp.conversation_id = ANY(%s)
                   AND pi.project_id = %s
                 ORDER BY cp.conversation_id ASC, pi.id ASC
@@ -660,10 +686,14 @@ class PostgresPublishingRepository:
                     }
                     for m in msgs
                 )
-                part_entity_refs = [
-                    p.get("person_id") or p["identity_id"]
-                    for p in participants_by_conv.get(cid, [])
-                ]
+                part_entity_refs = list(
+                    dict.fromkeys(
+                        p.get("person_id") or p["identity_id"]
+                        for p in participants_by_conv.get(cid, [])
+                        if (p.get("person_id") or p["identity_id"])
+                        and (entity_type != "Conversation" or not p.get("is_owner"))
+                    )
+                )
 
                 if entity_type == "FeedPost":
                     feed_msgs = [m for m in msgs if m["type"] in ("feed_post", "post")]
@@ -709,6 +739,11 @@ class PostgresPublishingRepository:
                         action_status=row.get("action_status"),
                         is_spam=bool(row.get("is_spam")),
                     )
+                    thread_url = (row.get("source_url") or "").strip() or None
+                    if not thread_url and row.get("thread_external_id"):
+                        ext_tid = str(row["thread_external_id"]).strip()
+                        if ext_tid:
+                            thread_url = f"https://www.linkedin.com/messaging/thread/{ext_tid}/"
                     fields = {
                         "canonical_id": cid,
                         "participant_refs": part_entity_refs,
@@ -726,7 +761,7 @@ class PostgresPublishingRepository:
                         "initial_contact": _json_safe(row.get("initial_contact")),
                         "latest_activity": _json_safe(row.get("latest_activity")),
                         "message_count": int(row.get("message_count") or len(msgs)),
-                        "thread_link": row.get("source_url"),
+                        "thread_link": thread_url,
                     }
 
                 payloads.append(

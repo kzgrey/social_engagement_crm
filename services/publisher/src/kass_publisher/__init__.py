@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from kass_publisher.conversation_publisher import ConversationPublisher
 from kass_publisher.people_publisher import (
     MondaySingleBoardAdapter,
     PeoplePublisher,
@@ -14,6 +15,7 @@ from kass_publisher.reconciliation import (
 )
 
 __all__ = [
+    "ConversationPublisher",
     "DestinationAdapter",
     "InMemoryPublishingStore",
     "MondaySingleBoardAdapter",

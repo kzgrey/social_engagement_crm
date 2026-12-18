@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import json
 import logging
-from typing import Any, Optional
+import re
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 import uuid
 
@@ -20,6 +23,72 @@ from kass_publisher.reconciliation import DestinationAdapter, PublisherService
 
 logger = logging.getLogger(__name__)
 
+_RELATION_FIELD_KEYS = frozenset(
+    {
+        "participants",
+        "post_author",
+        "commenters",
+        "mentioned_entities",
+        "actor",
+        "mentioned_entity",
+        "source_post",
+    }
+)
+_LONG_TEXT_FIELD_KEYS = frozenset(
+    {
+        "other_intent_details",
+        "action_summary",
+        "draft_reply",
+        "post_content",
+        "context_snippet",
+    }
+)
+_DATE_FIELD_KEYS = frozenset(
+    {
+        "action_due",
+        "initial_contact",
+        "latest_activity",
+        "posted_at",
+        "occurred_at",
+    }
+)
+_STATUS_VALUE_LABELS: dict[str, dict[str, str]] = {
+    "action_owner": {
+        "owner": "Owner",
+        "correspondent": "Correspondent",
+        "staff": "Staff",
+        "external": "External",
+        "none": "None",
+    },
+    "action_status": {
+        "awaiting_our_reply": "Awaiting Our Reply",
+        "awaiting_their_reply": "Awaiting Their Reply",
+        "scheduled": "Scheduled",
+        "completed": "Completed",
+        "no_action": "No Action",
+    },
+}
+
+
+def _format_monday_date(raw_val: Any) -> Optional[dict[str, str]]:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, datetime):
+        dt = raw_val if raw_val.tzinfo is None else raw_val.astimezone(timezone.utc)
+        return {"date": dt.strftime("%Y-%m-%d")}
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        dt = parsed if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+        return {"date": dt.strftime("%Y-%m-%d")}
+    except ValueError:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})", text)
+        if m:
+            return {"date": m.group(1)}
+    return None
+
 
 def _normalize_http_url(raw_url: Any) -> Optional[str]:
     text = str(raw_url or "").strip()
@@ -36,12 +105,17 @@ def _normalize_http_url(raw_url: Any) -> Optional[str]:
 def build_monday_column_values(
     payload: PublishEntityPayload,
     mapping: Optional[MondayBoardMapping] = None,
+    *,
+    extra_fields: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build Monday-compatible column values for `payload` without project/staff fields."""
     col_map = mapping.columns if mapping is not None else {}
+    merged = dict(payload.fields)
+    if extra_fields:
+        merged.update(extra_fields)
     raw_fields = {
         k: v
-        for k, v in payload.fields.items()
+        for k, v in merged.items()
         if k not in STAFF_OWNED_COLUMN_KEYS and k not in ("project", "project_id", "account")
     }
     if not col_map:
@@ -58,12 +132,30 @@ def build_monday_column_values(
         col_id = col_map.get(logical_key)
         if not col_id:
             continue
-        if isinstance(value, bool):
+        if logical_key in _RELATION_FIELD_KEYS:
+            items = value if isinstance(value, (list, tuple)) else [value]
+            rel_ids: list[int | str] = []
+            for item_id in items:
+                txt = str(item_id or "").strip()
+                if not txt:
+                    continue
+                rel_ids.append(int(txt) if txt.isdigit() else txt)
+            if rel_ids:
+                mapped[col_id] = {"item_ids": rel_ids}
+        elif isinstance(value, bool):
             mapped[col_id] = {"checked": "true"} if value else {}
         elif isinstance(value, list):
-            clean = [str(x) for x in value if x is not None and str(x).strip()]
+            clean = list(dict.fromkeys(str(x).strip() for x in value if x is not None and str(x).strip()))
             if clean:
                 mapped[col_id] = {"labels": clean}
+        elif logical_key in _DATE_FIELD_KEYS:
+            formatted_date = _format_monday_date(value)
+            if formatted_date:
+                mapped[col_id] = formatted_date
+        elif logical_key in _LONG_TEXT_FIELD_KEYS:
+            text_val = str(value).strip()
+            if text_val:
+                mapped[col_id] = {"text": text_val[:2000]}
         elif logical_key in ("linkedin_profile", "thread_link", "post_url", "target_link"):
             url_str = _normalize_http_url(value)
             if url_str:
@@ -74,14 +166,18 @@ def build_monday_column_values(
             "action_owner",
             "action_status",
             "intent_category",
+            "notification_type",
         ):
             text_val = str(value).strip()
             if text_val:
+                label_map = _STATUS_VALUE_LABELS.get(logical_key)
+                if label_map:
+                    text_val = label_map.get(text_val.lower(), text_val.replace("_", " ").title())
                 mapped[col_id] = {"label": text_val}
         else:
             text_val = str(value).strip()
             if text_val:
-                mapped[col_id] = text_val
+                mapped[col_id] = text_val if logical_key == "canonical_id" else text_val[:500]
     return mapped
 
 
@@ -97,11 +193,13 @@ class MondaySingleBoardAdapter(DestinationAdapter):
         canonical_id_column_id: str = "",
         group_id: str = "",
         mapping: Optional[MondayBoardMapping] = None,
+        extra_fields: Optional[dict[tuple[str, str], dict[str, Any]]] = None,
     ) -> None:
         self.client = client
         self.board_id = str(board_id)
         self.payloads = payloads
         self.mapping = mapping
+        self.extra_fields = extra_fields or {}
         self.canonical_id_column_id = (
             canonical_id_column_id.strip()
             or (mapping.canonical_id_column_id.strip() if mapping else "")
@@ -124,8 +222,9 @@ class MondaySingleBoardAdapter(DestinationAdapter):
         return None
 
     def _col_values(self, payload: PublishEntityPayload) -> dict[str, Any]:
+        extras = self.extra_fields.get((payload.entity_type, payload.entity_id))
         if self.mapping is not None and self.mapping.columns:
-            return build_monday_column_values(payload, self.mapping)
+            return build_monday_column_values(payload, self.mapping, extra_fields=extras)
         if not self.canonical_id_column_id:
             return {}
         return {self.canonical_id_column_id: str(payload.entity_id)}
@@ -186,6 +285,9 @@ def execute_board_sync(
     mapping: Optional[MondayBoardMapping] = None,
     force: bool = False,
     started_at: Optional[datetime] = None,
+    extra_fields: Optional[dict[tuple[str, str], dict[str, Any]]] = None,
+    on_item_ready: Optional[Callable[[PublishEntityPayload, str], None]] = None,
+    summary_extras_fn: Optional[Callable[[], tuple[dict[str, Any], list[str], bool]]] = None,
 ) -> dict[str, Any]:
     """Execute idempotent reconciliation for `snapshots` against a Monday board and log the run."""
     run_started = started_at or datetime.now(timezone.utc)
@@ -197,6 +299,7 @@ def execute_board_sync(
         canonical_id_column_id=canonical_id_column_id,
         group_id=group_id,
         mapping=mapping,
+        extra_fields=extra_fields,
     )
     service = PublisherService(
         destination_connection_id=destination_connection_id,
@@ -258,17 +361,25 @@ def execute_board_sync(
             failed += 1
             if res.failure_reason:
                 errors.append(f"{snap.entity_type}:{snap.entity_id}: {res.failure_reason}")
-        elif was_skip:
-            skipped += 1
-        elif res.operation == ChangeOperation.CREATE:
-            created += 1
         else:
-            updated += 1
+            if was_skip:
+                skipped += 1
+            elif res.operation == ChangeOperation.CREATE:
+                created += 1
+            else:
+                updated += 1
+            if on_item_ready is not None and res.destination_external_id:
+                on_item_ready(snap, res.destination_external_id)
         results_out.append(res.to_dict())
 
     completed_at = datetime.now(timezone.utc)
+    extras_dict: dict[str, Any] = {}
+    extras_ok = True
+    if summary_extras_fn is not None:
+        extras_dict, extra_errors, extras_ok = summary_extras_fn()
+        errors.extend(extra_errors)
     summary = {
-        "ok": failed == 0,
+        "ok": (failed == 0) and extras_ok,
         "dryRun": False,
         "boardId": str(board_id),
         "destinationConnectionId": destination_connection_id,
@@ -278,6 +389,7 @@ def execute_board_sync(
         "updated": updated,
         "skipped": skipped,
         "failed": failed,
+        **extras_dict,
         "results": results_out,
     }
     repo.record_run(
@@ -323,18 +435,23 @@ class PeoplePublisher:
         *,
         limit: int = 25,
         entity_id: Optional[str] = None,
+        entity_ids: Optional[list[str]] = None,
         force: bool = False,
         published_only: bool = False,
     ) -> dict[str, Any]:
         started_at = datetime.now(timezone.utc)
-        if published_only and not entity_id:
+        if published_only and not entity_id and entity_ids is None:
             known_ids = self.repo.list_published_entity_ids(
                 destination_connection_id=self.destination_connection_id,
                 entity_types=("Person", "OrganizationIdentity"),
             )
             snapshots = self.repo.fetch_people_snapshots(limit=limit, entity_ids=known_ids)
         else:
-            snapshots = self.repo.fetch_people_snapshots(limit=limit, entity_id=entity_id)
+            snapshots = self.repo.fetch_people_snapshots(
+                limit=limit,
+                entity_id=entity_id,
+                entity_ids=entity_ids,
+            )
         return execute_board_sync(
             repo=self.repo,
             client=self.client,

@@ -9,12 +9,14 @@ import sys
 from typing import Any, Optional
 
 from kass_contracts import load_repo_env
+from kass_publisher.conversation_publisher import ConversationPublisher
 from kass_publisher.destinations.monday.client import DEFAULT_MONDAY_API_VERSION, load_env_token
 from kass_publisher.destinations.monday.config import (
     DEFAULT_CONTENT_WORKSPACE_ID,
     DEFAULT_MONDAY_CONNECTION_ID,
     MondayBoardMapping,
     MondayPublisherConfig,
+    resolve_config_file_path,
     resolve_publish_project_id,
 )
 from kass_publisher.destinations.monday.provision import (
@@ -37,6 +39,7 @@ from kass_publisher.postgres_repository import PostgresPublishingRepository, Pub
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ConversationPublisher",
     "MondaySingleBoardAdapter",
     "PeoplePublisher",
     "_normalize_http_url",
@@ -312,9 +315,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(plan, indent=2, ensure_ascii=False))
         return 0
 
-    config_path = Path(args.config_file.strip()) if args.config_file.strip() else None
+    config_path = resolve_config_file_path(args.config_file)
     loaded_cfg: Optional[MondayPublisherConfig] = None
-    if config_path or args.validate_config or args.stage == "people":
+    if config_path or args.validate_config or args.stage in ("people", "conversations"):
         try:
             loaded_cfg = MondayPublisherConfig.from_env(
                 project_id=project_id,
@@ -332,17 +335,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if validation["ok"] else 1
 
     has_people_mapping = bool(loaded_cfg and loaded_cfg.people.board_id and args.stage == "people")
+    has_conversations_mapping = bool(
+        loaded_cfg and loaded_cfg.conversations.board_id and args.stage == "conversations"
+    )
     if (
         not args.provision_workspace
         and not args.provision_people_board
         and not args.smoke_board_id.strip()
         and not has_people_mapping
+        and not has_conversations_mapping
     ):
         print(
             "Pass --dry-run to preview payloads, --provision-workspace to provision all 4 Content "
             "Workspace boards, --validate-config to verify mappings, --provision-people-board to "
             "create/reuse 'People & Organizations' and publish people, --config-file with --stage "
-            "people, or --smoke-board-id <BOARD_ID>.",
+            "people|conversations, or --smoke-board-id <BOARD_ID>.",
             file=sys.stderr,
         )
         return 2
@@ -358,7 +365,7 @@ def main(argv: list[str] | None = None) -> int:
             destination_connection_id=args.connection_id,
             output_config_path=write_config_path,
         )
-        if args.stage != "people":
+        if args.stage not in ("people", "conversations"):
             out: dict[str, Any] = {
                 "ok": True,
                 "provisionedWorkspace": True,
@@ -388,6 +395,22 @@ def main(argv: list[str] | None = None) -> int:
             target_board_id,
             args.workspace_id.strip(),
         )
+    elif loaded_cfg is not None and args.stage == "conversations" and loaded_cfg.conversations.board_id:
+        summary = ConversationPublisher(
+            repo=repo,
+            client=client,
+            conversations_mapping=loaded_cfg.conversations,
+            people_mapping=loaded_cfg.people if loaded_cfg.people.board_id else None,
+            destination_connection_id=args.connection_id,
+            group_id=args.smoke_group_id,
+        ).sync(
+            limit=max(0, args.limit),
+            entity_id=args.entity_id.strip() or None,
+            force=args.force,
+            published_only=args.published_only,
+        )
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0 if summary["ok"] else 1
     elif loaded_cfg is not None and args.stage == "people" and loaded_cfg.people.board_id:
         board_mapping = loaded_cfg.people
         target_board_id = board_mapping.board_id
