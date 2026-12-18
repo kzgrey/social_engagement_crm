@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 from kass_contracts import load_repo_env
-from kass_collector_automation.checkpoint import JsonFileCheckpointStore
+from kass_collector_automation.checkpoint import JsonFileCheckpointStore, ensure_utf8_stdio
 from kass_collector_automation.mouse import FailsafeAbortError, Win32InputBackend, pick_safe_target_point
 from kass_collector_automation.notifications_walker import (
     DEFAULT_NOTIFICATIONS_URL,
@@ -24,6 +24,7 @@ from kass_collector_automation.windows_chrome_uia import (
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
     load_repo_env()
     parser = argparse.ArgumentParser(
         description=(

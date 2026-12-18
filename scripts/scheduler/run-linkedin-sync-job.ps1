@@ -99,10 +99,16 @@ function Invoke-LoggedWalkStep {
   $stepWriter.WriteLine('')
 
   $prevPythonUnbuffered = $env:PYTHONUNBUFFERED
+  $prevPythonUtf8 = $env:PYTHONUTF8
+  $prevPythonIoEncoding = $env:PYTHONIOENCODING
+  $prevConsoleOutEnc = [Console]::OutputEncoding
   $prevEap = $ErrorActionPreference
   $exitCode = 1
   try {
     $env:PYTHONUNBUFFERED = '1'
+    $env:PYTHONUTF8 = '1'
+    $env:PYTHONIOENCODING = 'utf-8:replace'
+    [Console]::OutputEncoding = $utf8NoBom
     # Native Python stderr logging (INFO/WARNING/tracebacks) must not abort via NativeCommandError when merged with 2>&1.
     $ErrorActionPreference = 'Continue'
     & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $ScriptPath @argsArray 2>&1 | ForEach-Object {
@@ -118,10 +124,21 @@ function Invoke-LoggedWalkStep {
     $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
   } finally {
     $ErrorActionPreference = $prevEap
+    [Console]::OutputEncoding = $prevConsoleOutEnc
     if ($null -eq $prevPythonUnbuffered) {
       Remove-Item Env:PYTHONUNBUFFERED -ErrorAction SilentlyContinue
     } else {
       $env:PYTHONUNBUFFERED = $prevPythonUnbuffered
+    }
+    if ($null -eq $prevPythonUtf8) {
+      Remove-Item Env:PYTHONUTF8 -ErrorAction SilentlyContinue
+    } else {
+      $env:PYTHONUTF8 = $prevPythonUtf8
+    }
+    if ($null -eq $prevPythonIoEncoding) {
+      Remove-Item Env:PYTHONIOENCODING -ErrorAction SilentlyContinue
+    } else {
+      $env:PYTHONIOENCODING = $prevPythonIoEncoding
     }
     $stepEndUtc = (Get-Date).ToUniversalTime()
     $durationS = [Math]::Round(($stepEndUtc - $stepStartUtc).TotalSeconds, 3)

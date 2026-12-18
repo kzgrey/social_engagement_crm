@@ -2878,6 +2878,221 @@ class CollectorAutomationTestCase(unittest.TestCase):
             self.assertGreater(x3, 2722)  # Strictly right of both link3 (..2704) and ellipsis (..2722)
             self.assertLessEqual(x3, 2782)
 
+    def test_ensure_utf8_stdio_prevents_cp1252_unicode_encode_error(self) -> None:
+        import io
+        import sys
+        from unittest import mock
+
+        from kass_collector_automation.checkpoint import ensure_utf8_stdio
+
+        buf = io.BytesIO()
+        cp1252_out = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        err_buf = io.BytesIO()
+        cp1252_err = io.TextIOWrapper(err_buf, encoding="cp1252", errors="strict")
+
+        with mock.patch.object(sys, "stdout", cp1252_out), mock.patch.object(sys, "stderr", cp1252_err):
+            ensure_utf8_stdio()
+            print("Already captured '🧚🏻‍♂️ Eva Bandelj 🚀'", file=sys.stdout, flush=True)
+            print("Notification '📚 Roddy’s Reading'", file=sys.stderr, flush=True)
+
+        self.assertIn("Eva Bandelj", buf.getvalue().decode("utf-8"))
+        self.assertIn("Reading", err_buf.getvalue().decode("utf-8"))
+
+    def test_skip_paths_perform_no_dwell_sleeps(self) -> None:
+        # 1) LinkedInConversationWalker.sync_uncaptured: fingerprint skip + known-thread skip -> 0 dwell sleeps
+        row1 = ConversationRow(
+            index=0,
+            title="Already Cached Thread",
+            is_active=False,
+            rect=ScreenRect(100, 200, 400, 270),
+            raw_name="Already Cached Thread",
+        )
+        row2 = ConversationRow(
+            index=1,
+            title="Known In Receiver DB",
+            is_active=False,
+            rect=ScreenRect(100, 280, 400, 350),
+            raw_name="Known In Receiver DB",
+        )
+        list_rect = ScreenRect(90, 180, 420, 800)
+
+        class _ConvSkipUI:
+            def __init__(self) -> None:
+                self.url = "https://www.linkedin.com/messaging/thread/old-active/"
+                self.active_idx = None
+
+            def focus_chrome_window(self) -> str:
+                return "Messaging | LinkedIn - Google Chrome"
+
+            def inspect_messaging(self, *, require_messaging_path: bool = True) -> MessagingSnapshot:
+                rows = (
+                    ConversationRow(row1.index, row1.title, self.active_idx == 0, row1.rect, row1.raw_name),
+                    ConversationRow(row2.index, row2.title, self.active_idx == 1, row2.rect, row2.raw_name),
+                )
+                return MessagingSnapshot(
+                    window_title="Messaging | LinkedIn - Google Chrome",
+                    rows=rows,
+                    active_index=self.active_idx,
+                    list_rect=list_rect,
+                    page_url=self.url,
+                    filters=(FilterControl("Focused", "focused", ScreenRect(100, 120, 190, 155), is_selected=True),),
+                )
+
+        conv_ui = _ConvSkipUI()
+
+        class _ConvSkipInput(_FakeInput):
+            def click_left(self, hold_min_s: float = 0.055, hold_max_s: float = 0.125) -> None:
+                super().click_left(hold_min_s, hold_max_s)
+                cx, cy = self.cursor
+                if row2.rect.left <= cx <= row2.rect.right and row2.rect.top <= cy <= row2.rect.bottom:
+                    conv_ui.active_idx = 1
+                    conv_ui.url = "https://www.linkedin.com/messaging/thread/tid-known-db/"
+
+        class _ConvSkipReceiver:
+            def get_latest_capture(self):
+                return None
+
+            def get_known_captures(self, project=None) -> KnownCaptures:
+                return KnownCaptures(thread_ids=frozenset({"tid-known-db"}), titles=frozenset())
+
+        conv_ckpt = InMemoryCheckpointStore()
+        conv_ckpt.save(
+            SyncCheckpoint(
+                platform_connection_id="linkedin-chrome-default",
+                resource_type="conversation",
+                scope_key=LinkedInConversationWalker.SCOPE_KEY,
+                checkpoint_data={
+                    "seen_thread_ids": ["tid-cached"],
+                    "seen_fingerprints": [normalize_row_fingerprint(row1.title)],
+                },
+            )
+        )
+        conv_sleeps: list[float] = []
+        conv_clock = [0.0]
+
+        def _conv_sleep(dt: float) -> None:
+            conv_sleeps.append(dt)
+            conv_clock[0] += max(dt, 0.01)
+
+        conv_walker = LinkedInConversationWalker(
+            ui=conv_ui,
+            input_backend=_ConvSkipInput(),
+            receiver=_ConvSkipReceiver(),
+            checkpoint_store=conv_ckpt,
+            config=WalkConfig(
+                max_conversations=10,
+                filters=("Focused",),
+                min_delay_s=5.0,
+                max_delay_s=8.0,
+                max_scroll_attempts=0,
+                max_stagnant_scrolls_per_filter=1,
+                wander_probability=0.0,
+                skip_known_threads=True,
+                seen_streak_limit=2,
+            ),
+            sleep_fn=_conv_sleep,
+            monotonic_fn=lambda: conv_clock[0],
+            rng=random.Random(1),
+        )
+        conv_summary = conv_walker.sync_uncaptured(log=lambda _: None)
+        self.assertEqual(conv_summary.captured_count, 0)
+        self.assertEqual(conv_summary.skipped_count, 2)
+        self.assertFalse(any(dt >= 4.0 for dt in conv_sleeps), f"Unexpected dwell sleep on skip: {conv_sleeps}")
+
+        # 2) LinkedInNotificationWalker.run: already_known_dest -> 0 post_dwell and 0 min_delay..max_delay sleeps
+        notif_item = NotificationItem(
+            index=0,
+            title="Alice mentioned you in a post 5m",
+            rect=ScreenRect(500, 340, 1080, 440),
+            target_rect=ScreenRect(520, 350, 1050, 430),
+            is_unread=True,
+            raw_name="Alice mentioned you in a post 5m",
+            is_mention_hint=True,
+        )
+        notif_list_rect = ScreenRect(500, 300, 1100, 1000)
+
+        class _NotifSkipUI:
+            def __init__(self) -> None:
+                self.url = "https://www.linkedin.com/notifications/"
+
+            def focus_chrome_window(self) -> str:
+                return "Notifications | LinkedIn - Google Chrome"
+
+            def inspect_notifications(self, *, require_linkedin_host: bool = True) -> NotificationSnapshot:
+                return NotificationSnapshot(
+                    window_title="Notifications | LinkedIn - Google Chrome",
+                    items=(notif_item,) if is_linkedin_notifications_url(self.url) else (),
+                    list_rect=notif_list_rect if is_linkedin_notifications_url(self.url) else None,
+                    page_url=self.url,
+                    page_kind=classify_linkedin_page(self.url),
+                )
+
+            def inspect_post_expansions(self) -> PostExpansionSnapshot:
+                return PostExpansionSnapshot(
+                    window_title="Feed | LinkedIn - Google Chrome",
+                    expand_buttons=(),
+                    page_url=self.url,
+                    page_kind=classify_linkedin_page(self.url),
+                    content_rect=ScreenRect(550, 260, 1150, 950),
+                )
+
+        notif_ui = _NotifSkipUI()
+
+        class _NotifSkipInput(_FakeInput):
+            def press_hotkey(self, chord: str) -> None:
+                super().press_hotkey(chord)
+                if chord == "alt+left":
+                    notif_ui.url = "https://www.linkedin.com/notifications/"
+
+            def click_left(self, hold_min_s: float = 0.055, hold_max_s: float = 0.125) -> None:
+                super().click_left(hold_min_s, hold_max_s)
+                if is_linkedin_notifications_url(notif_ui.url):
+                    notif_ui.url = "https://www.linkedin.com/feed/update/urn:li:activity:7777777/"
+
+        class _NotifSkipReceiver:
+            def get_latest_capture(self):
+                return None
+
+            def get_known_captures(self, project=None) -> KnownCaptures:
+                return KnownCaptures(
+                    thread_ids=frozenset(),
+                    titles=frozenset(),
+                    activity_urns=frozenset({"urn:li:activity:7777777"}),
+                )
+
+        notif_sleeps: list[float] = []
+        notif_clock = [0.0]
+
+        def _notif_sleep(dt: float) -> None:
+            notif_sleeps.append(dt)
+            notif_clock[0] += max(dt, 0.01)
+
+        notif_walker = LinkedInNotificationWalker(
+            ui=notif_ui,
+            input_backend=_NotifSkipInput(),
+            receiver=_NotifSkipReceiver(),
+            checkpoint_store=InMemoryCheckpointStore(),
+            config=NotificationWalkConfig(
+                max_notifications=5,
+                max_scrolls=0,
+                min_delay_s=4.0,
+                max_delay_s=6.0,
+                post_dwell_min_s=2.0,
+                post_dwell_max_s=3.5,
+                wander_probability=0.0,
+                capture_enabled=False,
+                skip_known=True,
+                seen_streak_limit=5,
+            ),
+            sleep_fn=_notif_sleep,
+            monotonic_fn=lambda: notif_clock[0],
+            rng=random.Random(2),
+        )
+        notif_summary = notif_walker.run(log=lambda _: None)
+        self.assertEqual(notif_summary.visited_count, 0)
+        self.assertEqual(notif_summary.skipped_known_count, 1)
+        self.assertFalse(any(dt >= 2.0 for dt in notif_sleeps), f"Unexpected dwell sleep on skip: {notif_sleeps}")
+
 
 if __name__ == "__main__":
     unittest.main()

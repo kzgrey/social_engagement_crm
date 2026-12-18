@@ -21,6 +21,9 @@ if ($env:PYTHONPATH) {
   $env:PYTHONPATH = $Joined
 }
 
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8:replace'
+
 $pySource = Resolve-RepoPython
 & $pySource -m kass_collector_automation.cli --sync-uncaptured @CliArgs
 exit $LASTEXITCODE

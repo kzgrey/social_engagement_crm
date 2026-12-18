@@ -589,10 +589,9 @@ class LinkedInNotificationWalker:
                         capture_scope=dest_receipt.capture_scope if dest_receipt else None,
                     )
                 )
-
-            post_dwell = self.rng.uniform(self.config.post_dwell_min_s, self.config.post_dwell_max_s)
-            if post_dwell > 0:
-                self.sleep(post_dwell)
+                post_dwell = self.rng.uniform(self.config.post_dwell_min_s, self.config.post_dwell_max_s)
+                if post_dwell > 0:
+                    self.sleep(post_dwell)
 
             snap = self._navigate_back_to_notifications(log=log)
             if snap.safety_stop_reason:
@@ -601,20 +600,23 @@ class LinkedInNotificationWalker:
                 break
             snap = self._apply_filter_if_requested(snap, log=log)
 
-            if already_known_dest and self.config.seen_streak_limit > 0 and known_streak >= self.config.seen_streak_limit:
-                stopped_reason = "seen_streak_limit"
-                log(
-                    f"Stopping notifications walk after {known_streak} consecutive known notifications."
-                )
-                break
+            if already_known_dest:
+                if self.config.seen_streak_limit > 0 and known_streak >= self.config.seen_streak_limit:
+                    stopped_reason = "seen_streak_limit"
+                    log(
+                        f"Stopping notifications walk after {known_streak} consecutive known notifications."
+                    )
+                    break
+                continue
 
             if len(visited_records) >= self.config.max_notifications:
                 stopped_reason = "max_notifications_reached"
                 break
 
             dwell = self.rng.uniform(self.config.min_delay_s, self.config.max_delay_s)
-            log(f"  Waiting {dwell:.1f}s before next notification...")
-            self.sleep(dwell)
+            if dwell > 0:
+                log(f"  Waiting {dwell:.1f}s before next notification...")
+                self.sleep(dwell)
 
         return NotificationWalkSummary(
             visited_count=len(visited_records),

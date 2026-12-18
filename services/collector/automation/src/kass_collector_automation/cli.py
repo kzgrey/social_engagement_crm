@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 from kass_contracts import load_repo_env
-from kass_collector_automation.checkpoint import JsonFileCheckpointStore
+from kass_collector_automation.checkpoint import JsonFileCheckpointStore, ensure_utf8_stdio
 from kass_collector_automation.linkedin_walker import (
     DEFAULT_LINKEDIN_FILTERS,
     LinkedInConversationWalker,
@@ -26,6 +26,7 @@ DEFAULT_CHECKPOINT_FILE = (
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
     load_repo_env()
     parser = argparse.ArgumentParser(
         description=(

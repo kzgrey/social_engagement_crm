@@ -3,10 +3,22 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import sys
 from typing import Callable, Protocol
 
 from kass_canonical import SyncCheckpoint
 from kass_contracts import RawCapture
+
+
+def ensure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 (errors='replace') so emojis never crash on Windows cp1252."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 
 class CheckpointStore(Protocol):
