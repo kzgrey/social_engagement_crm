@@ -2716,6 +2716,168 @@ class CollectorAutomationTestCase(unittest.TestCase):
         )
         self.assertIsNone(saved)
 
+    def test_uia_expand_clicks_strictly_on_more_clear_of_preceding_link(self) -> None:
+        from kass_collector_automation.mouse import pick_safe_target_point
+
+        class _Rect:
+            def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _Node:
+            def __init__(self, *, name="", control_type="PaneControl", rect=None, value="", automation_id="", offscreen=False, children=None):
+                self.ClassName = "Chrome_WidgetWin_1" if control_type == "WindowControl" else "Pane"
+                self.Name = name
+                self.ControlTypeName = control_type
+                self.BoundingRectangle = rect
+                self._value = value
+                self.AutomationId = automation_id
+                self.AriaProperties = ""
+                self.IsOffscreen = offscreen
+                self._children = list(children or [])
+
+            def GetChildren(self):
+                return list(self._children)
+
+            def GetValuePattern(self):
+                if not self._value:
+                    return None
+
+                class _VP:
+                    Value = self._value
+
+                return _VP()
+
+        omnibox = _Node(
+            name="Address bar",
+            control_type="EditControl",
+            rect=_Rect(100, 40, 1200, 75),
+            automation_id="OmniboxViewViews",
+            value="https://www.linkedin.com/feed/update/urn:li:activity:999/",
+        )
+
+        # Case 1: Link ends immediately before a compound ButtonControl("… more") whose inner child is " more"
+        link1 = _Node(
+            name="https://lnkd.in/abc",
+            control_type="HyperlinkControl",
+            rect=_Rect(2402, 420, 2690, 448),
+        )
+        compound_more_btn = _Node(
+            name="… more",
+            control_type="ButtonControl",
+            rect=_Rect(2688, 420, 2768, 448),
+            children=[
+                _Node(name="…", control_type="TextControl", rect=_Rect(2688, 420, 2714, 448)),
+                _Node(name=" more", control_type="TextControl", rect=_Rect(2714, 420, 2768, 448)),
+            ],
+        )
+
+        # Case 2: Link ends immediately before an inline TextControl("… more") with no separate inner "more" child
+        link2 = _Node(
+            name="Zack Kass",
+            control_type="HyperlinkControl",
+            rect=_Rect(2402, 620, 2560, 648),
+        )
+        inline_text_more = _Node(
+            name="… more",
+            control_type="TextControl",
+            rect=_Rect(2558, 620, 2648, 648),
+        )
+
+        doc = _Node(
+            name="Feed | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(1922, 131, 3839, 2087),
+            children=[link1, compound_more_btn, link2, inline_text_more],
+        )
+        win = _Node(
+            name="Feed | LinkedIn - Google Chrome",
+            control_type="WindowControl",
+            rect=_Rect(1911, 0, 3849, 2097),
+            children=[omnibox, doc],
+        )
+
+        class _FakeAuto1:
+            def GetRootControl(self):
+                return _Node(children=[win])
+
+        snap1 = WindowsChromeMessagingUIA(_auto=_FakeAuto1()).inspect_post_expansions()
+        self.assertEqual(len(snap1.expand_buttons), 2)
+        rng = random.Random(7)
+        for _ in range(20):
+            x1, _y1 = pick_safe_target_point(snap1.expand_buttons[0].rect, rng=rng)
+            # Strictly inside " more" (2714..2768) and well clear of link1 (<=2690) and "…" (<=2714)
+            self.assertGreaterEqual(x1, 2714)
+            self.assertLessEqual(x1, 2768)
+
+            x2, _y2 = pick_safe_target_point(snap1.expand_buttons[1].rect, rng=rng)
+            # Strictly past link2 (<=2560) and past the ellipsis prefix (~2594+), on top of "more"
+            self.assertGreater(x2, 2594)
+            self.assertLessEqual(x2, 2648)
+
+        # Case 3: Clamped SDUI post where a link sits right before the aria-hidden "…" node
+        link3 = _Node(
+            name="https://example.org/report",
+            control_type="HyperlinkControl",
+            rect=_Rect(2402, 702, 2704, 729),
+        )
+        ellipsis_anchor = _Node(
+            name="…",
+            control_type="TextControl",
+            rect=_Rect(2702, 702, 2722, 729),
+        )
+        visible_text = _Node(
+            name="Read more in",
+            control_type="TextControl",
+            rect=_Rect(2402, 671, 3180, 701),
+        )
+        overflow_text = _Node(
+            name="Rest of post after more",
+            control_type="TextControl",
+            rect=_Rect(2402, 760, 3150, 820),
+            offscreen=True,
+        )
+        clamped_body = _Node(
+            name="",
+            control_type="GroupControl",
+            rect=_Rect(2402, 670, 3192, 731),
+            children=[visible_text, link3, ellipsis_anchor, overflow_text],
+        )
+        post_item = _Node(
+            name="Feed postAlice",
+            control_type="ListItemControl",
+            rect=_Rect(2383, 563, 3211, 1842),
+            children=[clamped_body],
+        )
+        primary = _Node(
+            name="Primary content",
+            control_type="GroupControl",
+            rect=_Rect(2383, 245, 3211, 2087),
+            children=[post_item],
+        )
+        doc2 = _Node(
+            name="Feed | LinkedIn",
+            control_type="DocumentControl",
+            rect=_Rect(1922, 131, 3839, 2087),
+            children=[primary],
+        )
+        win2 = _Node(
+            name="Feed | LinkedIn - Google Chrome",
+            control_type="WindowControl",
+            rect=_Rect(1911, 0, 3849, 2097),
+            children=[omnibox, doc2],
+        )
+
+        class _FakeAuto2:
+            def GetRootControl(self):
+                return _Node(children=[win2])
+
+        snap2 = WindowsChromeMessagingUIA(_auto=_FakeAuto2()).inspect_post_expansions()
+        self.assertEqual(len(snap2.expand_buttons), 1)
+        for _ in range(20):
+            x3, _y3 = pick_safe_target_point(snap2.expand_buttons[0].rect, rng=rng)
+            self.assertGreater(x3, 2722)  # Strictly right of both link3 (..2704) and ellipsis (..2722)
+            self.assertLessEqual(x3, 2782)
+
 
 if __name__ == "__main__":
     unittest.main()

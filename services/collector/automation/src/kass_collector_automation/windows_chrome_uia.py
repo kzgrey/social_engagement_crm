@@ -493,6 +493,75 @@ def _iter_controls(
             queue.append((child, depth + 1))
 
 
+_LEADING_ELLIPSIS_MORE_RE = re.compile(
+    r"^[\u2026.\s]+(?:see\s+)?more\b",
+    re.IGNORECASE,
+)
+
+
+def _refine_expand_rect_to_more(
+    rect: ScreenRect,
+    *,
+    name: str,
+    viewport: Optional[ScreenRect],
+    non_expand_links: list[ScreenRect],
+    prefer_exact_rect: bool = False,
+) -> Optional[ScreenRect]:
+    """Narrow an inline expand rect so OS clicks land strictly on 'more', clear of preceding links."""
+    left = rect.left
+    top = rect.top
+    right = rect.right
+    bottom = rect.bottom
+    if viewport is not None:
+        left = max(left, viewport.left + 2)
+        right = min(right, viewport.right - 2)
+    width = right - left
+    height = bottom - top
+    if width < 14 or height < 10:
+        return None
+
+    # For controls like '… more' or '...more', skip the leading ellipsis so we click on 'more'.
+    if not prefer_exact_rect and _LEADING_ELLIPSIS_MORE_RE.match(name) and width >= 38:
+        shift = min(max(8, int(width * 0.40)), max(8, width - 26))
+        left = min(right - 24, left + shift)
+
+    # Never overlap the right edge of an immediately preceding HyperlinkControl on the same line.
+    for lr in non_expand_links:
+        if lr.bottom <= top + 2 or lr.top >= bottom - 2:
+            continue
+        if lr.left < right and lr.right >= left - 2 and lr.right <= right - 18:
+            left = max(left, lr.right + 4)
+
+    if right - left < 14:
+        return None
+    return ScreenRect(left=left, top=top, right=right, bottom=bottom)
+
+
+def _find_inner_more_text_rect(ctrl: Any, *, viewport: Optional[ScreenRect]) -> Optional[ScreenRect]:
+    """Return the exact bounding rect of an inner 'more' TextControl inside a compound button."""
+    for child in _iter_controls(ctrl, max_nodes=12):
+        if child is ctrl:
+            continue
+        if _safe_control_type(child) != "TextControl" or _safe_is_offscreen(child):
+            continue
+        cname = " ".join(_safe_name(child).split()).strip().lower()
+        if cname not in {"more", "see more"}:
+            continue
+        crect = _safe_rect(child)
+        if crect is None or crect.width < 14 or crect.height < 10:
+            continue
+        if viewport is not None:
+            left = max(crect.left, viewport.left + 2)
+            right = min(crect.right, viewport.right - 2)
+            top = max(crect.top, viewport.top + 2)
+            bottom = min(crect.bottom, viewport.bottom - 2)
+            if right - left >= 14 and bottom - top >= 10:
+                return ScreenRect(left=left, top=top, right=right, bottom=bottom)
+        else:
+            return crect
+    return None
+
+
 class WindowsChromeMessagingUIA:
     """Reads live Google Chrome LinkedIn Messaging layout using Windows UI Automation."""
 
@@ -1484,6 +1553,7 @@ class WindowsChromeMessagingUIA:
             has_hidden_overflow = False
             last_visible_text_idx = -1
             narrow_anchors: list[tuple[int, ScreenRect]] = []
+            more_text_nodes: list[tuple[int, ScreenRect]] = []
             visible_links: list[ScreenRect] = []
 
             for idx, desc in enumerate(_iter_controls(grp, max_nodes=180)):
@@ -1503,8 +1573,12 @@ class WindowsChromeMessagingUIA:
                     continue
 
                 if not d_off and dtype == "TextControl":
-                    stripped = d_name.strip()
-                    if stripped and not re.match(r"^[\u2026.\s]+$", stripped):
+                    stripped = " ".join(d_name.split()).strip()
+                    if stripped.lower() in {"more", "see more"} and (
+                        d_rect.top >= clipped.bottom - 44 and d_rect.bottom <= clipped.bottom + 8
+                    ):
+                        more_text_nodes.append((idx, d_rect))
+                    elif stripped and not re.match(r"^[\u2026.\s]+$", stripped):
                         if d_rect.top < clipped.bottom + 8 and d_rect.bottom > clipped.top - 4:
                             has_visible_text = True
                             last_visible_text_idx = idx
@@ -1520,38 +1594,67 @@ class WindowsChromeMessagingUIA:
             if not (has_visible_text and has_hidden_overflow):
                 continue
 
-            after_text_anchors = [
-                a_rect for a_idx, a_rect in narrow_anchors if a_idx > last_visible_text_idx
-            ]
-            chosen_anchor = (
-                after_text_anchors[-1]
-                if after_text_anchors
-                else (narrow_anchors[-1][1] if narrow_anchors else None)
-            )
-            if chosen_anchor is not None:
-                t_left = max(clipped.left + 4, chosen_anchor.left)
-                t_right = min(clipped.right - 6, max(chosen_anchor.right + 56, t_left + 70))
-                t_top = max(clipped.top + 2, chosen_anchor.top + 1)
-                t_bottom = min(clipped.bottom - 1, chosen_anchor.bottom - 1)
-                if t_right - t_left >= 20 and t_bottom - t_top >= 12:
-                    target = ScreenRect(left=t_left, top=t_top, right=t_right, bottom=t_bottom)
-                else:
-                    target = None
-            else:
-                # Fallback to bottom-right of clamped text block when no ellipsis node is exposed
-                fb_left = max(clipped.left + 20, clipped.right - 105)
-                fb_top = max(clipped.top + 4, clipped.bottom - 30)
-                fb = ScreenRect(left=fb_left, top=fb_top, right=clipped.right - 8, bottom=clipped.bottom - 2)
-                overlaps_link = any(
-                    not (
-                        fb.right <= lr.left
-                        or fb.left >= lr.right
-                        or fb.bottom <= lr.top
-                        or fb.top >= lr.bottom
-                    )
-                    for lr in visible_links
+            target: Optional[ScreenRect] = None
+            if more_text_nodes:
+                mt_rect = more_text_nodes[-1][1]
+                target = _refine_expand_rect_to_more(
+                    ScreenRect(
+                        left=max(clipped.left + 4, mt_rect.left),
+                        top=max(clipped.top + 2, mt_rect.top + 1),
+                        right=min(clipped.right - 6, mt_rect.right),
+                        bottom=min(clipped.bottom - 1, mt_rect.bottom - 1),
+                    ),
+                    name="more",
+                    viewport=viewport,
+                    non_expand_links=visible_links,
+                    prefer_exact_rect=True,
                 )
-                target = None if overlaps_link else fb
+
+            if target is None:
+                after_text_anchors = [
+                    a_rect for a_idx, a_rect in narrow_anchors if a_idx > last_visible_text_idx
+                ]
+                chosen_anchor = (
+                    after_text_anchors[-1]
+                    if after_text_anchors
+                    else (narrow_anchors[-1][1] if narrow_anchors else None)
+                )
+                if chosen_anchor is not None:
+                    # Target strictly the 'more' word to the right of the '…' node, never '…' or a preceding link.
+                    t_left = max(clipped.left + 4, chosen_anchor.right + 2)
+                    t_right = min(clipped.right - 6, max(chosen_anchor.right + 60, t_left + 48))
+                    t_top = max(clipped.top + 2, chosen_anchor.top + 1)
+                    t_bottom = min(clipped.bottom - 1, chosen_anchor.bottom - 1)
+                    if t_right - t_left >= 14 and t_bottom - t_top >= 10:
+                        target = _refine_expand_rect_to_more(
+                            ScreenRect(left=t_left, top=t_top, right=t_right, bottom=t_bottom),
+                            name="more",
+                            viewport=viewport,
+                            non_expand_links=visible_links,
+                            prefer_exact_rect=True,
+                        )
+                else:
+                    # Fallback to bottom-right of clamped text block when no ellipsis/more node is exposed
+                    fb_left = max(clipped.left + 20, clipped.right - 105)
+                    fb_top = max(clipped.top + 4, clipped.bottom - 30)
+                    fb = ScreenRect(left=fb_left, top=fb_top, right=clipped.right - 8, bottom=clipped.bottom - 2)
+                    refined_fb = _refine_expand_rect_to_more(
+                        fb,
+                        name="more",
+                        viewport=viewport,
+                        non_expand_links=visible_links,
+                        prefer_exact_rect=True,
+                    )
+                    overlaps_link = refined_fb is None or any(
+                        not (
+                            refined_fb.right <= lr.left
+                            or refined_fb.left >= lr.right
+                            or refined_fb.bottom <= lr.top
+                            or refined_fb.top >= lr.bottom
+                        )
+                        for lr in visible_links
+                    )
+                    target = None if overlaps_link else refined_fb
 
             if target is not None and not any(
                 abs(target.top - p.top) <= 10 and abs(target.left - p.left) <= 16 for p in seen_rects
@@ -1583,7 +1686,8 @@ class WindowsChromeMessagingUIA:
         scan_limit = max(self.max_walk_nodes, 20000)
 
         if safety_stop_reason is None:
-            fallback_text_candidates: list[ExpandButton] = []
+            raw_candidates: list[tuple[str, str, ScreenRect, bool]] = []
+            non_expand_links: list[ScreenRect] = []
             for ctrl in _iter_controls(search_root, max_nodes=scan_limit):
                 ctype = _safe_control_type(ctrl)
                 if ctype not in {"ButtonControl", "HyperlinkControl", "TextControl"}:
@@ -1592,26 +1696,56 @@ class WindowsChromeMessagingUIA:
                 if not raw_name and ctype in {"ButtonControl", "HyperlinkControl"}:
                     raw_name = _collect_control_text(ctrl, max_nodes=8)
                 normalized_name = " ".join(raw_name.split())
-                if not normalized_name or _POST_EXPAND_EXCLUDE_RE.search(normalized_name):
-                    continue
-                if not _POST_EXPAND_RE.match(normalized_name):
-                    continue
                 raw_rect = _safe_rect(ctrl)
-                if raw_rect is None or raw_rect.width < 16 or raw_rect.height < 12:
+                if raw_rect is None or raw_rect.width <= 0 or raw_rect.height <= 0:
+                    continue
+
+                is_expand = bool(
+                    normalized_name
+                    and not _POST_EXPAND_EXCLUDE_RE.search(normalized_name)
+                    and _POST_EXPAND_RE.match(normalized_name)
+                )
+                if ctype == "HyperlinkControl" and not is_expand:
+                    if not _safe_is_offscreen(ctrl):
+                        clipped_link = self._clip_filter_rect(ctrl, raw_rect, viewport)
+                        if clipped_link is not None and clipped_link.top >= min_top:
+                            non_expand_links.append(clipped_link)
+                    continue
+
+                if not is_expand:
+                    continue
+                if raw_rect.width < 16 or raw_rect.height < 12:
                     continue
                 clipped = self._clip_filter_rect(ctrl, raw_rect, viewport)
                 if clipped is None or clipped.top < min_top:
                     continue
-                btn = ExpandButton(name=normalized_name, rect=clipped)
+                inner_more = _find_inner_more_text_rect(ctrl, viewport=viewport)
+                target_rect = inner_more if inner_more is not None else clipped
+                raw_candidates.append(
+                    (ctype, normalized_name, target_rect, inner_more is not None)
+                )
+
+            fallback_text_candidates: list[ExpandButton] = []
+            for ctype, normalized_name, target_rect, prefer_exact in raw_candidates:
+                refined = _refine_expand_rect_to_more(
+                    target_rect,
+                    name=normalized_name,
+                    viewport=viewport,
+                    non_expand_links=non_expand_links,
+                    prefer_exact_rect=prefer_exact,
+                )
+                if refined is None:
+                    continue
+                btn = ExpandButton(name=normalized_name, rect=refined)
                 if ctype == "TextControl":
                     fallback_text_candidates.append(btn)
                     continue
                 if any(
-                    abs(clipped.top - prev.top) <= 6 and abs(clipped.left - prev.left) <= 6
+                    abs(refined.top - prev.top) <= 6 and abs(refined.left - prev.left) <= 6
                     for prev in seen_rects
                 ):
                     continue
-                seen_rects.append(clipped)
+                seen_rects.append(refined)
                 expand_buttons.append(btn)
 
             for btn in fallback_text_candidates:
