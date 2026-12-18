@@ -478,9 +478,21 @@ class TestMondayM0AndM2(unittest.TestCase):
             self.assertFalse(any("create_group(" in q for q in new_queries))
             self.assertFalse(any("create_column(" in q for q in new_queries))
 
-            # Verify inspect-monday CLI --validate-config succeeds
+            # Verify inspect-monday CLI --validate-config succeeds with --config-file and via MONDAY_CONFIG_FILE
             stdout = io.StringIO()
             with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "MONDAY_PEOPLE_BOARD_ID": "",
+                        "MONDAY_CONVERSATIONS_BOARD_ID": "",
+                        "MONDAY_POSTS_BOARD_ID": "",
+                        "MONDAY_NOTIFICATIONS_BOARD_ID": "",
+                        "MONDAY_CONFIG_FILE": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch("kass_publisher.destinations.monday.cli.load_repo_env"),
                 mock.patch(
                     "kass_publisher.destinations.monday.cli.MondayReadOnlyClient",
                     return_value=MondayReadOnlyClient(
@@ -495,6 +507,38 @@ class TestMondayM0AndM2(unittest.TestCase):
             self.assertEqual(rc, 0)
             parsed_cli = json.loads(stdout.getvalue())
             self.assertTrue(parsed_cli["ok"])
+
+            stdout_env = io.StringIO()
+            def _fake_load_repo_env() -> None:
+                os.environ["MONDAY_CONFIG_FILE"] = str(cfg_path)
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "MONDAY_PEOPLE_BOARD_ID": "",
+                        "MONDAY_CONVERSATIONS_BOARD_ID": "",
+                        "MONDAY_POSTS_BOARD_ID": "",
+                        "MONDAY_NOTIFICATIONS_BOARD_ID": "",
+                        "MONDAY_CONFIG_FILE": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch(
+                    "kass_publisher.destinations.monday.cli.load_repo_env",
+                    side_effect=_fake_load_repo_env,
+                ),
+                mock.patch(
+                    "kass_publisher.destinations.monday.cli.MondayReadOnlyClient",
+                    return_value=MondayReadOnlyClient(
+                        api_token="tok-test", transport_fn=server.transport
+                    ),
+                ),
+                mock.patch("sys.stdout", stdout_env),
+            ):
+                rc_env = monday_inspect_cli_main(["--validate-config", "--json"])
+            self.assertEqual(rc_env, 0)
+            self.assertTrue(json.loads(stdout_env.getvalue())["ok"])
 
     def test_m0_validate_config_detects_missing_column(self) -> None:
         server = _StatefulMondayServer()

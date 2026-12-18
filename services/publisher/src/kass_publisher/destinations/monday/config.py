@@ -61,6 +61,20 @@ def resolve_publish_project_id(
     return raw
 
 
+def resolve_config_file_path(raw_path: Optional[str | Path]) -> Optional[Path]:
+    """Resolve an optional Monday board-mapping JSON path relative to CWD or repo root."""
+    text = str(raw_path or "").strip()
+    if not text:
+        return None
+    candidate = Path(text)
+    if candidate.is_file() or candidate.is_absolute():
+        return candidate
+    repo_candidate = find_repo_root() / candidate
+    if repo_candidate.is_file():
+        return repo_candidate
+    return candidate
+
+
 @dataclass(frozen=True)
 class MondayBoardMapping:
     board_id: str = ""
@@ -111,10 +125,11 @@ class MondayPublisherConfig:
         config_path: Optional[Path] = None,
     ) -> MondayPublisherConfig:
         resolved_project = resolve_publish_project_id(project_id)
-        cfg_file_raw = str(config_path) if config_path else os.environ.get("MONDAY_CONFIG_FILE", "").strip()
+        cfg_file = resolve_config_file_path(
+            config_path if config_path else os.environ.get("MONDAY_CONFIG_FILE", "")
+        )
         raw_json: dict[str, Any] = {}
-        if cfg_file_raw:
-            cfg_file = Path(cfg_file_raw)
+        if cfg_file is not None:
             if not cfg_file.is_file():
                 raise ValueError(f"MONDAY_CONFIG_FILE not found: {cfg_file}")
             loaded = json.loads(cfg_file.read_text(encoding="utf-8"))

@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from kass_contracts import load_repo_env
 from kass_publisher.destinations.monday.client import (
     DEFAULT_MONDAY_API_VERSION,
     MondayApiError,
@@ -19,6 +20,7 @@ from kass_publisher.destinations.monday.client import (
 from kass_publisher.destinations.monday.config import (
     MondayBoardMapping,
     MondayPublisherConfig,
+    resolve_config_file_path,
 )
 from kass_publisher.destinations.monday.provision import validate_workspace_config
 
@@ -112,6 +114,7 @@ def _format_board_detail(board: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_repo_env()
     parser = argparse.ArgumentParser(
         description="Read-only Monday.com GraphQL inspector to sanity-check credentials and list boards/schemas."
     )
@@ -186,10 +189,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         client = MondayReadOnlyClient(api_token=token, api_version=api_version)
         if args.validate_config:
-            cfg_path = Path(args.config_file) if args.config_file.strip() else None
+            cfg_path = resolve_config_file_path(args.config_file)
             try:
                 cfg = MondayPublisherConfig.from_env(config_path=cfg_path)
-            except ValueError:
+            except ValueError as exc:
+                if cfg_path is not None and not cfg_path.is_file():
+                    raise ValueError(f"MONDAY_CONFIG_FILE not found: {cfg_path}") from exc
                 # Allow validating board schema even when project binding isn't set during read-only inspection
                 raw_json: dict[str, Any] = {}
                 if cfg_path and cfg_path.is_file():
