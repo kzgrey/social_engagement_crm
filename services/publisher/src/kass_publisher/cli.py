@@ -26,6 +26,7 @@ from kass_publisher.destinations.monday.provision import (
     validate_workspace_config,
 )
 from kass_publisher.destinations.monday.write_client import MondayWriteClient
+from kass_publisher.notification_publisher import NotificationMentionPublisher
 from kass_publisher.people_publisher import (
     MondaySingleBoardAdapter,
     PeoplePublisher,
@@ -33,6 +34,7 @@ from kass_publisher.people_publisher import (
     build_monday_column_values,
     execute_board_sync,
 )
+from kass_publisher.post_publisher import PostPublisher
 from kass_publisher.postgres_repository import PostgresPublishingRepository, PublishEntityPayload
 
 
@@ -41,7 +43,9 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "ConversationPublisher",
     "MondaySingleBoardAdapter",
+    "NotificationMentionPublisher",
     "PeoplePublisher",
+    "PostPublisher",
     "_normalize_http_url",
     "build_monday_column_values",
     "main",
@@ -317,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
 
     config_path = resolve_config_file_path(args.config_file)
     loaded_cfg: Optional[MondayPublisherConfig] = None
-    if config_path or args.validate_config or args.stage in ("people", "conversations"):
+    if not args.provision_workspace or args.stage != "all":
         try:
             loaded_cfg = MondayPublisherConfig.from_env(
                 project_id=project_id,
@@ -338,18 +342,39 @@ def main(argv: list[str] | None = None) -> int:
     has_conversations_mapping = bool(
         loaded_cfg and loaded_cfg.conversations.board_id and args.stage == "conversations"
     )
+    has_posts_mapping = bool(loaded_cfg and loaded_cfg.posts.board_id and args.stage == "posts")
+    has_notifications_mapping = bool(
+        loaded_cfg and loaded_cfg.notifications.board_id and args.stage == "notifications"
+    )
+    has_all_mapping = bool(
+        loaded_cfg
+        and args.stage == "all"
+        and not args.provision_workspace
+        and any(
+            m.board_id
+            for m in (
+                loaded_cfg.people,
+                loaded_cfg.conversations,
+                loaded_cfg.posts,
+                loaded_cfg.notifications,
+            )
+        )
+    )
     if (
         not args.provision_workspace
         and not args.provision_people_board
         and not args.smoke_board_id.strip()
         and not has_people_mapping
         and not has_conversations_mapping
+        and not has_posts_mapping
+        and not has_notifications_mapping
+        and not has_all_mapping
     ):
         print(
             "Pass --dry-run to preview payloads, --provision-workspace to provision all 4 Content "
             "Workspace boards, --validate-config to verify mappings, --provision-people-board to "
             "create/reuse 'People & Organizations' and publish people, --config-file with --stage "
-            "people|conversations, or --smoke-board-id <BOARD_ID>.",
+            "people|conversations|posts|notifications|all, or --smoke-board-id <BOARD_ID>.",
             file=sys.stderr,
         )
         return 2
@@ -365,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
             destination_connection_id=args.connection_id,
             output_config_path=write_config_path,
         )
-        if args.stage not in ("people", "conversations"):
+        if args.stage not in ("people", "conversations", "posts", "notifications"):
             out: dict[str, Any] = {
                 "ok": True,
                 "provisionedWorkspace": True,
@@ -378,6 +403,77 @@ def main(argv: list[str] | None = None) -> int:
         loaded_cfg = workspace_cfg
 
     repo.ensure_schema()
+    eff_limit = max(0, args.limit)
+    eff_entity_id = args.entity_id.strip() or None
+
+    if has_all_mapping and not args.smoke_board_id.strip() and not args.provision_people_board:
+        assert loaded_cfg is not None
+        stages_out: dict[str, Any] = {}
+        people_map = loaded_cfg.people if loaded_cfg.people.board_id else None
+        posts_map = loaded_cfg.posts if loaded_cfg.posts.board_id else None
+        if people_map is not None:
+            stages_out["people"] = PeoplePublisher(
+                repo=repo,
+                client=client,
+                mapping=people_map,
+                destination_connection_id=args.connection_id,
+            ).sync(
+                limit=eff_limit,
+                entity_id=eff_entity_id,
+                force=args.force,
+                published_only=args.published_only,
+            )
+        if loaded_cfg.conversations.board_id:
+            stages_out["conversations"] = ConversationPublisher(
+                repo=repo,
+                client=client,
+                conversations_mapping=loaded_cfg.conversations,
+                people_mapping=people_map,
+                destination_connection_id=args.connection_id,
+            ).sync(
+                limit=eff_limit,
+                entity_id=eff_entity_id,
+                force=args.force,
+                published_only=args.published_only,
+            )
+        if posts_map is not None:
+            stages_out["posts"] = PostPublisher(
+                repo=repo,
+                client=client,
+                posts_mapping=posts_map,
+                people_mapping=people_map,
+                destination_connection_id=args.connection_id,
+            ).sync(
+                limit=eff_limit,
+                entity_id=eff_entity_id,
+                force=args.force,
+                published_only=args.published_only,
+            )
+        if loaded_cfg.notifications.board_id:
+            stages_out["notifications"] = NotificationMentionPublisher(
+                repo=repo,
+                client=client,
+                notifications_mapping=loaded_cfg.notifications,
+                people_mapping=people_map,
+                posts_mapping=posts_map,
+                destination_connection_id=args.connection_id,
+            ).sync(
+                limit=eff_limit,
+                entity_id=eff_entity_id,
+                force=args.force,
+                published_only=args.published_only,
+            )
+        all_ok = all(bool(s.get("ok")) for s in stages_out.values())
+        combined = {
+            "ok": all_ok,
+            "dryRun": False,
+            "destinationConnectionId": args.connection_id,
+            "stage": "all",
+            "stages": stages_out,
+        }
+        print(json.dumps(combined, indent=2, ensure_ascii=False))
+        return 0 if all_ok else 1
+
     board_mapping: Optional[MondayBoardMapping] = None
     target_board_id = args.smoke_board_id.strip()
     target_stage = args.stage if args.stage != "all" else "people"
@@ -404,8 +500,45 @@ def main(argv: list[str] | None = None) -> int:
             destination_connection_id=args.connection_id,
             group_id=args.smoke_group_id,
         ).sync(
-            limit=max(0, args.limit),
-            entity_id=args.entity_id.strip() or None,
+            limit=eff_limit,
+            entity_id=eff_entity_id,
+            force=args.force,
+            published_only=args.published_only,
+        )
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0 if summary["ok"] else 1
+    elif loaded_cfg is not None and args.stage == "posts" and loaded_cfg.posts.board_id:
+        summary = PostPublisher(
+            repo=repo,
+            client=client,
+            posts_mapping=loaded_cfg.posts,
+            people_mapping=loaded_cfg.people if loaded_cfg.people.board_id else None,
+            destination_connection_id=args.connection_id,
+            group_id=args.smoke_group_id,
+        ).sync(
+            limit=eff_limit,
+            entity_id=eff_entity_id,
+            force=args.force,
+            published_only=args.published_only,
+        )
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0 if summary["ok"] else 1
+    elif (
+        loaded_cfg is not None
+        and args.stage == "notifications"
+        and loaded_cfg.notifications.board_id
+    ):
+        summary = NotificationMentionPublisher(
+            repo=repo,
+            client=client,
+            notifications_mapping=loaded_cfg.notifications,
+            people_mapping=loaded_cfg.people if loaded_cfg.people.board_id else None,
+            posts_mapping=loaded_cfg.posts if loaded_cfg.posts.board_id else None,
+            destination_connection_id=args.connection_id,
+            group_id=args.smoke_group_id,
+        ).sync(
+            limit=eff_limit,
+            entity_id=eff_entity_id,
             force=args.force,
             published_only=args.published_only,
         )

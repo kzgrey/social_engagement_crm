@@ -94,7 +94,11 @@ def _normalize_http_url(raw_url: Any) -> Optional[str]:
     text = str(raw_url or "").strip()
     if not text or any(ch.isspace() for ch in text):
         return None
-    if text.startswith(("www.linkedin.com/", "linkedin.com/")):
+    if text.startswith(
+        ("/feed/", "/posts/", "/in/", "/company/", "/messaging/", "/notifications/")
+    ):
+        text = f"https://www.linkedin.com{text}"
+    elif text.startswith(("www.linkedin.com/", "linkedin.com/")):
         text = f"https://{text}"
     parsed = urlparse(text)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
@@ -465,3 +469,66 @@ class PeoplePublisher:
             force=force,
             started_at=started_at,
         )
+
+
+def lookup_person_or_org_external_id(
+    repo: PostgresPublishingRepository,
+    destination_connection_id: str,
+    entity_id: str,
+) -> Optional[str]:
+    for entity_type in ("Person", "OrganizationIdentity"):
+        ref = repo.get_reference(destination_connection_id, entity_type, entity_id)
+        if ref is not None and ref.destination_external_id:
+            return ref.destination_external_id
+    return None
+
+
+def ensure_people_refs_published(
+    *,
+    repo: PostgresPublishingRepository,
+    client: MondayWriteClient,
+    people_mapping: Optional[MondayBoardMapping],
+    destination_connection_id: str,
+    ref_ids: list[str],
+    caller_label: str = "sync",
+) -> dict[str, str]:
+    """Resolve canonical Person/OrganizationIdentity IDs to Monday item IDs, auto-publishing missing ones."""
+    unique_refs = list(
+        dict.fromkeys(str(r).strip() for r in ref_ids if str(r or "").strip())
+    )
+    if not unique_refs:
+        return {}
+
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+    for ref_id in unique_refs:
+        ext_id = lookup_person_or_org_external_id(repo, destination_connection_id, ref_id)
+        if ext_id:
+            resolved[ref_id] = ext_id
+        else:
+            missing.append(ref_id)
+
+    if missing and people_mapping is not None and people_mapping.board_id.strip():
+        logger.info(
+            "Auto-publishing %d unreferenced person/organization record(s) to People board %s before %s.",
+            len(missing),
+            people_mapping.board_id,
+            caller_label,
+        )
+        PeoplePublisher(
+            repo=repo,
+            client=client,
+            mapping=people_mapping,
+            destination_connection_id=destination_connection_id,
+        ).sync(limit=0, entity_ids=missing)
+        for ref_id in missing:
+            ext_id = lookup_person_or_org_external_id(repo, destination_connection_id, ref_id)
+            if ext_id:
+                resolved[ref_id] = ext_id
+    elif missing:
+        logger.warning(
+            "Cannot auto-publish %d missing person/organization record(s) before %s: People board mapping is not configured.",
+            len(missing),
+            caller_label,
+        )
+    return resolved

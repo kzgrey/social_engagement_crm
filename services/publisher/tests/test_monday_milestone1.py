@@ -263,11 +263,36 @@ class _FakeDatabase:
 
         if "FROM canonical.notifications n" in sql:
             project_id = params[0]
-            entity_id = params[1] if len(params) > 1 else None
+            allowed_ids = None
+            entity_id = None
+            if len(params) > 1:
+                if isinstance(params[1], list):
+                    allowed_ids = set(params[1])
+                else:
+                    entity_id = params[1]
             return [
                 r
                 for r in self.notification_rows
-                if r["project_id"] == project_id and (not entity_id or r["id"] == entity_id)
+                if r["project_id"] == project_id
+                and (not entity_id or r["id"] == entity_id)
+                and (allowed_ids is None or r["id"] in allowed_ids)
+            ]
+
+        if "FROM canonical.mentions AS mn" in sql:
+            project_id = params[0]
+            allowed_ids = None
+            entity_id = None
+            if len(params) > 1:
+                if isinstance(params[1], list):
+                    allowed_ids = set(params[1])
+                else:
+                    entity_id = params[1]
+            return [
+                r
+                for r in getattr(self, "standalone_mention_rows", [])
+                if r["project_id"] == project_id
+                and (not entity_id or r["id"] == entity_id)
+                and (allowed_ids is None or r["id"] in allowed_ids)
             ]
 
         raise AssertionError(f"Unexpected SQL in test stub: {sql}")

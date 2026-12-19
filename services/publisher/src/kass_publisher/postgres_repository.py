@@ -549,6 +549,7 @@ class PostgresPublishingRepository:
                     c.subject,
                     c.source_url,
                     MAX(CASE WHEN er.external_namespace = 'linkedin:thread' THEN er.external_id END) AS thread_external_id,
+                    MAX(CASE WHEN POSITION('urn:li:' IN er.external_id) = 1 THEN er.external_id END) AS post_external_urn,
                     c.revision,
                     c.updated_at,
                     COALESCE(ca.is_spam, FALSE) AS is_spam,
@@ -703,9 +704,19 @@ class PostgresPublishingRepository:
                         if post_msg
                         else None
                     )
-                    commenters = [
-                        ref for ref in part_entity_refs if ref and ref != author_ref
+                    comment_author_refs = [
+                        m.get("author_person_id") or m.get("author_identity_id")
+                        for m in msgs
+                        if m.get("type") == "comment"
+                        and (m.get("author_person_id") or m.get("author_identity_id"))
                     ]
+                    commenters = list(
+                        dict.fromkeys(
+                            ref
+                            for ref in [*part_entity_refs, *comment_author_refs]
+                            if ref and ref != author_ref
+                        )
+                    )
                     mentioned_refs = list(
                         dict.fromkeys(
                             [
@@ -716,6 +727,11 @@ class PostgresPublishingRepository:
                         )
                     )
                     group_hint = "Mentioned Posts" if mentioned_refs else "Other Captured Posts"
+                    post_url = (row.get("source_url") or "").strip() or None
+                    if not post_url and row.get("post_external_urn"):
+                        urn_txt = str(row["post_external_urn"]).strip()
+                        if urn_txt:
+                            post_url = f"https://www.linkedin.com/feed/update/{urn_txt}/"
                     fields: dict[str, Any] = {
                         "canonical_id": cid,
                         "post_author_ref": author_ref,
@@ -728,7 +744,7 @@ class PostgresPublishingRepository:
                         "is_spam": bool(row.get("is_spam")),
                         "action_owner": row.get("action_owner"),
                         "action_status": row.get("action_status"),
-                        "post_url": row.get("source_url"),
+                        "post_url": post_url,
                         "posted_at": _json_safe(post_msg.get("created_at") if post_msg else row.get("initial_contact")),
                         "comments_count": len([m for m in msgs if m["type"] == "comment"]),
                         "mentions_count": len(mentions_by_conv.get(cid, [])),
@@ -764,11 +780,23 @@ class PostgresPublishingRepository:
                         "thread_link": thread_url,
                     }
 
+                raw_subject = (row.get("subject") or "").strip()
+                if not raw_subject and entity_type == "FeedPost" and msgs:
+                    lead_msg = next(
+                        (m for m in msgs if m.get("type") in ("feed_post", "post")),
+                        msgs[0],
+                    )
+                    excerpt = " ".join(str(lead_msg.get("content") or "").split())[:80]
+                    author_lbl = str(lead_msg.get("author_name") or "").strip()
+                    if author_lbl and excerpt:
+                        raw_subject = f"{author_lbl}: {excerpt}"
+                    elif author_lbl or excerpt:
+                        raw_subject = author_lbl or excerpt
                 payloads.append(
                     PublishEntityPayload(
                         entity_type=entity_type,
                         entity_id=cid,
-                        item_name=row.get("subject") or cid,
+                        item_name=(raw_subject or cid)[:255],
                         group_hint=group_hint,
                         fields=fields,
                         updates=updates,
@@ -777,13 +805,22 @@ class PostgresPublishingRepository:
         return payloads
 
     def fetch_notification_snapshots(
-        self, *, limit: int = 25, entity_id: Optional[str] = None
+        self,
+        *,
+        limit: int = 25,
+        entity_id: Optional[str] = None,
+        entity_ids: Optional[list[str]] = None,
     ) -> list[PublishEntityPayload]:
         filters = ["n.project_id = %s"]
         params: list[Any] = [self.project_id]
         if entity_id:
             filters.append("n.id = %s")
             params.append(entity_id)
+        if entity_ids is not None:
+            if not entity_ids:
+                return []
+            filters.append("n.id = ANY(%s)")
+            params.append(list(entity_ids))
         limit_sql = f"LIMIT {max(1, int(limit))}" if limit > 0 else ""
 
         payloads: list[PublishEntityPayload] = []
@@ -794,34 +831,115 @@ class PostgresPublishingRepository:
                     n.id,
                     n.type,
                     n.summary,
+                    n.source_url,
                     n.target_url,
                     n.related_object_type,
                     n.related_object_id,
                     n.created_at,
                     n.read_at,
+                    n.recipient_identity_id,
+                    pi_rec.person_id AS recipient_person_id,
                     n.actor_identity_id,
                     pi_act.person_id AS actor_person_id,
-                    COALESCE(p_act.name, pi_act.display_name, pi_act.vanity_name) AS actor_name,
+                    COALESCE(p_act.name, pi_act.display_name, pi_act.vanity_name, post_author_lat.author_name) AS actor_name,
+                    COALESCE(c_direct.id, c_by_urn.id) AS resolved_related_conv_id,
+                    COALESCE(c_direct.conversation_type, c_by_urn.conversation_type) AS resolved_related_conv_type,
+                    post_author_lat.author_ref AS post_author_ref,
                     COALESCE(na.is_spam, FALSE) AS is_spam,
                     COALESCE(na.action_status, 'no_action') AS action_status,
                     ARRAY_REMOVE(ARRAY_AGG(DISTINCT ni.intent_id), NULL) AS intent_ids
                 FROM canonical.notifications n
+                LEFT JOIN canonical.platform_identities AS pi_rec ON pi_rec.id = n.recipient_identity_id
                 LEFT JOIN canonical.platform_identities pi_act ON pi_act.id = n.actor_identity_id
                 LEFT JOIN canonical.people p_act ON p_act.id = pi_act.person_id
+                LEFT JOIN canonical.conversations AS c_direct
+                  ON n.related_object_type = 'Conversation'
+                 AND c_direct.id = n.related_object_id
+                 AND c_direct.project_id = n.project_id
+                LEFT JOIN LATERAL (
+                    SELECT c_sub.id, c_sub.conversation_type
+                    FROM canonical.external_references AS er_post
+                    JOIN canonical.conversations AS c_sub
+                      ON c_sub.id = er_post.entity_id
+                     AND c_sub.project_id = er_post.project_id
+                    WHERE n.related_object_type = 'Conversation'
+                      AND c_direct.id IS NULL
+                      AND er_post.project_id = n.project_id
+                      AND er_post.entity_type = 'Conversation'
+                      AND er_post.external_id = n.related_object_id
+                    LIMIT 1
+                ) AS c_by_urn ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT
+                        COALESCE(pi_pm.person_id, pi_pm.id) AS author_ref,
+                        COALESCE(p_pm.name, pi_pm.display_name, pi_pm.vanity_name) AS author_name
+                    FROM canonical.messages AS post_msg
+                    LEFT JOIN canonical.platform_identities AS pi_pm ON pi_pm.id = post_msg.author_identity_id
+                    LEFT JOIN canonical.people AS p_pm ON p_pm.id = pi_pm.person_id
+                    WHERE post_msg.conversation_id = COALESCE(c_direct.id, c_by_urn.id)
+                      AND post_msg.project_id = n.project_id
+                      AND post_msg.type IN ('feed_post', 'post')
+                    ORDER BY post_msg.created_at ASC, post_msg.id ASC
+                    LIMIT 1
+                ) AS post_author_lat ON TRUE
                 LEFT JOIN enrichment.notification_assessments na ON na.notification_id = n.id
                 LEFT JOIN enrichment.notification_intents ni ON ni.notification_id = n.id
                 WHERE {" AND ".join(filters)}
                 GROUP BY
-                    n.id, n.type, n.summary, n.target_url, n.related_object_type, n.related_object_id,
-                    n.created_at, n.read_at, n.actor_identity_id, pi_act.person_id,
+                    n.id, n.type, n.summary, n.source_url, n.target_url,
+                    n.related_object_type, n.related_object_id,
+                    n.created_at, n.read_at, n.recipient_identity_id, pi_rec.person_id,
+                    n.actor_identity_id, pi_act.person_id,
                     p_act.name, pi_act.display_name, pi_act.vanity_name,
+                    c_direct.id, c_direct.conversation_type,
+                    c_by_urn.id, c_by_urn.conversation_type,
+                    post_author_lat.author_ref, post_author_lat.author_name,
                     na.is_spam, na.action_status
                 ORDER BY n.created_at DESC, n.id ASC
                 {limit_sql}
                 """,
                 params,
             )
-            for row in cur.fetchall():
+            notif_rows = cur.fetchall()
+            if not notif_rows:
+                return []
+
+            resolved_post_ids_by_notif: dict[str, Optional[str]] = {}
+            for row in notif_rows:
+                rel_conv_type = row.get("resolved_related_conv_type")
+                candidate_conv_id = row.get("resolved_related_conv_id")
+                if not candidate_conv_id and row.get("related_object_type") == "Conversation":
+                    raw_rel = str(row.get("related_object_id") or "").strip()
+                    if raw_rel and not raw_rel.startswith("urn:li:"):
+                        candidate_conv_id = raw_rel
+                if rel_conv_type and rel_conv_type != "feed_post":
+                    candidate_conv_id = None
+                resolved_post_ids_by_notif[row["id"]] = candidate_conv_id
+
+            linked_post_ids = list(
+                dict.fromkeys(pid for pid in resolved_post_ids_by_notif.values() if pid)
+            )
+            mentions_by_post: dict[str, list[str]] = {}
+            if linked_post_ids:
+                cur.execute(
+                    """
+                    SELECT m.conversation_id, mn.mentioned_identity_id, pi.person_id AS mentioned_person_id
+                    FROM canonical.mentions mn
+                    JOIN canonical.messages m ON m.id = mn.message_id
+                    LEFT JOIN canonical.platform_identities pi ON pi.id = mn.mentioned_identity_id
+                    WHERE m.conversation_id = ANY(%s)
+                      AND mn.project_id = %s
+                    """,
+                    (linked_post_ids, self.project_id),
+                )
+                for mnr in cur.fetchall():
+                    m_ref = mnr.get("mentioned_person_id") or mnr.get("mentioned_identity_id")
+                    if m_ref:
+                        bucket = mentions_by_post.setdefault(mnr["conversation_id"], [])
+                        if m_ref not in bucket:
+                            bucket.append(m_ref)
+
+            for row in notif_rows:
                 notif_type = row["type"]
                 if notif_type == "mention":
                     group_hint = "Read Mentions" if row.get("read_at") else "Unread Mentions"
@@ -830,8 +948,28 @@ class PostgresPublishingRepository:
                 else:
                     group_hint = "Other Notifications"
 
-                actor_ref = row.get("actor_person_id") or row.get("actor_identity_id")
-                summary_text = row.get("summary") or f"{row.get('actor_name') or 'Someone'} ({notif_type})"
+                actor_ref = (
+                    row.get("actor_person_id")
+                    or row.get("actor_identity_id")
+                    or row.get("post_author_ref")
+                )
+                source_post_id = resolved_post_ids_by_notif.get(row["id"])
+                mentioned_refs = list(mentions_by_post.get(source_post_id or "", []))
+                if not mentioned_refs and notif_type == "mention":
+                    rec_ref = row.get("recipient_person_id") or row.get("recipient_identity_id")
+                    if rec_ref:
+                        mentioned_refs = [rec_ref]
+
+                target_link = (row.get("target_url") or row.get("source_url") or "").strip() or None
+                if not target_link:
+                    raw_rel = str(row.get("related_object_id") or "").strip()
+                    if raw_rel.startswith("urn:li:"):
+                        target_link = f"https://www.linkedin.com/feed/update/{raw_rel}/"
+
+                summary_text = (
+                    (row.get("summary") or "").strip()
+                    or f"{row.get('actor_name') or 'Someone'} ({notif_type})"
+                )
                 payloads.append(
                     PublishEntityPayload(
                         entity_type="Notification",
@@ -843,17 +981,135 @@ class PostgresPublishingRepository:
                             "notification_type": notif_type,
                             "read_state": "Read" if row.get("read_at") else "Unread",
                             "actor_ref": actor_ref,
-                            "source_post_id": (
-                                row.get("related_object_id")
-                                if row.get("related_object_type") == "Conversation"
-                                else None
-                            ),
+                            "mentioned_entity_refs": mentioned_refs,
+                            "source_post_id": source_post_id,
                             "notification_intents": sorted(set(row.get("intent_ids") or [])),
                             "action_status": row.get("action_status"),
                             "is_spam": bool(row.get("is_spam")),
                             "context_snippet": row.get("summary"),
                             "occurred_at": _json_safe(row.get("created_at")),
-                            "target_link": row.get("target_url"),
+                            "target_link": target_link,
+                        },
+                    )
+                )
+        return payloads
+
+    def fetch_standalone_mention_snapshots(
+        self,
+        *,
+        limit: int = 25,
+        entity_id: Optional[str] = None,
+        entity_ids: Optional[list[str]] = None,
+    ) -> list[PublishEntityPayload]:
+        """Fetch @mention records on feed_post threads that have no linked canonical.notifications row."""
+        filters = [
+            "mn.project_id = %s",
+            "COALESCE(c_post.conversation_type, 'direct_message') = 'feed_post'",
+            """NOT EXISTS (
+                SELECT 1
+                FROM canonical.notifications AS n_chk
+                LEFT JOIN canonical.external_references AS er_chk
+                  ON er_chk.project_id = c_post.project_id
+                 AND er_chk.entity_type = 'Conversation'
+                 AND er_chk.entity_id = c_post.id
+                WHERE n_chk.project_id = mn.project_id
+                  AND n_chk.related_object_type = 'Conversation'
+                  AND (n_chk.related_object_id = c_post.id OR n_chk.related_object_id = er_chk.external_id)
+            )""",
+        ]
+        params: list[Any] = [self.project_id]
+        if entity_id:
+            filters.append("mn.id = %s")
+            params.append(entity_id)
+        if entity_ids is not None:
+            if not entity_ids:
+                return []
+            filters.append("mn.id = ANY(%s)")
+            params.append(list(entity_ids))
+        limit_sql = f"LIMIT {max(1, int(limit))}" if limit > 0 else ""
+
+        payloads: list[PublishEntityPayload] = []
+        with self._cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    mn.id,
+                    mn.mention_text,
+                    mn.mentioned_identity_id,
+                    pi_mnt.person_id AS mentioned_person_id,
+                    COALESCE(p_mnt.name, pi_mnt.display_name, pi_mnt.vanity_name, mn.mention_text) AS mentioned_name,
+                    msg.id AS message_id,
+                    msg.type AS message_type,
+                    msg.content AS message_content,
+                    COALESCE(msg.created_at, mn.created_at) AS occurred_at,
+                    pi_auth.id AS author_identity_id,
+                    pi_auth.person_id AS author_person_id,
+                    COALESCE(p_auth.name, pi_auth.display_name, pi_auth.vanity_name, 'Someone') AS author_name,
+                    c_post.id AS post_id,
+                    c_post.source_url AS post_url,
+                    MAX(CASE WHEN POSITION('urn:li:' IN er_p.external_id) = 1 THEN er_p.external_id END) AS post_external_urn
+                FROM canonical.mentions AS mn
+                JOIN canonical.messages AS msg ON msg.id = mn.message_id
+                JOIN canonical.conversations AS c_post ON c_post.id = msg.conversation_id
+                LEFT JOIN canonical.platform_identities AS pi_mnt ON pi_mnt.id = mn.mentioned_identity_id
+                LEFT JOIN canonical.people AS p_mnt ON p_mnt.id = pi_mnt.person_id
+                LEFT JOIN canonical.platform_identities AS pi_auth ON pi_auth.id = msg.author_identity_id
+                LEFT JOIN canonical.people AS p_auth ON p_auth.id = pi_auth.person_id
+                LEFT JOIN canonical.external_references AS er_p
+                  ON er_p.project_id = c_post.project_id
+                 AND er_p.entity_type = 'Conversation'
+                 AND er_p.entity_id = c_post.id
+                WHERE {" AND ".join(filters)}
+                GROUP BY
+                    mn.id, mn.mention_text, mn.mentioned_identity_id, pi_mnt.person_id,
+                    p_mnt.name, pi_mnt.display_name, pi_mnt.vanity_name,
+                    msg.id, msg.type, msg.content, msg.created_at, mn.created_at,
+                    pi_auth.id, pi_auth.person_id, p_auth.name, pi_auth.display_name, pi_auth.vanity_name,
+                    c_post.id, c_post.source_url
+                ORDER BY COALESCE(msg.created_at, mn.created_at) DESC, mn.id ASC
+                {limit_sql}
+                """,
+                params,
+            )
+            for row in cur.fetchall():
+                actor_ref = row.get("author_person_id") or row.get("author_identity_id")
+                mentioned_ref = row.get("mentioned_person_id") or row.get("mentioned_identity_id")
+                target_link = (row.get("post_url") or "").strip() or None
+                if not target_link and row.get("post_external_urn"):
+                    urn_txt = str(row["post_external_urn"]).strip()
+                    if urn_txt:
+                        target_link = f"https://www.linkedin.com/feed/update/{urn_txt}/"
+                msg_type = str(row.get("message_type") or "feed_post")
+                default_intent = (
+                    "social_engagement.comment_mention"
+                    if msg_type == "comment"
+                    else "social_engagement.post_mention"
+                )
+                where_lbl = "a comment" if msg_type == "comment" else "a post"
+                item_title = (
+                    f"{row.get('author_name') or 'Someone'} mentioned "
+                    f"{row.get('mentioned_name') or 'someone'} in {where_lbl}"
+                )[:120]
+                snippet = " ".join(str(row.get("message_content") or "").split())[:500] or item_title
+                payloads.append(
+                    PublishEntityPayload(
+                        entity_type="Mention",
+                        entity_id=row["id"],
+                        item_name=item_title,
+                        group_hint="Read Mentions",
+                        fields={
+                            "canonical_id": row["id"],
+                            "notification_type": "mention",
+                            "read_state": "Read",
+                            "actor_ref": actor_ref,
+                            "mentioned_entity_refs": [mentioned_ref] if mentioned_ref else [],
+                            "source_post_id": row.get("post_id"),
+                            "notification_intents": [default_intent],
+                            "action_status": "no_action",
+                            "is_spam": False,
+                            "context_snippet": snippet,
+                            "occurred_at": _json_safe(row.get("occurred_at")),
+                            "target_link": target_link,
                         },
                     )
                 )
@@ -874,7 +1130,15 @@ class PostgresPublishingRepository:
         if stage_norm == "posts":
             return self.fetch_post_snapshots(limit=limit, entity_id=entity_id)
         if stage_norm == "notifications":
-            return self.fetch_notification_snapshots(limit=limit, entity_id=entity_id)
+            snaps = self.fetch_notification_snapshots(limit=limit, entity_id=entity_id)
+            if entity_id:
+                if not snaps:
+                    snaps = self.fetch_standalone_mention_snapshots(limit=limit, entity_id=entity_id)
+            elif limit <= 0:
+                snaps.extend(self.fetch_standalone_mention_snapshots(limit=0))
+            elif len(snaps) < limit:
+                snaps.extend(self.fetch_standalone_mention_snapshots(limit=limit - len(snaps)))
+            return snaps
         if stage_norm != "all":
             raise ValueError(f"Unsupported publish stage '{stage}'")
 
@@ -884,6 +1148,7 @@ class PostgresPublishingRepository:
             self.fetch_conversation_snapshots,
             self.fetch_post_snapshots,
             self.fetch_notification_snapshots,
+            self.fetch_standalone_mention_snapshots,
         )
         for fetcher in fetchers:
             if limit > 0:
